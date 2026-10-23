@@ -33,8 +33,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The oldest Node package.json "engines" admits, and the current LTS lines.
-        node: [18, 22, 24]
+        # The current LTS lines (the floor and the latest).
+        node: [22, 24]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
