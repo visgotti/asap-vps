@@ -46,11 +46,13 @@ describe('the published package', () => {
         expect(all.filter(tests).length).toBeGreaterThan(50);
     });
 
-    it('ships dist alone, built clean before every publish: nothing a past build left, no coverage report', () => {
+    it('ships dist alone, built clean before every publish and every install from GitHub: nothing a past build left, no coverage report', () => {
         expect(pkg.files).toEqual(['dist']);
         expect(pkg.main).toBe('dist/index.js');
         expect(pkg.scripts.build).toBe('rm -rf dist && tsc -p tsconfig.build.json --declaration false && tsc -p tsconfig.types.json && cp -R src/scripts dist/scripts');
-        expect(pkg.scripts.prepublishOnly).toBe('npm run build');
+        // npm runs `prepare` before it packs or publishes, and in the repository it clones for github:visgotti/asap-vps#<commit>.
+        expect(pkg.scripts.prepare).toBe('npm run build');
+        expect(pkg.scripts.prepublishOnly).toBeUndefined();
     });
 
     it('ships the declarations with their doc comments, which editors show on hover, and the docs site reads the same ones', () => {
