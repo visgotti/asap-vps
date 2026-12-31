@@ -2,7 +2,7 @@
 // errors are the ones your editor gives you), and a Run button that executes a snippet in a Web Worker against the library's fakes.
 
 import * as monaco from 'monaco-editor';
-import type { Fence, SnippetKind } from './fences';
+import { Fence, onProvider, SnippetKind } from './fences';
 import type { FromWorker, ToWorker } from './sandbox/worker';
 
 declare const BUILD_ID: string;
@@ -53,13 +53,24 @@ export function setTheme(dark: boolean): void {
 const BADGES: Record<SnippetKind, string> = { run: 'Simulated: runs against a fake', edit: 'Editable · type-checked', error: 'A type error, on purpose', static: '' };
 const esc = (s: string) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]!);
 
+/** Which provider a block runs on, where it is one program for several: the one picked (`id`), and what changes when another is. */
+export type ProviderChoice = {
+    ids: string[],
+    id: string,
+    /** The picker's HTML (a select), with `id` chosen. */
+    picker(id: string): string,
+    pick(id: string): void,
+    onPick(then: (id: string) => void): void,
+};
+
 /** Replaces the placeholder `host` with a live editor for `fence`. */
-export async function mount(host: HTMLElement, fence: Fence, kind: SnippetKind, dark: boolean): Promise<void> {
+export async function mount(host: HTMLElement, fence: Fence, kind: SnippetKind, dark: boolean, choice?: ProviderChoice): Promise<void> {
     await setup();
     host.classList.add('live', `kind-${kind}`);
     host.innerHTML = `
       <div class="snippet-bar">
         <span class="snippet-title">${esc(fence.attrs.title ?? '')}</span>
+        ${choice ? choice.picker(choice.id) : ''}
         <span class="badge badge-${kind}">${BADGES[kind]}</span>
         <span class="spacer"></span>
         <button class="btn btn-ghost" data-act="copy" title="Copy the code">Copy</button>
@@ -75,7 +86,13 @@ export async function mount(host: HTMLElement, fence: Fence, kind: SnippetKind, 
         <div class="pane pane-net" hidden></div>
       </div>`;
     const frame = host.querySelector<HTMLElement>('.editor-frame')!;
-    const model = monaco.editor.createModel(fence.code, 'typescript', monaco.Uri.parse(`file:///docs/${fence.id.replace('#', '-')}.ts`));
+    /** The block's own code, on the provider picked. */
+    let provider = choice?.id;
+    const original = () => (provider ? onProvider(fence.code, provider) : fence.code);
+    const uri = monaco.Uri.parse(`file:///docs/${fence.id.replace('#', '-')}.ts`);
+    // One model per name: the one from an earlier visit to this page goes, with the editor that showed it.
+    monaco.editor.getModel(uri)?.dispose();
+    const model = monaco.editor.createModel(original(), 'typescript', uri);
     const editor = monaco.editor.create(frame, {
         model,
         theme: dark ? 'vs-dark' : 'vs',
@@ -122,11 +139,21 @@ export async function mount(host: HTMLElement, fence: Fence, kind: SnippetKind, 
     // ── buttons ──
     host.addEventListener('click', (e) => {
         const act = (e.target as HTMLElement).closest<HTMLElement>('[data-act]')?.dataset.act;
-        if (act === 'reset') model.setValue(fence.code);
+        if (act === 'reset') model.setValue(original());
         if (act === 'copy') void navigator.clipboard?.writeText(model.getValue());
         if (act === 'run') void run();
     });
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => void run());
+
+    // ── the provider: picking one changes the id the code names, here and in every block of the page that has a picker; edits stay ──
+    const select = host.querySelector<HTMLSelectElement>('.on select');
+    select?.addEventListener('change', () => choice!.pick(select.value));
+    choice?.onPick((id) => {
+        if (!choice.ids.includes(id) || model.isDisposed()) return;
+        provider = id;
+        select!.value = id;
+        model.pushEditOperations([], [{ range: model.getFullModelRange(), text: onProvider(model.getValue(), id) }], () => null);
+    });
 
     // ── running ──
     const output = host.querySelector<HTMLElement>('.output')!;

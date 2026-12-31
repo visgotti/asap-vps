@@ -1,6 +1,6 @@
 # Errors and retries
 
-Failures are typed, all extending `ProviderError`, so code can tell "try another offer" from "your key is wrong" without reading messages:
+Failures are typed, all but one extending `ProviderError`, so code can tell "try another offer" from "your key is wrong" without reading messages:
 
 | Error | Means | Usually |
 |---|---|---|
@@ -11,53 +11,52 @@ Failures are typed, all extending `ProviderError`, so code can tell "try another
 | `NotSupportedError` | the platform cannot do this | pick another provider |
 | `TransportError` | no answer at all, or one cut off | retry (a read) or find the server by name (a create) |
 
-## "Next offer" on a CapacityError
+A wait that runs out is a `ProviderError` whose `code` is `'timeout'`, and its message says what the server still was.
+
+## When an offer is gone
 
 Marketplaces and GPU clouds sell out in seconds. The idiom is a loop over offers that moves on when one is gone:
 
-```ts run title="Rent the first offer that is still there"
-import { CapacityError, VastAI } from "asap-vps";
+```ts run on="compute" title="Rent the first offer that is still there"
+import { CapacityError, createProvider } from "asap-vps";
 
-const vast = new VastAI(process.env.VAST_API_KEY!);
-// the listing says which machines are rented out right now, when asked
-const offers = await vast.listOffers({ kind: "gpu", includeUnavailable: true });
-const soldOut = offers.find((o) => o.regions.length === 0)!; // no stock anywhere
-const candidates = [soldOut, ...offers.filter((o) => o.regions.length > 0)];
+const cloud = createProvider("vast");
+const key = await cloud.addSSHKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd0 laptop", "laptop");
 
-for (const offer of candidates) {
+// with what is sold out, to see the loop move on: leave includeUnavailable out in real code
+const offers = await cloud.listOffers({ kind: "gpu", includeUnavailable: true });
+for (const offer of offers) {
   try {
-    const server = await vast.createServer({ name: "w", offer, image: "ubuntu:24.04", command: ["sleep", "infinity"] });
-    console.log("rented", offer.id, "->", (await vast.waitUntilRunning(server.id)).status);
-    await vast.deleteServerAndWait(server.id);
+    const server = await cloud.waitUntilRunning(await cloud.createServer({ name: "worker-1", offer, sshKeys: [key] }));
+    console.log("rented", offer.id, "->", server.status);
+    await cloud.deleteServer(server);
     break;
   } catch (e) {
     if (!(e instanceof CapacityError)) throw e; // only "no stock" moves on
-    console.log("no stock for", offer.id, "-", e.message);
+    console.log(e.message);
   }
 }
+await cloud.deleteSSHKey(key);
 ```
 
-An offer object that has stock nowhere, given with no region, is a `CapacityError` on every provider, so this loop works unchanged on all five.
+## What a provider cannot do
 
-## A wrong key, and a missing capability
+An option a provider cannot honor is refused with `NotSupportedError` before anything is rented, never dropped. Where the types know it, it does not compile either.
 
-```ts run title="AuthError and NotSupportedError"
-import { AuthError, DigitalOcean, NotSupportedError, createProvider, requireCapability } from "asap-vps";
+```ts run title="A wrong key, and a missing capability"
+import { AuthError, createProvider, NotSupportedError, requireCapability } from "asap-vps";
 
 try {
-  await new DigitalOcean("not-a-real-key").listServers();
+  await createProvider("digitalocean", "not-a-real-key").listServers();
 } catch (e) {
   console.log(e instanceof AuthError, "-", (e as Error).message);
 }
-
 try {
-  requireCapability(createProvider("runpod", process.env.RUNPOD_API_KEY!), "images");
+  requireCapability(createProvider("runpod"), "images");
 } catch (e) {
   console.log(e instanceof NotSupportedError, "-", (e as Error).message);
 }
 ```
-
-A create option a provider cannot honor is refused with `NotSupportedError` before anything is rented, never silently dropped.
 
 ## Retries
 
@@ -65,4 +64,6 @@ A create option a provider cannot honor is refused with `NotSupportedError` befo
 
 ## What is left behind
 
-A create that fails once it has made something deletes what it made. Where that delete fails too, the error has the code `left_behind` and names what is left: it bills until you delete it, and nothing else would find it. On Scaleway, deleting a server or an image reports what it left behind the same way: the volumes of a server, the snapshots of an image.
+- **A create that fails** once it has made something deletes what it made. Where that delete fails too, the error has the code `left_behind` and names what is left: it bills until you delete it, and nothing else would find it.
+- **`deleteServer`** returns once the provider says the server is gone. One that is still there when the wait ends (five minutes unless you say) is an error with the code `timeout`: it may still bill.
+- **`deleteServer` and `deleteImage` on Scaleway** delete the server's own volumes and the image's snapshots too, and report one they could not delete as `left_behind`.

@@ -20,4 +20,5 @@ export const unlinkSync = unavailable('fs.unlinkSync');
 export const createReadStream = unavailable('fs.createReadStream');
 export const createWriteStream = unavailable('fs.createWriteStream');
 export const unlink = unavailable('fs.promises.unlink');
-export const promises = { unlink };
+export const stat = unavailable('fs.promises.stat');
+export const promises = { unlink, stat };

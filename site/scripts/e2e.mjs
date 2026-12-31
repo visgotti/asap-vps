@@ -1,4 +1,5 @@
-// The site, as a reader meets it, in headless Chrome: every page is opened, scrolled so each editor mounts, and every Run button pressed.
+// The site, as a reader meets it, in headless Chrome: every page is opened, scrolled so each editor mounts, and every Run button pressed;
+// then one page is left and visited again.
 // Fails if an editor shows a type error where the check says there is none (or none where an `error` block should have one), if a run
 // does not finish, or if the console has an error. Needs Chrome, and the site served (npm run dev) or SITE_URL.
 //
@@ -42,6 +43,19 @@ for (const p of PAGES.filter((x) => !only.length || only.includes(x.slug))) {
     // An editor that mounted with nothing in it is a broken page, not a pass.
     const empty = await page.$$eval('.snippet.live', (els) => els.map((el, i) => (el.querySelectorAll('.view-line').length ? -1 : i)).filter((i) => i >= 0));
     if (empty.length) fail(p.slug, `${empty.length} editor(s) are empty (blocks ${empty.map((i) => i + 1).join(', ')})`);
+    // A block for several providers: picking each changes the id its code names, and it still type-checks.
+    const picks = await page.$$('.snippet.live .on select');
+    if (picks.length) {
+        const ids = await picks[0].$$eval('option', (os) => os.map((o) => o.value));
+        for (const id of ids) {
+            await picks[0].select(id);
+            await new Promise((r) => setTimeout(r, 2500));
+            const shown = await page.$$eval('.snippet.live .on select', (els, want) => els.filter((s) => [...s.options].some((o) => o.value === want) && s.value !== want).length, id);
+            if (shown) fail(p.slug, `${shown} block(s) did not follow the pick of ${id}`);
+            const wrong = await page.$$eval('.snippet.kind-run .problem, .snippet.kind-edit .problem', (els) => els.map((x) => x.textContent?.trim().slice(0, 200)));
+            if (wrong.length) fail(p.slug, `on ${id}: ${wrong.join(' | ')}`);
+        }
+    }
     const heritage = await page.$$eval('[data-heritage]', (els) => els.map((el) => [...el.querySelectorAll('.her-node .her-name')].map((n) => n.textContent.split('<')[0])));
     heritage.forEach((chain) => { if (chain.length !== 2 || chain[1] !== 'BaseProvider') fail(p.slug, `the class hierarchy shows ${chain.join(' > ') || 'no class'}, expected the provider and BaseProvider`); });
     let ran = 0;
@@ -60,6 +74,27 @@ for (const p of PAGES.filter((x) => !only.length || only.includes(x.slug))) {
     if (shots) { await page.evaluate(() => window.scrollTo(0, 0)); await page.screenshot({ path: path.join(shots, `${p.slug}.png`) }); }
     for (const msg of problems) fail(p.slug, `console error: ${msg.slice(0, 200)}`);
     console.log(`${problems.length || outcomes.some((o) => !o.startsWith('finished')) ? '✗' : '✓'} ${p.slug}: ${total} block(s), ${info.filter((s) => s.kind === 'error').length} intended error(s), ${ran} run(s) ${outcomes.length ? `[${[...new Set(outcomes.map((o) => o.split(' ')[0]))].join(', ')}]` : ''}`);
+    await page.close();
+}
+
+// A page visited again in one tab: its editors mount as they did the first time, on the code the page shows.
+if (!only.length) {
+    const page = await browser.newPage();
+    const problems = [];
+    page.on('console', (m) => { if (m.type() === 'error') problems.push(m.text()); });
+    page.on('pageerror', (e) => problems.push(e.message));
+    await page.goto(base, { waitUntil: 'networkidle2', timeout: 90000 });
+    const shown = [];
+    for (const slug of ['quick-start', 'costs', 'quick-start']) {
+        await page.evaluate((to) => { location.hash = `#/${to}`; }, slug);
+        const { title } = PAGES.find((p) => p.slug === slug);
+        await page.waitForFunction((t) => document.title.startsWith(t), { timeout: 30000 }, title);
+        await page.$eval('.snippet', (el) => el.scrollIntoView({ block: 'center' }));
+        await page.waitForSelector('.snippet.live .view-line', { timeout: 90000 }).catch(() => fail(slug, `no editor mounted on visit ${shown.length + 1}`));
+        shown.push(await page.$$eval('.snippet.live .view-lines', (els) => els[0]?.textContent ?? ''));
+    }
+    if (!shown[0] || shown[2] !== shown[0]) fail('quick-start', 'its first editor does not show the same code when the page is visited again');
+    for (const msg of problems) fail('quick-start, visited again', `console error: ${msg.slice(0, 200)}`);
     await page.close();
 }
 await browser.close();

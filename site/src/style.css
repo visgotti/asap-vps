@@ -73,6 +73,9 @@ h2:hover .anchor, h3:hover .anchor { opacity: .7; text-decoration: none; }
 .snippet.static { box-shadow: none; }
 .snippet-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 10px 8px 16px; background: var(--panel-2); border-bottom: 1px solid var(--line); min-height: 44px; }
 .snippet-title { font-weight: 600; font-size: 14px; }
+.on { color: var(--muted); font-size: 13px; white-space: nowrap; }
+.on select { font: 600 13px var(--sans); color: var(--accent); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 6px; margin-left: 2px; cursor: pointer; }
+.on select:hover, .on select:focus-visible { border-color: var(--accent); }
 .badge { font-size: 11.5px; padding: 2px 9px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
 .badge-run { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 .badge-error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
@@ -120,6 +123,7 @@ h2:hover .anchor, h3:hover .anchor { opacity: .7; text-decoration: none; }
 
 /* inheritance */
 .her-box { margin: 18px 0; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); box-shadow: var(--shadow); padding: 6px 20px 18px; }
+.her-pick { margin-top: 12px; }
 .her-title { margin: 18px 0 8px; font-size: 12.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
 .her-chain { list-style: none; margin: 0; padding: 0; }
 .her-node { position: relative; margin: 0 0 14px 22px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); }

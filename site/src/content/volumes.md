@@ -1,42 +1,73 @@
 # Volumes
 
-Storage of your own that outlives the servers that mount it: where model weights and data stay between servers, instead of being baked into every image. A server mounts volumes when it is created and `deleteServer` leaves them. A volume bills until `deleteVolume`, mounted or not.
+Storage of your own that outlives the servers that mount it: where model weights and data stay between servers, instead of being baked into every image. All five providers have it, and the calls are the same: make a volume where the server will be, name it in `mounts`, and it is there at its path when the server starts.
 
-A volume is in **one place** (a zone, a data center, a machine): a server elsewhere cannot mount it, and is refused before anything is rented. And it is one of two kinds, its `shared` says which: a **block device** one server holds at a time, or a **filesystem** many servers mount at once.
+```ts run on="volumes" title="Data that outlives the server"
+import { createProvider } from "asap-vps";
 
-| Provider | A volume is | Kind | Mounted at | Size |
-|---|---|---|---|---|
-| [DigitalOcean](#/digitalocean) | a Block Storage volume, ext4 | block: one droplet | DigitalOcean's own place, `/mnt/<name>` | fixed, 1 to 16384 GiB |
-| [DigitalOcean](#/digitalocean) | a Network File Storage share | shared: droplets of its VPC | a path of yours, over NFS | fixed, 50 to 32768 GB |
-| [Scaleway](#/scaleway) | a Block Storage volume | block: one server | a disk the server formats and mounts itself | fixed, from 1 GB |
-| [Scaleway](#/scaleway) | a File Storage filesystem (Paris) | shared: Instances of a type that attaches one | a path of yours, with virtiofs | fixed, 25 to 50000 GB |
-| [Lambda](#/lambda) | a filesystem | shared: instances of its region | a path of yours under `/home`, `/lambda/nfs` or `/data` | elastic: it grows as it fills |
-| [RunPod](#/runpod) | a network volume | shared: pods of its data center | a path of yours (default `/workspace`) | fixed, 10 to 4096 GB |
-| [Vast.ai](#/vast) | storage on one machine | block: one instance at a time | a path of yours (default `/data`) | fixed, from 1 GB |
+const cloud = createProvider("runpod");
+const key = await cloud.addSSHKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd0 laptop", "laptop");
+const [offer] = await cloud.listOffers({ kind: "gpu" });
 
-Every provider says this in its `capabilities.volumes`, which is also what decides what `createVolume` asks for. Where a platform makes both kinds, `createVolume({ ..., shared: true })` picks the filesystem, and the return type follows:
+const weights = await cloud.createVolume({ name: "weights", region: offer.regions[0], sizeGb: 50 });
+console.log(weights.name, "in", weights.region, "| shared:", weights.shared, "| mounted at", weights.mountPath);
 
-```ts run title="What each provider says about its volumes"
-import { PROVIDERS } from "asap-vps";
+const trainer = await cloud.createServer({ name: "trainer", offer, sshKeys: [key], mounts: [{ volume: weights, path: "/data/weights" }] });
+console.log((await cloud.waitUntilRunning(trainer)).mounts);
 
-for (const [id, provider] of Object.entries(PROVIDERS)) {
-  const volumes = provider.capabilities.volumes;
-  if (!volumes) { console.log(id.padEnd(13), "no volumes"); continue; }
-  for (const kind of ["block", "shared"] as const) {
-    const t = volumes[kind];
-    if (t) console.log(id.padEnd(13), kind.padEnd(7), `mount: ${t.mount}`.padEnd(14), `size: ${t.size}${t.minGb !== undefined ? `, from ${t.minGb} GB` : ""}${t.maxGb !== undefined ? ` to ${t.maxGb} GB` : ""}`);
-  }
+await cloud.deleteServer(trainer); // the volume stays
+console.log((await cloud.getVolume(weights))?.status);
+await cloud.deleteVolume(weights); // until this, it bills
+await cloud.deleteSSHKey(key);
+```
+
+- **A volume is in one place** (a region, a zone, a data center, a machine), and a server is placed where its volumes are. One somewhere else is refused before anything is rented.
+- **It is mounted from the first boot on**, at the mount's `path`, or at the volume's own `mountPath` when there is none. A new block volume is formatted ext4 first. The library sees to it where the platform only attaches a disk.
+- `listVolumes()` returns every volume of the account: pick yours by name.
+
+## Two kinds
+
+A volume is a **block device** one server holds at a time, or a **filesystem** many servers mount at once. Its `shared` says which, and `capabilities.volumes` says which kinds a platform makes and in what sizes:
+
+```ts run title="What each provider makes"
+import { providersFromEnv } from "asap-vps";
+
+for (const cloud of providersFromEnv()) {
+  const { block, shared } = cloud.capabilities.volumes ?? {};
+  if (block) console.log(cloud.id.padEnd(13), "block ", block);
+  if (shared) console.log(cloud.id.padEnd(13), "shared", shared);
 }
 ```
 
-`mount` is how a server sees the volume: `'path'` (mounted at the mount's `path`), `'auto'` (the platform mounts it at its own path, the volume's `mountPath`) or `'device'` (a disk the server formats and mounts itself).
+Where a platform makes both (DigitalOcean, Scaleway), `shared: true` asks for the filesystem, and a block device is the default. Where it makes one, there is nothing to say; asking for the other is refused.
 
-## Attaching to a running server
+| Provider | Block | Shared |
+|---|---|---|
+| DigitalOcean | Block Storage | NFS, in `nyc2`, `ams3`, `atl1`, `ric1`, `mkc1` and `mem1` |
+| Scaleway | Block Storage | File Storage, in Paris, on the types that mount one |
+| Lambda | | a filesystem, mounted under `/home`, `/lambda/nfs` or `/data` |
+| RunPod | | a network volume, up to 4 a pod |
+| Vast.ai | storage on one machine, one volume an instance | |
 
-DigitalOcean and Scaleway also attach and detach volumes on a server that is already running (the `volumeAttach` capability: `attachVolume` and `detachVolume`). The others fix a server's volumes when it is created.
+## On a server that runs
 
-## One at a time
+DigitalOcean and Scaleway also attach a volume to a running server, and detach it. It shows up as a disk, which is the server's to mount:
 
-A block volume is held by one server at a time. A second server that asks for it is refused before it is rented, and on some providers (DigitalOcean, Vast) a deleted server releases its volumes a little later, which `deleteServerAndWait` waits for.
+```ts run on="volumeAttach" title="A disk for a server that runs"
+import { createProvider } from "asap-vps";
 
-Walk through the volume of each provider: [DigitalOcean](#/digitalocean), [Scaleway](#/scaleway), [Lambda](#/lambda), [RunPod](#/runpod) and [Vast.ai](#/vast).
+const cloud = createProvider("scaleway");
+const [offer] = await cloud.listOffers({ kind: "cpu" });
+const server = await cloud.waitUntilRunning(await cloud.createServer({ name: "db-1", offer }));
+const disk = await cloud.createVolume({ name: "pgdata", region: server.region!, sizeGb: 50 });
+
+await cloud.attachVolume(disk, server); // returns once it is attached
+console.log((await cloud.getVolume(disk))?.status);
+await cloud.detachVolume(disk, server);
+console.log((await cloud.getVolume(disk))?.status);
+
+await cloud.deleteServer(server);
+await cloud.deleteVolume(disk);
+```
+
+`deleteServer` returns once the server's volumes are free again: some platforms let go of them a while after the server is gone.
