@@ -2,19 +2,21 @@
 // view (editor.ts is loaded on demand: it is the heavy part, and a page reads fine without it).
 
 import { Marked } from 'marked';
-import { Fence, fencesOf, kindOf } from './fences';
+import { Fence, fencesOf, kindOf, onProvider, Providers, providersOf } from './fences';
 import { PAGES, bySlug, Page } from './nav';
 
 declare const BUILD_ID: string;
-
-type Caps = Record<string, { name: string, capabilities: Record<string, any> }>;
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)!;
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 const slugify = (s: string) => s.toLowerCase().replace(/<[^>]+>/g, '').replace(/&[a-z]+;/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 
+/** What the reader chose on an earlier visit; private mode keeps a choice for this one only. */
+const recall = (key: string) => { try { return localStorage.getItem(key); } catch { return null; } };
+const remember = (key: string, value: string) => { try { localStorage.setItem(key, value); } catch { /* private mode */ } };
+
 // ── theme ───────────────────────────────────────────────────────────────────
-const stored = (() => { try { return localStorage.getItem('asap-theme'); } catch { return null; } })();
+const stored = recall('asap-theme');
 let dark = stored ? stored === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
 const applyTheme = () => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
@@ -30,19 +32,32 @@ const loadEditor = (): Promise<EditorModule> => {
 };
 
 // ── capabilities: generated from the code at build time ────────────────────
-let capsPromise: Promise<Caps> | undefined;
-const loadCaps = () => (capsPromise ??= fetch(`capabilities.json?v=${BUILD_ID}`).then((r) => r.json() as Promise<Caps>));
+let capsPromise: Promise<Providers> | undefined;
+const loadCaps = () => (capsPromise ??= fetch(`capabilities.json?v=${BUILD_ID}`).then((r) => r.json() as Promise<Providers>));
+
+// ── the provider picked: one for every block of every page that runs on several ──
+let picked = recall('asap-provider') ?? '';
+/** What the page shown does when another is picked. */
+const onPick = new Set<(id: string) => void>();
+function pick(id: string) {
+    picked = id;
+    remember('asap-provider', id);
+    onPick.forEach((f) => f(id));
+}
+/** The picker of a block that runs on `ids`. */
+const pickerFor = (ids: string[], providers: Providers, now: string) => `<label class="on">on <select aria-label="The provider">${
+    ids.map((id) => `<option value="${id}"${id === now ? ' selected' : ''}>${esc(providers[id].name)}</option>`).join('')}</select></label>`;
 
 const CAP_ROWS: Array<[string, string, (t: any) => string]> = [
     ['compute', 'Servers', (t) => `${t.kind === 'vm' ? 'VMs' : 'containers'}: ${[t.gpu && 'GPU', t.cpu && 'CPU'].filter(Boolean).join(' + ')}`],
-    ['power', 'Stop / start', (t) => `stopped bills ${t.stoppedBilling === 'full' ? 'in full' : 'storage only'}`],
+    ['power', 'Stop / start', (t) => `stopped, bills ${t.stoppedBilling === 'full' ? 'in full' : 'its disk only'}${t.disk === 'wiped' ? '; the disk is wiped' : ''}`],
     ['restart', 'Restart', () => 'yes'],
     ['logs', 'Container logs', () => 'yes'],
-    ['sshKeys', 'SSH keys', (t) => (t.appliedAtBoot ? 'applied at every boot' : 'yes')],
+    ['sshKeys', 'SSH keys', (t) => (t.scope === 'account' ? "the account's others log in too" : 'the ones named')],
     ['images', 'Images', (t) => (t.scope === 'region' ? 'per region' : 'boot anywhere')],
     ['imageCopy', 'Copy an image', () => 'yes'],
     ['imageImport', 'Import a disk image', (t) => `${t.formats.join(', ')}, up to ${t.maxGb} GB`],
-    ['volumes', 'Volumes', (t) => [t.block && `block (${t.block.mount})`, t.shared && `shared (${t.shared.mount})`].filter(Boolean).join(' + ')],
+    ['volumes', 'Volumes', (t) => (['block', 'shared'] as const).filter((k) => t[k]).map((k) => `${k} (${t[k].size === 'elastic' ? 'grows' : `from ${t[k].minGb ?? 1} GB`})`).join(' + ')],
     ['volumeAttach', 'Attach to a running server', () => 'yes'],
     ['serverless', 'Serverless', (t) => [t.gpu && 'GPU', t.cpu && 'CPU'].filter(Boolean).join(' + ')],
 ];
@@ -69,9 +84,19 @@ type Heritage = Record<string, {
 let heritagePromise: Promise<Heritage> | undefined;
 const loadHeritage = () => (heritagePromise ??= fetch(`heritage.json?v=${BUILD_ID}`).then((r) => r.json() as Promise<Heritage>));
 
-async function renderHeritage(host: HTMLElement, id: string) {
-    const h = (await loadHeritage())[id];
-    if (!h) { host.textContent = `no inheritance data for "${id}"`; return; }
+/** One provider's, with a picker of the others. */
+async function renderHeritage(host: HTMLElement) {
+    const [all, providers] = await Promise.all([loadHeritage(), loadCaps()]);
+    const ids = Object.keys(all);
+    const draw = (id: string) => {
+        host.innerHTML = `<div class="her-box"><div class="her-pick">${pickerFor(ids, providers, id)}</div>${heritageOf(all[id])}</div>`;
+        host.querySelector('select')!.addEventListener('change', (e) => pick((e.target as HTMLSelectElement).value));
+    };
+    draw(ids.includes(picked) ? picked : ids[0]);
+    onPick.add((id) => { if (ids.includes(id)) draw(id); });
+}
+
+function heritageOf(h: Heritage[string]): string {
     const chain = h.chain.map((c, i) => `<li class="her-node${i === 0 ? ' self' : ''}">
         <div class="her-head"><code class="her-name">${esc(c.name)}${c.typeParams.length ? esc(`<${c.typeParams.map((t) => t.split(' ')[0]).join(', ')}>`) : ''}</code><span class="her-tag">${c.abstract ? 'abstract class' : 'class'}</span>${c.extends ? `<span class="her-ext">extends <code>${esc(c.extends)}</code></span>` : ''}</div>
         ${c.implements.length ? `<div class="her-impl">implements ${c.implements.map((x) => `<code>${esc(x)}</code>`).join(' ')}</div>` : ''}
@@ -83,15 +108,13 @@ async function renderHeritage(host: HTMLElement, id: string) {
         return `<code class="her-m${m.own ? '' : ' inh'}" title="${esc(where)}">${esc(m.name)}</code>`;
     }).join(' ')}</td></tr>`).join('');
     const inherited = h.inherited.map((b) => `<details class="her-inh"><summary><code>${esc(b.name)}</code> gives ${esc(h.class)} ${b.members.filter((m) => !m.protected).length} public members${b.members.some((m) => m.overridden) ? `, of which ${esc(h.class)} writes ${b.members.filter((m) => m.overridden).length} itself` : ''}</summary><p>${b.members.map((m) => `<code class="her-m${m.overridden ? ' ovr' : ' inh'}" title="${esc(`${m.abstract ? 'abstract, ' : ''}${m.protected ? 'protected ' : ''}${m.kind}${m.overridden ? `, declared again in ${h.class}` : ''}`)}">${esc(m.name)}${m.abstract ? ' ⟂' : ''}</code>`).join(' ')}</p></details>`).join('');
-    host.innerHTML = `<div class="her-box">
-        <div class="her-title">Class chain</div><ol class="her-chain">${chain}</ol>
+    return `<div class="her-title">Class chain</div><ol class="her-chain">${chain}</ol>
         <div class="her-title">API client</div><p class="her-api">${api}. <code>${esc(h.class)}</code> holds one as <code>provider.api</code>: <code>provider.api.request('GET', '/path')</code> reaches any endpoint the capabilities do not cover.</p>
         <div class="her-title">Capability interfaces it implements</div>
         <div class="table-wrap"><table><thead><tr><th>Capability</th><th>Interface</th><th>Methods</th></tr></thead><tbody>${caps}</tbody></table></div>
         <p class="her-legend"><code class="her-m">name</code> is written in <code>${esc(h.class)}</code>; <code class="her-m inh">name</code> is written once in <code>BaseProvider</code> and shared by all providers.</p>
         <div class="her-title">What the base class gives it</div>${inherited}
-        <p class="her-legend">⟂ marks an abstract member: each provider must write it.</p>
-    </div>`;
+        <p class="her-legend">⟂ marks an abstract member: each provider must write it.</p>`;
 }
 
 // ── markdown ────────────────────────────────────────────────────────────────
@@ -105,7 +128,7 @@ function render(page: Page): { html: string, fences: Fence[], toc: Array<{ id: s
                 const f = fences[n++];
                 if (!f) return `<pre><code>${esc(text)}</code></pre>`;
                 if (f.lang === 'capabilities') return '<div class="caps" data-caps></div>';
-                if (f.lang === 'heritage') return `<div class="heritage" data-heritage="${esc(f.code.trim())}"></div>`;
+                if (f.lang === 'heritage') return '<div class="heritage" data-heritage></div>';
                 return `<div class="snippet" data-n="${n - 1}"><pre class="plain"><code>${esc(f.code)}</code></pre></div>`;
             },
             heading({ tokens, depth }) {
@@ -141,9 +164,22 @@ async function show(slug: string, anchor?: string) {
     $('#toc').innerHTML = toc.length ? `<div class="toc-title">On this page</div>${toc.map((t) => `<a class="d${t.depth}" href="#/${page.slug}/${t.id}">${esc(t.text)}</a>`).join('')}` : '';
     document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === `#/${page.slug}`));
     document.body.classList.remove('nav-open');
+    onPick.clear();
 
     article.querySelectorAll<HTMLElement>('[data-caps]').forEach((el) => void renderCaps(el));
-    article.querySelectorAll<HTMLElement>('[data-heritage]').forEach((el) => void renderHeritage(el, el.dataset.heritage!));
+    article.querySelectorAll<HTMLElement>('[data-heritage]').forEach((el) => void renderHeritage(el));
+
+    // A block that is one program for several providers shows the one picked, and a picker (editor.ts) of the others.
+    const providers = await loadCaps();
+    if (!article.isConnected || document.title !== `${page.title} · asap-vps`) return;
+    const choices = fences.map((f) => {
+        const ids = providersOf(f, providers);
+        return ids.length ? { ids, id: ids.includes(picked) ? picked : ids[0], picker: (id: string) => pickerFor(ids, providers, id), pick, onPick: (h: (id: string) => void) => void onPick.add(h) } : undefined;
+    });
+    article.querySelectorAll<HTMLElement>('.snippet').forEach((el) => {
+        const [f, choice] = [fences[Number(el.dataset.n)], choices[Number(el.dataset.n)]];
+        if (choice) el.querySelector('code')!.textContent = onProvider(f.code, choice.id);
+    });
 
     // Editors appear as their blocks come near the viewport.
     observer?.disconnect();
@@ -152,10 +188,12 @@ async function show(slug: string, anchor?: string) {
             if (!e.isIntersecting) continue;
             const host = e.target as HTMLElement;
             observer!.unobserve(host);
-            const f = fences[Number(host.dataset.n)];
+            const [f, choice] = [fences[Number(host.dataset.n)], choices[Number(host.dataset.n)]];
             const kind = kindOf(f);
             if (kind === 'static') { host.classList.add('static'); void colorize(host, f); continue; }
-            void loadEditor().then((m) => m.mount(host, f, kind, dark)).catch((err) => console.error('the editor could not load', err));
+            // Picked again since the page was shown: the editor opens on that one.
+            const now = choice && { ...choice, id: choice.ids.includes(picked) ? picked : choice.id };
+            void loadEditor().then((m) => m.mount(host, f, kind, dark, now)).catch((err) => console.error('the editor could not load', err));
         }
     }, { rootMargin: '700px 0px' });
     article.querySelectorAll<HTMLElement>('.snippet').forEach((el) => observer!.observe(el));
@@ -196,7 +234,7 @@ buildNav();
 applyTheme();
 $('#theme').addEventListener('click', () => {
     dark = !dark;
-    try { localStorage.setItem('asap-theme', dark ? 'dark' : 'light'); } catch { /* private mode: it lasts this visit */ }
+    remember('asap-theme', dark ? 'dark' : 'light');
     applyTheme();
 });
 $('#menu').addEventListener('click', () => document.body.classList.toggle('nav-open'));

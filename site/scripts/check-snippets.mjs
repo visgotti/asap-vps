@@ -1,8 +1,9 @@
-// The docs are tested: every ts block of every page is type-checked against the library's declarations (the ones the editors use), every
-// `run` block is executed in the sandbox, every `error` block must fail to compile. A page that shows code that does not compile, or a run
-// that throws, fails here, so the docs cannot drift from the library.
+// The docs are tested: every ts block of every page, and of the README, is type-checked against the library's declarations (the ones the editors use), every
+// `run` block is executed in the sandbox, every `error` block must fail to compile. An `on="..."` block is one program for several
+// providers, and is compiled, and run, for each of them. A page that shows code that does not compile, or a run that throws, fails here,
+// so the docs cannot drift from the library.
 //
-//   node scripts/check-snippets.mjs [--verbose] [pageSlug...]
+//   node scripts/check-snippets.mjs [--verbose] [pageSlug | readme ...]
 
 import { build } from 'esbuild';
 import { createRequire } from 'node:module';
@@ -16,25 +17,29 @@ const require = createRequire(path.join(ROOT, 'package.json'));
 const ts = require('typescript');
 const verbose = process.argv.includes('--verbose');
 const only = process.argv.slice(2).filter((a) => !a.startsWith('--'));
-// --md=file.md: one more markdown file to check as a page (the README's new examples are checked this way before they go in).
-const extra = process.argv.find((a) => a.startsWith('--md='))?.slice(5);
 const CACHE = path.join(SITE, '.cache');
 // The sandbox swaps in a virtual-clock setTimeout while a snippet runs; this script's own deadlines use the real one.
 const realSetTimeout = globalThis.setTimeout;
 
+await build({ entryPoints: [path.join(SITE, 'src/capabilities.ts')], bundle: true, platform: 'node', format: 'esm', packages: 'external', outfile: path.join(CACHE, 'capabilities.mjs'), logLevel: 'warning' });
 await build({ entryPoints: [path.join(SITE, 'src/nav.ts')], bundle: true, platform: 'node', format: 'esm', outfile: path.join(CACHE, 'pages.mjs'), loader: { '.md': 'text' }, logLevel: 'warning' });
 await build(sandboxBuild({ entryPoints: [path.join(SITE, 'src/sandbox/run.ts')], outfile: path.join(CACHE, 'run.mjs'), format: 'esm' }));
 buildTypes({ quiet: true });
 const { PAGES } = await import(`${pathToFileURL(path.join(CACHE, 'pages.mjs')).href}?${Date.now()}`);
-const { fencesOf, kindOf } = await import(pathToFileURL(path.join(CACHE, 'fences.mjs')).href).catch(async () => {
-    await build({ entryPoints: [path.join(SITE, 'src/fences.ts')], bundle: true, platform: 'node', format: 'esm', outfile: path.join(CACHE, 'fences.mjs'), logLevel: 'warning' });
-    return import(pathToFileURL(path.join(CACHE, 'fences.mjs')).href);
-});
+await build({ entryPoints: [path.join(SITE, 'src/fences.ts')], bundle: true, platform: 'node', format: 'esm', outfile: path.join(CACHE, 'fences.mjs'), logLevel: 'warning' });
+const { fencesOf, kindOf, namesProvider, onProvider, providersOf } = await import(`${pathToFileURL(path.join(CACHE, 'fences.mjs')).href}?${Date.now()}`);
+const { default: PROVIDERS } = await import(`${pathToFileURL(path.join(CACHE, 'capabilities.mjs')).href}?${Date.now()}`);
 const { runSnippet } = await import(`${pathToFileURL(path.join(CACHE, 'run.mjs')).href}?${Date.now()}`);
 
-if (extra) PAGES.push({ slug: 'extra', title: 'extra', group: '', summary: '', md: fs.readFileSync(extra, 'utf8') });
-const snippets = PAGES.filter((p) => !only.length || only.includes(p.slug)).flatMap((p) =>
-    fencesOf(p.slug, p.md).map((f) => ({ ...f, kind: kindOf(f), file: path.join(CACHE, 'snippets', `${f.id.replace('#', '-')}.ts`) })).filter((f) => f.lang === 'ts' || f.lang === 'typescript'));
+PAGES.push({ slug: 'readme', title: 'README.md', group: '', summary: '', md: fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8') });
+const blocks = PAGES.filter((p) => !only.length || only.includes(p.slug)).flatMap((p) => fencesOf(p.slug, p.md)).filter((f) => f.lang === 'ts' || f.lang === 'typescript');
+/** Each block as it is checked: an `on` block once for each of its providers. */
+const snippets = blocks.flatMap((f) => {
+    if (f.attrs.on === undefined) return [f];
+    const ids = providersOf(f, PROVIDERS);
+    if (!ids.length || !namesProvider(f.code)) throw new Error(`${f.id}: on="${f.attrs.on}" ${ids.length ? 'needs a createProvider("...") for the picker to change' : 'names no capability a provider has'}`);
+    return ids.map((id) => ({ ...f, id: `${f.id}@${id}`, code: onProvider(f.code, id) }));
+}).map((f) => ({ ...f, kind: kindOf(f), file: path.join(CACHE, 'snippets', `${f.id.replace(/[#@]/g, '-')}.ts`) }));
 
 // ── type-check ─────────────────────────────────────────────────────────────
 const options = {
@@ -91,5 +96,5 @@ for (const s of snippets) {
     }
 }
 
-console.log(`\n${snippets.length} code block(s) on ${PAGES.length} page(s): ${failed ? `${failed} FAILED` : 'all pass'}`);
+console.log(`\n${blocks.length} code block(s) on ${PAGES.length} page(s), ${snippets.length} programs with each provider's own: ${failed ? `${failed} FAILED` : 'all pass'}`);
 process.exit(failed ? 1 : 0);

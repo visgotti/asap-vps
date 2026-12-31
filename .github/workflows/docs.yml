@@ -11,7 +11,7 @@ on:
   push:
     branches: [master]
   pull_request:
-    paths: ['site/**', 'src/**', 'package.json', '.github/workflows/docs.yml']
+    paths: ['site/**', 'src/**', 'README.md', 'package.json', '.github/workflows/docs.yml']
   workflow_dispatch:
 
 permissions:

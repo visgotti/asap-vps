@@ -4,7 +4,7 @@ The **Run** buttons here are a **simulation**. Nothing is rented, no key is sent
 
 ## What is real
 
-- **The library.** Each run bundles asap-vps's actual code (the same `DigitalOcean`, `Scaleway`, `Lambda`, `RunPod` and `VastAI` classes, their retries, polling, mapping and error handling) and executes your snippet against it.
+- **The library.** Each run uses asap-vps's actual code (the same provider classes, their retries, polling, mapping and error handling) and executes your snippet against it.
 - **The types.** The editors use the library's real `.d.ts` files, built from the source when the site is built. Completions, hover text and errors are what your own editor shows.
 - **The HTTP the library makes.** Each call goes through `fetch` with the real URL, method, headers and body. The **Requests** tab lists them.
 
@@ -19,7 +19,7 @@ Every run starts a fresh worker, so the fakes start empty each time: a server yo
 
 ## What it cannot do
 
-Some things need a real machine or a real disk, so those blocks are type-checked but have no **Run** button: logging in over SSH, generating key pairs, and Scaleway's `importImage` (it streams a disk file into a bucket). Anything that reaches a host that is not one of the fakes fails the way an unreachable host does:
+Some things need a real machine or a real disk, so those blocks are type-checked but have no **Run** button: logging in over SSH, generating key pairs, and `importImage` (on Scaleway it streams a disk file into a bucket). Anything that reaches a host that is not one of the fakes fails the way an unreachable host does:
 
 ```ts run title="The sandbox reaches only its fakes"
 export {}; // a module, so await works at the top level
@@ -44,6 +44,6 @@ console.log(`${Math.round((Date.now() - started) / 1000)} s passed on the clock`
 
 ## How it is checked
 
-Every block on the site is verified when the site is built (`npm run docs:check`): each is type-checked against the library's declarations, each **Run** block is executed in this same sandbox runner and must finish, and each block that claims a type error must really fail to compile. A headless browser then opens every page and repeats it, so what you read here is what ran.
+Every block on the site is verified when the site is built (`npm run docs:check`): each is type-checked against the library's declarations, each **Run** block is executed in this same sandbox runner and must finish, and each block that claims a type error must really fail to compile. A block with a provider picker is checked, and run, on every provider it offers. A headless browser then opens every page and repeats it, so what you read here is what ran.
 
 To see what the library does against a real provider, use the [live tests](https://github.com/visgotti/asap-vps#running-tests) with your own key: they rent real machines and bill your account.
