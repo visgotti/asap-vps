@@ -9,12 +9,13 @@ import { DIGITALOCEAN_ENUMS } from '../Providers/DigitalOcean/mappers';
 import { LAMBDA_ENUMS } from '../Providers/LambdaCloud/mappers';
 import { RUNPOD_ENUMS } from '../Providers/RunPod/mappers';
 import { LambdaCloud } from '../Providers/LambdaCloud/LambdaCloud';
-import type { BaseProvider } from '../Core/BaseProvider';
+import type { Provider } from '../Providers/registry';
 import { RunPod } from '../Providers/RunPod/RunPod';
 import { SCALEWAY_ENUMS } from '../Providers/Scaleway/mappers';
 import { Scaleway } from '../Providers/Scaleway/Scaleway';
 import { VastAI } from '../Providers/VastAI/VastAI';
-import type { ContainerSpec, CreateServerOptions, Offer, RegistryAuth } from '../types';
+import { CONTAINER_TAGS_ENV } from '../Core/utils';
+import type { ContainerSpec, Offer, RegistryAuth } from '../types';
 import { SCALEWAY_REGIONS, SCALEWAY_ZONES } from '../Providers/Scaleway/types';
 import type { ScalewayOfferRaw } from '../Providers/Scaleway/types';
 import { fakeDigitalOcean } from './fakes/digitalocean';
@@ -27,28 +28,27 @@ import { FAKE_SNAPSHOTS, fakeVast } from './fakes/vast';
 /** The body of the last request `fake` was sent for `method` `path` (a pattern). */
 const lastBody = (fake: FakeApi, method: string, path: RegExp) => [...fake.calls].reverse().find((c) => c.method === method && path.test(c.path))?.body;
 
-/**
- * A provider as the contract asks it: as code typed for any provider does
- * (the base class, its capabilities by `supports`), so every provider is asked
- * the same, in the library's words or its own, and refuses at run time what
- * it has not (a region of the library's it has no place for). What each
- * provider's own types take is typing.spec.ts's.
- */
-export type ContractProvider = BaseProvider;
+/** A container's environment without what the library adds to it: the keys that log in, the server's tags. */
+const ownEnv = (env: Record<string, string> | undefined) => Object.fromEntries(Object.entries(env ?? {}).filter(([k]) => ![CONTAINER_TAGS_ENV, 'PUBLIC_KEY'].includes(k)));
 
+/**
+ * What the contract cannot ask of every provider alike: what its fake holds,
+ * and where that fake keeps what it was sent. Nothing here changes a call:
+ * the provider is a Provider, as code typed for any of them has it, and every
+ * test makes the same calls of each. What each provider's own types take is
+ * typing.spec.ts's.
+ */
 export type ContractSubject = {
     name: string,
-    make(o?: { apiKey?: string }): { provider: ContractProvider, fake: FakeApi },
-    /** What createServer needs on this provider beyond a name, an offer and a region (never a region: a test names its own). */
-    extra(provider: ContractProvider): Promise<Partial<Omit<CreateServerOptions, 'region'>>>,
+    make(o?: { apiKey?: string }): { provider: Provider, fake: FakeApi },
     /**
      * Its cheapest GPU offer in stock, field by field as listOffers gives it
      * (raw aside), each value checked against the fake's catalog record: what
      * the provider makes of its platform's units, prices and places.
      */
     cheapestGpuOffer: Omit<Offer, 'raw'>,
-    /** Whom a VM's ssh endpoint logs in as (VM providers). */
-    sshUser?: string,
+    /** Whom a server's ssh endpoint logs in as. */
+    sshUser: string,
     /** A region to try an out-of-stock offer in. */
     anyRegion: string,
     /** Its pick of the library's regions, by its own names for them (its translation table); none where it has no place the library names. */
@@ -59,30 +59,23 @@ export type ContractSubject = {
     placedIn?: (own: string, stock?: readonly string[]) => string,
     /** An id no server has. */
     unknownId: string,
-    /** An option this provider must refuse rather than drop. */
-    refused: Partial<CreateServerOptions>,
-    /** createServer rents an offer's GPU type at any GPU count asked (a RunPod pod); elsewhere an offer's count is fixed, and another is refused. */
-    anyGpuCount?: boolean,
-    /** What a running server of the fake prints (providers with logs). */
-    logLine?: RegExp,
     /** A region other than `region` where a volume of `kind` can be made (providers with volumes): a server in `region` cannot mount it; undefined where the kind is in one region only. */
     elsewhere?: (region: string, kind: 'block' | 'shared') => string | undefined,
     /** For a kind made in one region only (elsewhere gives none): another region to ask for, and how the provider refuses it. */
     oneRegion?: Partial<Record<'block' | 'shared', { other: string, refusal: RegExp }>>,
     /** Where the servers that mount a volume of `kind` go, where the cheapest GPU offer is no place for it (default: that offer, in its first region). */
-    volumePlace?: (provider: ContractProvider, kind: 'block' | 'shared') => Promise<{ offer: Offer, region: string } | undefined>,
+    volumePlace?: (provider: Provider, kind: 'block' | 'shared') => Promise<{ offer: Offer, region: string } | undefined>,
     /** A volume's name as the platform takes it, where it takes fewer characters than a test name has (default: as it is). */
     volumeName?: (name: string) => string,
     /** The registry login the platform was given with its last server create (container providers): what it will pull with. */
     loginOf?: (fake: FakeApi) => Partial<RegistryAuth> | undefined,
-    /** The user data the platform was given with its last server create (VM providers): what cloud-init runs. */
-    userDataOf?: (fake: FakeApi) => string | undefined,
-    /** What the platform was told to run with its last server create (container providers), in the library's terms. */
+    /** What the server last asked for runs before anything else: a VM's user data, a container's start. */
+    startOf: (fake: FakeApi) => string | undefined,
+    /** What the platform was told to run with its last server create (container providers), in the library's terms, sshd's port left out. */
     runOf?: (fake: FakeApi) => Omit<ContainerSpec, 'registryAuth'> | undefined,
 };
 
 const noSleep = async () => {};
-const CUDA_IMAGE = 'nvidia/cuda:12.8.1-base-ubuntu24.04';
 
 export const CONTRACT_SUBJECTS: ContractSubject[] = [
     {
@@ -95,12 +88,10 @@ export const CONTRACT_SUBJECTS: ContractSubject[] = [
             const fake = fakeDigitalOcean();
             return { fake, provider: new DigitalOcean({ apiKey: o.apiKey ?? 'do-test', fetchImpl: fake.fetchImpl, sleep: noSleep }) };
         },
-        extra: async () => ({ userData: '#!/bin/bash\ntrue\n', tags: ['gpu-contract'] }),
         anyRegion: 'tor1',
         regions: DIGITALOCEAN_ENUMS.regions,
         volumeAskedIn: (fake) => lastBody(fake, 'POST', /^\/v2\/volumes$/)?.region,
         unknownId: '424242',
-        refused: { env: { MODE: 'probe' } },
         // Network File Storage is in a few regions only (none of them the cheapest GPU's): NYC2 and ATL1 among them.
         elsewhere: (region, kind) => (kind === 'shared' ? (region === 'nyc2' ? 'atl1' : 'nyc2') : region === 'nyc1' ? 'tor1' : 'nyc1'),
         volumePlace: async (p, kind) => {
@@ -108,26 +99,22 @@ export const CONTRACT_SUBJECTS: ContractSubject[] = [
             const offer = (await p.listOffers({ kind: 'gpu' })).find((o) => (o.regions as readonly string[]).includes('nyc2'));
             return offer && { offer, region: 'nyc2' };
         },
-        userDataOf: (fake) => lastBody(fake, 'POST', /^\/v2\/droplets$/)?.user_data,
+        startOf: (fake) => lastBody(fake, 'POST', /^\/v2\/droplets$/)?.user_data,
     },
     {
         name: 'runpod',
         // NVIDIA RTX A5000 on the secure cloud: 0.27 a GPU, 24 GB, stock in US-TX-3 only (EU-RO-1 has none), CUDA 12.8 free (12.4 not).
         cheapestGpuOffer: { provider: 'runpod', id: 'NVIDIA RTX A5000', gpu: 'RTX A5000', vendor: 'nvidia', gpuCount: 1, vramGb: 24, pricePerHour: 0.27,
             billing: { incrementSeconds: 1, minimumSeconds: 0 }, regions: ['US-TX-3'], locations: [{ region: 'US-TX-3', country: 'US' }], cudaVersion: '12.8' },
+        sshUser: 'root',
         make(o = {}) {
             const fake = fakeRunPod();
             return { fake, provider: new RunPod({ apiKey: o.apiKey ?? 'rp-test', fetchImpl: fake.fetchImpl, sleep: noSleep }) };
         },
-        extra: async () => ({ image: CUDA_IMAGE, env: { MODE: 'probe' }, ports: ['8888/http'], command: ['nvidia-smi', '-L'] }),
         anyRegion: 'US-TX-3',
         regions: RUNPOD_ENUMS.regions,
         volumeAskedIn: (fake) => lastBody(fake, 'POST', /^\/v2\/network-volumes$/)?.dataCenter,
         unknownId: 'pod_missing',
-        refused: { userData: '#!/bin/bash\ntrue\n' },
-        anyGpuCount: true,
-        // What its command, nvidia-smi -L, prints.
-        logLine: /^GPU 0: NVIDIA /m,
         elsewhere: (region) => (region === 'EU-RO-1' ? 'US-TX-3' : 'EU-RO-1'),
         // The pod names a stored login: what RunPod holds under it (RunPod reads the host from the image).
         loginOf: (fake) => {
@@ -135,33 +122,27 @@ export const CONTRACT_SUBJECTS: ContractSubject[] = [
             const stored = id ? (fake as ReturnType<typeof fakeRunPod>).state.registries.get(id) : undefined;
             return stored ? { username: stored.username, password: stored.password } : undefined;
         },
+        startOf: (fake) => lastBody(fake, 'POST', /^\/v2\/pods$/)?.entrypoint?.[2],
         runOf: (fake) => {
             const b = lastBody(fake, 'POST', /^\/v2\/pods$/);
-            return b && { image: b.image, env: b.env, command: b.cmd, ports: b.ports };
+            return b && { image: b.image, env: ownEnv(b.env), command: b.cmd, ports: b.ports.filter((p: string) => p !== '22/tcp') };
         },
     },
     {
         name: 'vast',
         // Ask 104: a Tesla T4 with 15360 MB usable (a 16 GB card), dph_total 0.1, in Ohio on machine 14, 4 cores, 16384 MB, 100 GB, CUDA 12.2.
         cheapestGpuOffer: { provider: 'vast', id: '104', gpu: 'T4', vendor: 'nvidia', gpuCount: 1, vramGb: 16, pricePerHour: 0.1, billing: { incrementSeconds: 1, minimumSeconds: 0 },
-            regions: ['Ohio, US', 'machine:14'], locations: [{ region: 'Ohio, US', country: 'US' }, { region: 'machine:14', country: 'US' }], interruptible: false, vcpus: 4, memoryGb: 16, diskGb: 100, cudaVersion: '12.2' },
+            regions: ['machine:14', 'Ohio, US'], locations: [{ region: 'machine:14', country: 'US' }, { region: 'Ohio, US', country: 'US' }], interruptible: false, vcpus: 4, memoryGb: 16, diskGb: 100, cudaVersion: '12.2' },
+        sshUser: 'root',
         make(o = {}) {
             const fake = fakeVast();
             // Snapshots go to a registry of the account's.
             return { fake, provider: new VastAI({ apiKey: o.apiKey ?? 'vast-test', fetchImpl: fake.fetchImpl, sleep: noSleep, snapshots: FAKE_SNAPSHOTS }) };
         },
-        extra: async () => ({ image: CUDA_IMAGE, env: { MODE: 'probe' }, ports: ['8080/tcp'], command: ['nvidia-smi', '-L'] }),
         anyRegion: 'Sweden, SE',
         regions: {},
         unknownId: '1',
-        // An instance has no tags (its userData is a script run before its command).
-        refused: { tags: ['contract'] },
-        logLine: /^GPU 0: NVIDIA /m,
-        // A volume is on one machine: its servers are rented there (the cheapest GPU offer's machine); another machine is elsewhere.
-        volumePlace: async (p) => {
-            const [offer] = await p.listOffers({ kind: 'gpu' });
-            return { offer, region: offer.regions.find((r) => r.startsWith('machine:'))! };
-        },
+        // A volume is on one machine; another machine is elsewhere.
         elsewhere: (region) => (region === 'machine:11' ? 'machine:12' : 'machine:11'),
         // Vast names a volume with letters, digits and underscores only.
         volumeName: (name) => name.replace(/-/g, '_'),
@@ -170,16 +151,21 @@ export const CONTRACT_SUBJECTS: ContractSubject[] = [
             const m = /^-u (\S+) -p (\S+) (\S+)$/.exec(lastBody(fake, 'PUT', /^\/api\/v0\/asks\/\d+\/$/)?.image_login ?? '');
             return m ? { username: m[1], password: m[2], server: m[3] } : undefined;
         },
-        // Ports ride in the env as "-p" keys; a boot script (onstart) runs the command after itself.
+        // The start is the entrypoint (onstart), given its script and then the command.
+        startOf: (fake) => {
+            const b = lastBody(fake, 'PUT', /^\/api\/v0\/asks\/\d+\/$/);
+            return b?.onstart ? b.args?.[1] : undefined;
+        },
+        // Ports ride in the env as "-p" keys.
         runOf: (fake) => {
             const b = lastBody(fake, 'PUT', /^\/api\/v0\/asks\/\d+\/$/);
             if (!b) return undefined;
             const entries = Object.entries((b.env ?? {}) as Record<string, string>);
             const ports = entries.flatMap(([k]) => {
                 const p = /^-p (\d+):\d+(\/udp)?$/.exec(k);
-                return p ? [`${p[1]}/${p[2] ? 'udp' : 'tcp'}`] : [];
+                return p && p[1] !== '22' ? [`${p[1]}/${p[2] ? 'udp' : 'tcp'}`] : [];
             });
-            return { image: b.image, env: Object.fromEntries(entries.filter(([k]) => !k.startsWith('-p '))), command: b.onstart ? b.args?.slice(3) : b.args, ports };
+            return { image: b.image, env: ownEnv(Object.fromEntries(entries.filter(([k]) => !k.startsWith('-p ')))), command: b.onstart ? b.args?.slice(3) : b.args, ports };
         },
     },
     {
@@ -192,15 +178,12 @@ export const CONTRACT_SUBJECTS: ContractSubject[] = [
             const fake = fakeLambda();
             return { fake, provider: new LambdaCloud({ apiKey: o.apiKey ?? 'lambda-test', fetchImpl: fake.fetchImpl, sleep: noSleep }) };
         },
-        // Lambda requires a key: the fake account has one.
-        extra: async (p) => ({ sshKeyIds: [(await (p as LambdaCloud).listSSHKeys())[0].id], userData: '#cloud-config\n' }),
         anyRegion: 'us-east-1',
         regions: LAMBDA_ENUMS.regions,
         volumeAskedIn: (fake) => lastBody(fake, 'POST', /^\/api\/v1\/filesystems$/)?.region,
         unknownId: 'f'.repeat(32),
-        refused: { env: { MODE: 'probe' } },
         elsewhere: (region) => (region === 'us-west-1' ? 'us-east-1' : 'us-west-1'),
-        userDataOf: (fake) => lastBody(fake, 'POST', /\/instance-operations\/launch$/)?.user_data,
+        startOf: (fake) => lastBody(fake, 'POST', /\/instance-operations\/launch$/)?.user_data,
     },
     {
         name: 'scaleway',
@@ -212,7 +195,6 @@ export const CONTRACT_SUBJECTS: ContractSubject[] = [
             const fake = fakeScaleway();
             return { fake, provider: new Scaleway({ apiKey: o.apiKey ?? 'scw-test', projectId: FAKE_SCALEWAY_PROJECT, accessKey: 'SCWFAKEACCESSKEY0000', fetchImpl: fake.fetchImpl, sleep: noSleep }) };
         },
-        extra: async () => ({ userData: '#cloud-config\n' }),
         // Where the fake's H100 has no stock: the type exists there, and a create is refused for want of it.
         anyRegion: 'fr-par-2',
         regions: SCALEWAY_ENUMS.regions,
@@ -224,7 +206,6 @@ export const CONTRACT_SUBJECTS: ContractSubject[] = [
         volumeAskedIn: (fake) => /\/zones\/([^/]+)\/volumes$/.exec([...fake.calls].reverse().find((c) => c.method === 'POST' && /^\/block\/v1\/zones\/[^/]+\/volumes$/.test(c.path))?.path ?? '')?.[1],
         // A server id is a UUID, asked of every zone.
         unknownId: '00000000-0000-4000-8000-ffffffffffff',
-        refused: { env: { MODE: 'probe' } },
         // File Storage is in Paris only: no other region to make one in.
         elsewhere: (zone, kind) => (kind === 'shared' ? undefined : zone === 'fr-par-2' ? 'pl-waw-2' : 'fr-par-2'),
         // File Storage is in Paris only.
@@ -236,6 +217,6 @@ export const CONTRACT_SUBJECTS: ContractSubject[] = [
             return offer && { offer, region: offer.regions.find((r) => r.startsWith('fr-par'))! };
         },
         // Set after the create, as the server's cloud-init user data.
-        userDataOf: (fake) => lastBody(fake, 'PATCH', /\/user_data\/cloud-init$/),
+        startOf: (fake) => lastBody(fake, 'PATCH', /\/user_data\/cloud-init$/),
     },
 ];

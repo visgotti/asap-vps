@@ -6,7 +6,7 @@
 // cannot start the container) and an offer can be taken in seconds, so the next
 // offer is tried, and a dead host's instance deleted first. Runs only when
 // asked, with the key in .env.test (or ~/.config/asap-vps/credentials.env):
-//   ASAP_VPS_LIVE=vast npx jest --config jest.live.config.js VastExtras.live
+//   npm run test:live -- vast VastExtras
 // What the run creates is named after it and deleted at the end; the watchdog
 // (src/testing/live.ts) deletes it if the run dies.
 
@@ -23,7 +23,7 @@ const paid = freeOnly ? it.skip : it;
 const WAIT = { intervalMs: 10_000, timeoutMs: 15 * 60_000 };
 
 (requested ? describe : describe.skip)(`Vast create options: userData and diskGb, against the live API${
-    requested ? '' : ' (set ASAP_VPS_LIVE=vast to run it: it rents a real GPU machine)'}`, () => {
+    requested ? '' : ' (npm run test:live -- vast runs it: it rents a real GPU machine)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     let p: VastAI;
@@ -31,18 +31,18 @@ const WAIT = { intervalMs: 10_000, timeoutMs: 15 * 60_000 };
     let refused = false;
 
     /** The cheapest offers that run the test image, tried in turn: a taken offer or a dead host moves on to the next. */
-    const rentRunning = async (o: Omit<CreateServerOptions<VastTypes>, 'offer'>): Promise<Server<VastInstance>> => {
+    const rentRunning = async (o: Omit<CreateServerOptions<VastTypes>, 'offer'>): Promise<Server<VastTypes>> => {
         const offers = (await p.listOffers({ maxPricePerHour, minCudaVersion: TEST_IMAGE_CUDA })).slice(0, 8);
         if (!offers.length) throw new Error(`no GPU at or under $${maxPricePerHour}/h runs CUDA ${TEST_IMAGE_CUDA} right now`);
         for (const offer of offers) {
-            let made: Server<VastInstance> | undefined;
+            let made: Server<VastTypes> | undefined;
             try {
                 made = await p.createServer({ ...o, offer });
                 return await p.waitUntilRunning(made.id, WAIT);
             } catch (e) {
                 if (!(e instanceof CapacityError) && !(made && e instanceof ProviderError)) throw e;
                 // A dead host (its container never starts): delete what was rented, verified, and try the next machine.
-                if (made) expect(await p.deleteServerAndWait(made.id, WAIT)).toBe(true);
+                if (made) await p.deleteServer(made.id, WAIT);
             }
         }
         throw new Error('no offer could be rented and started');
@@ -83,14 +83,14 @@ const WAIT = { intervalMs: 10_000, timeoutMs: 15 * 60_000 };
 
     paid('userData runs before the command in the same container (its file is there for the command), and the disk is the size asked for', async () => {
         const s = await rentRunning({
-            name: runName, image: TEST_IMAGE, minCudaVersion: TEST_IMAGE_CUDA, diskGb: 24,
+            name: runName, diskGb: 24,
             userData: `#!/bin/bash\necho "asap-vps-booted=${runName}" > /tmp/asap-vps-boot\necho "asap-vps-script=ran"`,
-            command: ['bash', '-c', 'echo "asap-vps-cmd=$(cat /tmp/asap-vps-boot)"; sleep 3600'],
+            container: { image: TEST_IMAGE, minCudaVersion: TEST_IMAGE_CUDA, command: ['bash', '-c', 'echo "asap-vps-cmd=$(cat /tmp/asap-vps-boot)"; sleep 3600'] },
         });
         const logs = await logShows(s.id, ['asap-vps-script=ran', `asap-vps-cmd=asap-vps-booted=${runName}`]);
         expect(logs).toContain('asap-vps-script=ran');
         expect(logs).toContain(`asap-vps-cmd=asap-vps-booted=${runName}`);
         expect(Math.round(Number((s.raw as VastInstance & { disk_space?: number }).disk_space))).toBe(24);
-        expect(await p.deleteServerAndWait(s.id, WAIT)).toBe(true);
+        await p.deleteServer(s.id, WAIT);
     }, 45 * 60_000);
 });

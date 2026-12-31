@@ -1,177 +1,79 @@
+// A pipeline's steps, run on a machine whose commands really run (in a
+// directory of the test's): what each came to, and what a failure stops.
+
+import { RemoteCommandError } from '../errors';
+import { standInMachine, StandInMachine } from '../testing/ssh';
+import type { SetupStepResult } from '../types';
 import { SetupPipeline } from './SetupPipeline';
-import { PLATFORM } from '../constants';
-import type { NodeSSH } from 'node-ssh';
-import type { ISetupStep, SetupStepResult, SetupContext } from '../types';
-
-function createMockSSH(execResults: Record<string, { stdout: string; stderr: string; code: number }> = {}): NodeSSH {
-    return {
-        execCommand: jest.fn(async (cmd: string) => {
-            return execResults[cmd] ?? { stdout: '', stderr: '', code: 0 };
-        }),
-    } as unknown as NodeSSH;
-}
-
-function createMockStep(name: string, result: Partial<SetupStepResult> = {}): ISetupStep {
-    return {
-        name,
-        execute: jest.fn(async () => ({
-            step: name,
-            success: true,
-            ...result,
-        })),
-    };
-}
 
 describe('SetupPipeline', () => {
-    describe('addStep / addSteps / getSteps', () => {
-        it('should add a single step', () => {
-            const pipeline = new SetupPipeline(PLATFORM.UBUNTU_24);
-            const step = createMockStep('step-1');
-            pipeline.addStep(step);
+    let box: StandInMachine;
+    beforeEach(() => { box = standInMachine({ username: 'ubuntu', tools: { systemctl: '[ "$2" != broken ] || exit 5' } }); });
+    afterEach(() => box.remove());
 
-            expect(pipeline.getSteps()).toHaveLength(1);
-            expect(pipeline.getSteps()[0]).toBe(step);
-        });
-
-        it('should support fluent chaining', () => {
-            const pipeline = new SetupPipeline(PLATFORM.UBUNTU_24);
-            const result = pipeline.addStep(createMockStep('a')).addStep(createMockStep('b'));
-
-            expect(result).toBe(pipeline);
-            expect(pipeline.getSteps()).toHaveLength(2);
-        });
-
-        it('should add multiple steps at once', () => {
-            const pipeline = new SetupPipeline(PLATFORM.UBUNTU_24);
-            const steps = [createMockStep('a'), createMockStep('b'), createMockStep('c')];
-            pipeline.addSteps(steps);
-
-            expect(pipeline.getSteps()).toHaveLength(3);
-        });
+    it('runs the steps in order on the machine, and gives what each returned: a text, a command\'s output, or nothing', async () => {
+        const results = await new SetupPipeline()
+            .addStep('text', async () => 'as it is')
+            .addStep('command', (m) => m.run('echo first; echo second'))
+            .addStep('silent', (m) => m.sudo('systemctl restart app'))
+            .addStep('nothing', async (m) => m.writeFile('done.txt', 'yes'))
+            .addStep('who', async (m) => m.login)
+            .execute(box.machine);
+        expect(results).toEqual([
+            { step: 'text', success: true, output: 'as it is' },
+            { step: 'command', success: true, output: 'first\nsecond' },
+            { step: 'silent', success: true },
+            { step: 'nothing', success: true },
+            { step: 'who', success: true, output: 'ubuntu@198.51.100.7' },
+        ]);
+        expect([box.calls(), await box.machine.readFile('done.txt')]).toEqual([['root: systemctl restart app'], 'yes']);
     });
 
-    describe('execute', () => {
-        it('should execute all steps in order and return results', async () => {
-            const pipeline = new SetupPipeline(PLATFORM.UBUNTU_22);
-            const step1 = createMockStep('step-1');
-            const step2 = createMockStep('step-2');
-            pipeline.addSteps([step1, step2]);
-
-            const ssh = createMockSSH();
-            const results = await pipeline.execute(ssh, '1.2.3.4');
-
-            expect(results).toHaveLength(2);
-            expect(results[0]).toEqual({ step: 'step-1', success: true });
-            expect(results[1]).toEqual({ step: 'step-2', success: true });
-
-            // Verify context passed to steps
-            const context = (step1.execute as jest.Mock).mock.calls[0][1] as SetupContext;
-            expect(context.platform).toBe(PLATFORM.UBUNTU_22);
-            expect(context.platformFamily).toBe('debian');
-            expect(context.ip).toBe('1.2.3.4');
-        });
-
-        it('should pass serverData in context when provided', async () => {
-            const pipeline = new SetupPipeline(PLATFORM.CENTOS_9);
-            const step = createMockStep('check');
-            pipeline.addStep(step);
-
-            const ssh = createMockSSH();
-            const serverData = { ip: '10.0.0.1', id: 'srv-1' };
-            await pipeline.execute(ssh, '10.0.0.1', serverData);
-
-            const context = (step.execute as jest.Mock).mock.calls[0][1] as SetupContext;
-            expect(context.platformFamily).toBe('rhel');
-            expect(context.serverData).toBe(serverData);
-        });
-
-        it('should stop on failure when stopOnFailure is true', async () => {
-            const pipeline = new SetupPipeline(PLATFORM.UBUNTU_24, { stopOnFailure: true });
-            const step1 = createMockStep('fail', { success: false, message: 'boom' });
-            const step2 = createMockStep('never-runs');
-            pipeline.addSteps([step1, step2]);
-
-            const results = await pipeline.execute(createMockSSH(), '1.2.3.4');
-
-            expect(results).toHaveLength(1);
-            expect(results[0].success).toBe(false);
-            expect(step2.execute).not.toHaveBeenCalled();
-        });
-
-        it('should continue past failures when stopOnFailure is false', async () => {
-            const pipeline = new SetupPipeline(PLATFORM.UBUNTU_24, { stopOnFailure: false });
-            const step1 = createMockStep('fail', { success: false });
-            const step2 = createMockStep('still-runs');
-            pipeline.addSteps([step1, step2]);
-
-            const results = await pipeline.execute(createMockSSH(), '1.2.3.4');
-
-            expect(results.map((r) => [r.step, r.success])).toEqual([['fail', false], ['still-runs', true]]);
-            expect(step2.execute).toHaveBeenCalledTimes(1);
-        });
-
-        it('should call onStepStart and onStepComplete callbacks', async () => {
-            const onStepStart = jest.fn();
-            const onStepComplete = jest.fn();
-            const pipeline = new SetupPipeline(PLATFORM.UBUNTU_24, { onStepStart, onStepComplete });
-            pipeline.addSteps([createMockStep('a'), createMockStep('b')]);
-
-            await pipeline.execute(createMockSSH(), '1.2.3.4');
-
-            expect(onStepStart).toHaveBeenCalledTimes(2);
-            expect(onStepStart).toHaveBeenNthCalledWith(1, 'a');
-            expect(onStepStart).toHaveBeenNthCalledWith(2, 'b');
-
-            expect(onStepComplete).toHaveBeenCalledTimes(2);
-            expect(onStepComplete.mock.calls[0][0].step).toBe('a');
-            expect(onStepComplete.mock.calls[1][0].step).toBe('b');
-        });
-
-        it('should return empty results for empty pipeline', async () => {
-            const pipeline = new SetupPipeline(PLATFORM.UBUNTU_24);
-            const results = await pipeline.execute(createMockSSH(), '1.2.3.4');
-            expect(results).toEqual([]);
-        });
+    it('a command that fails without a word fails its step, and the steps after it do not run', async () => {
+        const results = await new SetupPipeline()
+            .addStep('restart', async (m) => {
+                await m.sudo('systemctl restart broken');
+                return 'restarted';
+            })
+            .addStep('after', (m) => m.sudo('systemctl restart app'))
+            .execute(box.machine);
+        expect(results).toEqual([{ step: 'restart', success: false, error: expect.any(RemoteCommandError) }]);
+        const { error } = results[0];
+        expect([(error as RemoteCommandError).code, error!.message]).toEqual([5, 'ubuntu@198.51.100.7: `systemctl restart broken` exited 5']);
+        expect(box.calls()).toEqual(['root: systemctl restart broken']);
     });
 
-    describe('detectPlatform', () => {
-        const cases: Array<[string, PLATFORM]> = [
-            ['PRETTY_NAME="Ubuntu 24.04 LTS"', PLATFORM.UBUNTU_24],
-            ['PRETTY_NAME="Ubuntu 22.04.3 LTS"', PLATFORM.UBUNTU_22],
-            ['PRETTY_NAME="Ubuntu 20.04.6 LTS"', PLATFORM.UBUNTU_20],
-            ['PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"', PLATFORM.DEBIAN_12],
-            ['PRETTY_NAME="Debian GNU/Linux 11 (bullseye)"', PLATFORM.DEBIAN_11],
-            ['PRETTY_NAME="Rocky Linux 9.3"', PLATFORM.ROCKY_9],
-            ['PRETTY_NAME="Rocky Linux 8.9"', PLATFORM.ROCKY_8],
-            ['PRETTY_NAME="AlmaLinux 9.3"', PLATFORM.ALMA_9],
-            ['PRETTY_NAME="AlmaLinux 8.9"', PLATFORM.ALMA_8],
-            ['PRETTY_NAME="CentOS Stream 9"', PLATFORM.CENTOS_9],
-            ['PRETTY_NAME="CentOS Linux 7"', PLATFORM.CENTOS_7],
-            ['PRETTY_NAME="Fedora Linux 39"', PLATFORM.FEDORA],
-        ];
+    it('with stopOnFailure false the steps after a failure run all the same, and the failure is still one', async () => {
+        const results = await new SetupPipeline({ stopOnFailure: false })
+            .addStep('bad', (m) => m.run('exit 3'))
+            .addStep('good', (m) => m.run('echo on'))
+            .execute(box.machine);
+        expect(results.map((r) => [r.step, r.success, r.output])).toEqual([['bad', false, undefined], ['good', true, 'on']]);
+    });
 
-        it.each(cases)('should detect %s as %s', async (osRelease, expected) => {
-            const ssh = createMockSSH({
-                'cat /etc/os-release': { stdout: osRelease, stderr: '', code: 0 },
-            });
-            const result = await SetupPipeline.detectPlatform(ssh);
-            expect(result).toBe(expected);
-        });
+    it('a step that throws anything, at once or later, has failed with it: the pipeline does not throw', async () => {
+        const thrown = [new Error('no such app'), 'a string'];
+        const pipeline = new SetupPipeline({ stopOnFailure: false })
+            .addStep('at once', () => { throw thrown[0]; })
+            .addStep('a string', async () => { throw thrown[1]; });
+        const [first, second] = await pipeline.execute(box.machine);
+        expect([first.error, second.error?.message]).toEqual([thrown[0], 'a string']);
+    });
 
-        it('should default to UBUNTU_24 for unknown OS', async () => {
-            const ssh = createMockSSH({
-                'cat /etc/os-release': { stdout: 'PRETTY_NAME="Unknown OS"', stderr: '', code: 0 },
-            });
-            const result = await SetupPipeline.detectPlatform(ssh);
-            expect(result).toBe(PLATFORM.UBUNTU_24);
-        });
+    it('says when each step begins and what it came to, in order, a failure and a callback-only options object included', async () => {
+        const told: Array<string | SetupStepResult> = [];
+        const options = { onStepStart: (s: string) => void told.push(s), onStepComplete: (r: SetupStepResult) => void told.push(r) };
+        const results = await new SetupPipeline(options)
+            .addStep('a', async () => 'one')
+            .addStep('b', (m) => m.run('false'))
+            .addStep('c', async () => 'never')
+            .execute(box.machine);
+        // Options that do not say stop at a failure like none at all.
+        expect(results.map((r) => r.step)).toEqual(['a', 'b']);
+        expect(told).toEqual(['a', results[0], 'b', results[1]]);
+    });
 
-        it('should be case-insensitive', async () => {
-            const ssh = createMockSSH({
-                'cat /etc/os-release': { stdout: 'PRETTY_NAME="UBUNTU 24.04 LTS"', stderr: '', code: 0 },
-            });
-            const result = await SetupPipeline.detectPlatform(ssh);
-            expect(result).toBe(PLATFORM.UBUNTU_24);
-        });
+    it('with no steps there is nothing to run: no results, and nothing is sent', async () => {
+        expect([await new SetupPipeline().execute(box.machine), box.calls()]).toEqual([[], []]);
     });
 });

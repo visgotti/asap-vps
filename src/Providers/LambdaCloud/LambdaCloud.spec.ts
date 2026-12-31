@@ -2,12 +2,12 @@
 // what is particular to it beyond the shared contract (../contract.spec.ts),
 // and Lambda's launch limits (spec 1.10.0, cloud.lambda.ai/api/v1/openapi.json):
 // exactly one SSH key, names up to 64 characters, tag keys in Lambda's format,
-// each refused before anything is sent; and filesystems (its volumes): no size,
-// mounted at launch under /home, /lambda/nfs or /data, never deleted in use.
+// each refused before anything is sent; and filesystems (its volumes): of any
+// size, mounted at launch under /home, /lambda/nfs or /data, never deleted in use.
 
 import { MACHINE_TYPES } from '../../constants';
 import { authorizeKeysScript } from '../../Core/utils';
-import { AuthError, CapacityError, isRetriable, NotFoundError, NotSupportedError, ProviderError, QuotaError } from '../../errors';
+import { AuthError, CapacityError, isRetriable, NotFoundError, ProviderError, QuotaError } from '../../errors';
 import { fakeLambda } from '../../testing/fakes/lambda';
 import { json, testPublicKey } from '../../testing/fakes/util';
 import { LambdaCloud } from './LambdaCloud';
@@ -36,25 +36,33 @@ describe('LambdaCloud', () => {
     it('launches with key NAMES, an image id or family, and key=value tags', async () => {
         const { p, fake } = make();
         const [key] = await p.listSSHKeys();
-        await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: [key.id], image: 'lambda-stack-24-04', tags: ['team=ml', 'scratch'] });
-        await p.createServer({ name: 'b', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'], image: '43336648-096d-4cba-9aa2-f9bb7727639d' });
+        await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: [key.id], image: { id: 'lambda-stack-24-04' }, tags: ['team=ml', 'scratch'] });
+        await p.createServer({ name: 'b', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'], image: { id: '43336648-096d-4cba-9aa2-f9bb7727639d' } });
         const bodies = fake.calls.filter((c) => c.path === '/api/v1/instance-operations/launch').map((c) => c.body);
         expect(bodies[0]).toMatchObject({ ssh_key_names: ['laptop'], image: { family: 'lambda-stack-24-04' }, tags: [{ key: 'team', value: 'ml' }, { key: 'scratch', value: '' }] });
         expect(bodies[1]).toMatchObject({ ssh_key_names: ['laptop'], image: { id: '43336648-096d-4cba-9aa2-f9bb7727639d' } });
     });
 
-    it('needs a key and a region; an unknown key is refused before anything launches', async () => {
+    it('needs a key; one the account does not hold is refused before anything launches; a type named by its id goes where its offer would', async () => {
         const { p, fake } = make();
-        await expect(p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1' })).rejects.toThrow(/SSH key/);
-        await expect(p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['nope'] })).rejects.toThrow(/no SSH key "nope"/);
-        // An offer given by its id has no regions of its own to pick from.
-        await expect(p.createServer({ name: 'a', offer: 'gpu_1x_a10', sshKeyIds: ['laptop'] })).rejects.toThrow('an instance needs a region (one of the offer\'s regions)');
-        expect(fake.calls.filter((c) => c.path === '/api/v1/instance-operations/launch')).toHaveLength(0);
+        // @ts-expect-error Lambda's launch takes a key: createServer needs one
+        await expect(p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1' })).rejects.toThrow('lambda: Lambda requires an SSH key (sshKeys): its launch takes exactly one');
+        await expect(p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['nope'] })).rejects.toThrow('lambda: no SSH key "nope" on the account (addSSHKey adds one)');
+        const launches = () => fake.calls.filter((c) => c.path === '/api/v1/instance-operations/launch');
+        expect(launches()).toHaveLength(0);
+        await p.createServer({ name: 'a', offer: 'gpu_1x_a10', sshKeys: ['laptop'] });
+        expect(launches().map((c) => c.body.region_name)).toEqual(['us-east-1']);
+        // A type with capacity nowhere has no region to pick.
+        const none = (await p.listOffers({ includeUnavailable: true })).find((o) => !o.regions.length)!;
+        await expect(p.createServer({ name: 'b', offer: none.id, sshKeys: ['laptop'] })).rejects.toMatchObject({
+            name: 'CapacityError', message: `lambda: offer ${none.id} has no stock anywhere right now: pick an offer with regions, or ask for a region`,
+        });
+        expect(launches()).toHaveLength(1);
     });
 
     it('an image by the library\'s names is the newest of Lambda\'s family for it: plain Ubuntu, or with cuda Lambda Stack; it has none of Ubuntu 20.04', async () => {
         const { p, fake } = make();
-        const launch = { name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1' as const, sshKeyIds: ['laptop'] };
+        const launch = { name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1' as const, sshKeys: ['laptop'] };
         const images: Array<[Parameters<LambdaCloud['createServer']>[0]['image'], string]> = [
             [MACHINE_TYPES.UBUNTU_24, 'ubuntu-24-04'], [MACHINE_TYPES.UBUNTU_22, 'ubuntu-22-04'], [{ os: 'ubuntu24' }, 'ubuntu-24-04'],
             [{ os: 'ubuntu24', cuda: '12.8' }, 'lambda-stack-24-04'], [{ os: MACHINE_TYPES.UBUNTU_22, cuda: '13.0' }, 'lambda-stack-22-04'],
@@ -62,10 +70,12 @@ describe('LambdaCloud', () => {
         for (const [image] of images) await p.createServer({ ...launch, image });
         const launches = () => fake.calls.filter((c) => c.path === '/api/v1/instance-operations/launch');
         expect(launches().map((c) => c.body.image)).toEqual(images.map(([, family]) => ({ family })));
+        // @ts-expect-error Lambda has no Ubuntu 20.04
         await expect(p.createServer({ ...launch, image: MACHINE_TYPES.UBUNTU_20 }))
-            .rejects.toMatchObject({ name: 'NotSupportedError', message: 'lambda: image "ubuntu20" (MACHINE_TYPES has no lambda image by that name) is not supported' });
+            .rejects.toMatchObject({ name: 'NotSupportedError', message: 'lambda: image "ubuntu20" (lambda has no image of that Ubuntu) is not supported' });
+        // @ts-expect-error nor with CUDA
         await expect(p.createServer({ ...launch, image: { os: 'ubuntu20', cuda: '12.8' } }))
-            .rejects.toMatchObject({ name: 'NotSupportedError', message: 'lambda: image "ubuntu20" with cuda (lambda has no GPU image of that Ubuntu) is not supported' });
+            .rejects.toMatchObject({ name: 'NotSupportedError', message: 'lambda: image "ubuntu20" (lambda has no GPU image of that Ubuntu) is not supported' });
         expect(launches()).toHaveLength(images.length);
     });
 
@@ -73,7 +83,7 @@ describe('LambdaCloud', () => {
         const waits: number[] = [];
         const fake = fakeLambda();
         const p = new LambdaCloud({ apiKey: 'lambda-test', fetchImpl: fake.fetchImpl, sleep: async (ms) => { waits.push(ms); } });
-        const launch = { name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1' as const, sshKeyIds: ['laptop'] };
+        const launch = { name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1' as const, sshKeys: ['laptop'] };
         const { id } = await p.waitUntilRunning((await p.createServer(launch)).id, fast);
         const since = (from: number) => fake.calls.slice(from).map((c) => `${c.method} ${c.path}`);
         let from = fake.calls.length;
@@ -115,17 +125,19 @@ describe('LambdaCloud', () => {
         const images: Array<[string, Record<string, string>]> = [
             [hex, { id: hex }], [uuid, { id: uuid }], [`family-${hex}`, { family: `family-${hex}` }], [`${hex}-v2`, { family: `${hex}-v2` }], [`${uuid}-v2`, { family: `${uuid}-v2` }],
         ];
-        for (const [image] of images) await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'], image });
+        for (const [id] of images) await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'], image: { id } });
         expect(fake.calls.filter((c) => c.path === '/api/v1/instance-operations/launch').map((c) => c.body.image)).toEqual(images.map(([, sent]) => sent));
     });
 
-    it('reads the GPU count an instance type\'s name states, and refuses a gpuCount other than it before anything launches', async () => {
-        expect(['gpu_8x_a100_80gb_sxm4', 'gpu_1x_a10', 'gpu_16x_b200', 'cpu_4x_general', 'my_gpu_2x_a10'].map((t) => LambdaCloud.gpuCountOf(t))).toEqual([8, 1, 16, undefined, undefined]);
+    it('an instance has the disk its type says: one asked for with more is refused before anything launches', async () => {
         const { p, fake } = make();
-        const o = { name: 'a', offer: 'gpu_8x_a100_80gb_sxm4', region: 'us-east-1' as const, sshKeyIds: ['laptop'] };
-        await expect(p.createServer({ ...o, gpuCount: 1 })).rejects.toThrow('createServer option "gpuCount" 1: this offer has 8 GPU(s); pick an offer with 1 is not supported');
+        const [offer] = await p.listOffers({ gpus: ['A10'] });
+        const o = { name: 'a', offer, sshKeys: ['laptop'] };
+        await expect(p.createServer({ ...o, diskGb: offer.diskGb! + 1 })).rejects.toMatchObject({
+            name: 'CapacityError', message: `lambda: offer gpu_1x_a10 has a ${offer.diskGb} GB disk, less than the ${offer.diskGb! + 1} GB asked for (diskGb): pick one with more`,
+        });
         expect(fake.calls.filter((c) => c.path === '/api/v1/instance-operations/launch')).toEqual([]);
-        await expect(p.createServer({ ...o, gpuCount: 8 })).resolves.toMatchObject({ name: 'a', gpuCount: 8 });
+        await expect(p.createServer({ ...o, diskGb: offer.diskGb })).resolves.toMatchObject({ name: 'a', offerId: 'gpu_1x_a10' });
     });
 
     it('a launch that answers no instance id is an error; an instance not listed yet is what the launch said of it', async () => {
@@ -133,16 +145,16 @@ describe('LambdaCloud', () => {
         const launch = '/api/v1/instance-operations/launch';
         const none = new LambdaCloud({ apiKey: 'lambda-test', sleep: noSleep,
             fetchImpl: answering(fake, (_, path) => (path === launch ? json(200, { data: { instance_ids: [] } }) : undefined)) });
-        await expect(none.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'] })).rejects.toThrow('lambda: the launch returned no instance id');
+        await expect(none.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'] })).rejects.toThrow('lambda: the launch returned no instance id');
         // Launched, but the read of it answers that it does not exist (yet).
         const p = new LambdaCloud({ apiKey: 'lambda-test', sleep: noSleep,
             fetchImpl: answering(fake, (method, path) => (method === 'GET' && path.startsWith('/api/v1/instances/')
                 ? json(404, { error: { code: 'global/object-does-not-exist', message: 'Specified instance does not exist.' } }) : undefined)) });
-        const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'] });
+        const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'], tags: ['team=ml'] });
         const id = [...fake.state.instances.keys()].pop()!;
         expect(s).toEqual({
-            provider: 'lambda', id, name: 'a', status: 'pending', providerStatus: 'booting', offerId: 'gpu_1x_a10', region: 'us-east-1', country: 'US', billing: LambdaCloud.BILLING,
-            raw: { id, name: 'a', status: 'booting', ssh_key_names: ['laptop'], region: { name: 'us-east-1', description: '' } },
+            provider: 'lambda', id, name: 'a', status: 'pending', providerStatus: 'booting', offerId: 'gpu_1x_a10', region: 'us-east-1', country: 'US', billing: LambdaCloud.BILLING, tags: ['team=ml'],
+            raw: { id, name: 'a', status: 'booting', ssh_key_names: ['laptop'], region: { name: 'us-east-1', description: '' }, tags: [{ key: 'team', value: 'ml' }] },
         });
     });
 
@@ -154,7 +166,7 @@ describe('LambdaCloud', () => {
 
     it('the account quota is a QuotaError', async () => {
         const { p } = make({ instanceQuota: 1 });
-        await expect(p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'] })).rejects.toBeInstanceOf(QuotaError);
+        await expect(p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'] })).rejects.toBeInstanceOf(QuotaError);
     });
 
     it('reads each answer a launch documents by its code, whatever status carries it', async () => {
@@ -178,7 +190,7 @@ describe('LambdaCloud', () => {
                 ? new Response(JSON.stringify({ error: { code, message: 'refused', suggestion: 'see the docs' } }), { status, headers: { 'content-type': 'application/json' } })
                 : fake.fetchImpl(url, init))) as typeof fetch;
             const p = new LambdaCloud({ apiKey: 'lambda-test', fetchImpl: answering, sleep: noSleep });
-            const e = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'] }).catch((x) => x);
+            const e = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'] }).catch((x) => x);
             expect([code, status, e.constructor.name, e.code, isRetriable(e)]).toEqual([code, status, kind.name, code, retriable]);
             expect(e.message).toContain('(see the docs)');
         }
@@ -200,35 +212,31 @@ describe('LambdaCloud', () => {
 
     it('lists GPU instances, CPU instances, or both (the default); logs in as ubuntu', async () => {
         const { p } = make();
-        const cpu = await p.createServer({ name: 'cpu', offer: 'cpu_4x_general', region: 'us-east-1', sshKeyIds: ['laptop'] });
-        const gpu = await p.createServer({ name: 'gpu', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'] });
+        const cpu = await p.createServer({ name: 'cpu', offer: 'cpu_4x_general', region: 'us-east-1', sshKeys: ['laptop'] });
+        const gpu = await p.createServer({ name: 'gpu', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'] });
         expect((await p.listServers({ kind: 'gpu' })).map((s) => s.id)).not.toContain(cpu.id);
         expect((await p.listServers({ kind: 'cpu' })).map((s) => s.id)).toEqual([cpu.id]);
         expect((await p.listServers()).map((s) => s.id)).toEqual(expect.arrayContaining([cpu.id, gpu.id]));
         expect((await p.waitUntilRunning(gpu.id, fast)).ssh).toMatchObject({ port: 22, username: 'ubuntu' });
     });
 
-    it('a terminating instance is not yet gone', async () => {
-        const { p } = make();
-        const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'] });
-        await p.waitUntilRunning(s.id, fast);
-        await p.deleteServer(s.id);
-        expect((await p.getServer(s.id))?.status).toBe('terminating');
-        expect((await p.getServer(s.id))?.status).toBe('terminated');
-        expect(await p.getServer(s.id)).toBeNull();
-    });
-
-    it('deleteServerAndWait says false when the instance is still terminating at the timeout', async () => {
-        const { p } = make({ terminateReads: 1e9 });
-        const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'] });
-        await p.waitUntilRunning(s.id, fast);
-        expect(await p.deleteServerAndWait(s.id, { timeoutMs: 0 })).toBe(false);
-        expect((await p.getServer(s.id))?.status).toBe('terminating');
+    it('a terminating instance is not yet gone: its delete waits, and one that outlasts the wait may still bill', async () => {
+        const { p, fake } = make();
+        const s = await p.waitUntilRunning(await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'] }), fast);
+        // As Lambda takes a terminate: the instance reads as terminating, then as terminated, then is not there.
+        await fake.fetchImpl('https://cloud.lambda.ai/api/v1/instance-operations/terminate', { method: 'POST', headers: { authorization: 'Bearer lambda-test' }, body: JSON.stringify({ instance_ids: [s.id] }) });
+        expect([(await p.getServer(s))?.status, (await p.getServer(s))?.status, await p.getServer(s)]).toEqual(['terminating', 'terminated', null]);
+        const { p: slow } = make({ terminateReads: 1e9 });
+        const t = await slow.waitUntilRunning(await slow.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'] }), fast);
+        await expect(slow.deleteServer(t, { timeoutMs: 0 })).rejects.toMatchObject({
+            code: 'timeout', message: `lambda: server ${t.id} is not deleted after 0 s (still terminating (terminating) after its delete was accepted): it may still bill`,
+        });
+        expect((await slow.getServer(t))?.status).toBe('terminating');
     });
 
     it('reads every status word Lambda reports: unhealthy is an error, preempted is gone', async () => {
         const { fake, p } = make();
-        const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'] });
+        const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'] });
         await p.waitUntilRunning(s.id, fast);
         fake.state.instances.get(s.id).status = 'unhealthy';
         expect(await p.getServer(s.id)).toMatchObject({ status: 'error', providerStatus: 'unhealthy' });
@@ -251,39 +259,38 @@ describe('LambdaCloud launch limits', () => {
         const [key] = await p.listSSHKeys();
         const [second, third] = [await p.addSSHKey(testPublicKey('two'), 'second'), await p.addSSHKey(testPublicKey('three'), 'third')];
         const launch = { offer: 'gpu_1x_a10', region: 'us-east-1' as const };
-        const one = await p.createServer({ name: 'one-key', ...launch, sshKeyIds: [key.id] });
+        const one = await p.createServer({ name: 'one-key', ...launch, sshKeys: [key.id] });
         // One key: named at the launch, and no user data for it.
         expect(launches(fake).pop()?.body).toMatchObject({ ssh_key_names: ['laptop'] });
         expect(launches(fake).pop()?.body.user_data).toBeUndefined();
-        const three = await p.createServer({ name: 'three-keys', ...launch, sshKeyIds: [second.id, key.id, third.id] });
+        const three = await p.createServer({ name: 'three-keys', ...launch, sshKeys: [second.id, key.id, third.id] });
         const body = launches(fake).pop()?.body;
         expect(body.ssh_key_names).toEqual(['second']);
         expect(body.user_data).toBe(`#!/bin/sh\n${authorizeKeysScript([key.publicKey, third.publicKey], 'ubuntu')}`);
         // Each instance's sshd takes the keys it was launched with, and no other.
         const taken = async (id: string) => fake.machine!((await p.waitUntilRunning(id, fast)).ip!)!.keys;
         expect(await taken(one.id)).toEqual([key.publicKey]);
-        expect(await p.deleteServerAndWait(one.id, fast)).toBe(true);
+        await p.deleteServer(one.id, fast);
         expect(await taken(three.id)).toEqual([second.publicKey, key.publicKey, third.publicKey]);
-        // Beside user data of the caller's own, which still runs.
-        await p.createServer({ name: 'with-script', ...launch, sshKeyIds: [key.id, second.id], userData: '#!/bin/bash\necho mine\n' });
+        // Before user data of the caller's own: a script that fails locks nobody out.
+        await p.createServer({ name: 'with-script', ...launch, sshKeys: [key.id, second.id], userData: '#!/bin/bash\necho mine\n' });
         const doc = launches(fake).pop()?.body.user_data as string;
         expect(doc).toMatch(/^Content-Type: multipart\/mixed/);
-        expect(doc.indexOf('echo mine')).toBeLessThan(doc.indexOf('asap_vps_keys \'ubuntu\''));
+        expect(doc.indexOf('asap_vps_keys \'ubuntu\'')).toBeGreaterThan(0);
+        expect(doc.indexOf('asap_vps_keys \'ubuntu\'')).toBeLessThan(doc.indexOf('echo mine'));
     });
 
-    it('needs a key: its launch takes none without one, refused before Lambda is asked', async () => {
+    it('an empty list of keys is none: refused before Lambda is asked for anything', async () => {
         const { p, fake } = make();
-        for (const sshKeyIds of [undefined, []]) {
-            await expect(p.createServer({ name: 'no-key', offer: 'gpu_1x_a10', region: 'us-east-1', ...(sshKeyIds ? { sshKeyIds } : {}) }))
-                .rejects.toMatchObject({ name: 'ProviderError', message: 'lambda: Lambda requires an SSH key (sshKeyIds): its launch takes exactly one, by name' });
-        }
-        expect(launches(fake)).toHaveLength(0);
+        await expect(p.createServer({ name: 'no-key', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: [] }))
+            .rejects.toMatchObject({ name: 'ProviderError', message: 'lambda: Lambda requires an SSH key (sshKeys): its launch takes exactly one' });
+        expect(fake.calls).toEqual([]);
     });
 
     it('refuses a name over 64 characters and a tag key Lambda rejects; accepts its own format', async () => {
         const { p, fake } = make();
         const [key] = await p.listSSHKeys();
-        const base = { offer: 'gpu_1x_a10', region: 'us-east-1' as const, sshKeyIds: [key.id] };
+        const base = { offer: 'gpu_1x_a10', region: 'us-east-1' as const, sshKeys: [key.id] };
         await expect(p.createServer({ ...base, name: 'x'.repeat(65) })).rejects.toThrow(/at most 64/);
         for (const tag of ['Owner=me', 'my_tag=1', 'a=1', 'lambda-ai-x=1', `ok=${'v'.repeat(129)}`]) {
             await expect(p.createServer({ ...base, name: 'tagged', tags: [tag] })).rejects.toBeInstanceOf(ProviderError);
@@ -293,6 +300,7 @@ describe('LambdaCloud launch limits', () => {
         expect(launches(fake)).toHaveLength(0);
         await expect(p.createServer({ ...base, name: 'tagged', tags: ['team:gpu=render', 'env'] })).resolves.toMatchObject({ name: 'tagged' });
         expect(launches(fake)[0].body.tags).toEqual([{ key: 'team:gpu', value: 'render' }, { key: 'env', value: '' }]);
+        expect((await p.listServers()).find((s) => s.name === 'tagged')?.tags).toEqual(['team:gpu=render', 'env']);
         // A value of 128 characters is Lambda's longest.
         await expect(p.createServer({ ...base, name: 'longest', tags: [`ok=${'v'.repeat(128)}`] })).resolves.toMatchObject({ name: 'longest' });
         expect(launches(fake)[1].body.tags).toEqual([{ key: 'ok', value: 'v'.repeat(128) }]);
@@ -307,6 +315,11 @@ describe('Lambda filesystems', () => {
     };
     const launches = (fake: ReturnType<typeof fakeLambda>) => fake.calls.filter((c) => c.path === '/api/v1/instance-operations/launch').map((c) => c.body);
     const reads = (fake: ReturnType<typeof fakeLambda>) => fake.calls.filter((c) => c.method === 'GET' && c.path === '/api/v1/filesystems').length;
+    /** The instance ended by someone else: gone, and nothing waited for its filesystems. */
+    const terminated = async (p: LambdaCloud, id: string) => {
+        await p.api.call('POST', '/api/v1/instance-operations/terminate', { instance_ids: [id] });
+        while (await p.getServer(id)) { /* the fake moves on with every read */ }
+    };
     /** A provider whose clock moves only as it sleeps: a wait that never ends runs out at once, however long it is. */
     const clocked = async (fake: ReturnType<typeof fakeLambda>, run: (p: LambdaCloud) => Promise<void>) => {
         let now = Date.now();
@@ -318,20 +331,22 @@ describe('Lambda filesystems', () => {
         }
     };
 
-    it('has no size, and a name Lambda takes: refused before anything is sent otherwise', async () => {
+    it('grows as it fills: made with no size, or with any (it holds that much); its name is one Lambda takes, refused before anything is sent otherwise', async () => {
         const { fake, p } = make();
-        // Not in its type (a filesystem grows as it fills); code typed for any provider may still pass it.
-        await expect(p.createVolume({ name: 'models', region: 'us-east-1', sizeGb: 10 } as Parameters<LambdaCloud['createVolume']>[0])).rejects.toThrow(NotSupportedError);
-        await expect(p.createVolume({ name: 'models', region: 'us-east-1', sizeGb: 10 } as Parameters<LambdaCloud['createVolume']>[0]))
-            .rejects.toThrow('createVolume option "sizeGb" (a filesystem grows as it fills) is not supported');
         await expect(p.createVolume({ name: '1models', region: 'us-east-1' })).rejects.toThrow(/a letter then letters/);
         await expect(p.createVolume({ name: 'm'.repeat(61), region: 'us-east-1' })).rejects.toThrow(/1-60 characters/);
+        // @ts-expect-error Lambda makes no block device
+        await expect(p.createVolume({ name: 'models', region: 'us-east-1', shared: false }))
+            .rejects.toMatchObject({ name: 'NotSupportedError', message: 'lambda: createVolume option "shared" false (it makes filesystems that many servers mount at once) is not supported' });
         expect(fake.calls.filter((c) => c.method === 'POST')).toEqual([]);
         const fs = await p.createVolume({ name: 'models', region: 'us-east-1' });
-        expect(fs).toMatchObject({ name: 'models', region: 'us-east-1', status: 'available', providerStatus: 'not in use', mountPath: '/lambda/nfs/models' });
+        expect(fs).toMatchObject({ name: 'models', region: 'us-east-1', shared: true, status: 'available', providerStatus: 'not in use', mountPath: '/lambda/nfs/models' });
         expect(fs.sizeGb).toBeUndefined();
         expect(fs.createdAt).toBe(Date.parse(fs.raw.created));
         await expect(p.createVolume({ name: 'models', region: 'us-east-1' })).rejects.toThrow(/already exists/);
+        const sized = await p.createVolume({ name: 'data', region: 'us-east-1', sizeGb: 500, shared: true });
+        expect(sized.sizeGb).toBeUndefined();
+        expect(fake.calls.filter((c) => c.method === 'POST').map((c) => c.body)).toEqual([{ name: 'models', region: 'us-east-1' }, { name: 'models', region: 'us-east-1' }, { name: 'data', region: 'us-east-1' }]);
     });
 
     it('mounts at its own mount point, or a path under /home, /lambda/nfs or /data; a volume object needs no lookup, an id does', async () => {
@@ -339,7 +354,7 @@ describe('Lambda filesystems', () => {
         const [offer] = await p.listOffers();
         const [key] = await p.listSSHKeys();
         const fs = await p.createVolume({ name: 'models', region: offer.regions[0] });
-        const o = { name: 'a', offer, sshKeyIds: [key.id] };
+        const o = { name: 'a', offer, sshKeys: [key.id] };
         const before = reads(fake);
         const a = await p.createServer({ ...o, mounts: [{ volume: fs }] });
         expect(reads(fake)).toBe(before);
@@ -353,8 +368,8 @@ describe('Lambda filesystems', () => {
         await expect(p.createServer({ ...o, name: 'c', mounts: [{ volume: fs, path: `/data/${'x'.repeat(260)}` }] })).rejects.toThrow(/under \/home/);
         await expect(p.createServer({ ...o, name: 'c', mounts: [{ volume: 'f'.repeat(32) }] })).rejects.toThrow(/no filesystem/);
         expect(launches(fake)).toHaveLength(sent);
-        expect(await p.deleteServerAndWait(a.id, fast)).toBe(true);
-        expect(await p.deleteServerAndWait(b.id, fast)).toBe(true);
+        await p.deleteServer(a.id, fast);
+        await p.deleteServer(b.id, fast);
     });
 
     it('one an instance mounts is not deleted (filesystems/filesystem-in-use); once nothing does, it is', async () => {
@@ -362,21 +377,21 @@ describe('Lambda filesystems', () => {
         const [offer] = await p.listOffers();
         const [key] = await p.listSSHKeys();
         const fs = await p.createVolume({ name: 'models', region: offer.regions[0] });
-        const s = await p.createServer({ name: 'a', offer, sshKeyIds: [key.id], mounts: [{ volume: fs }] });
+        const s = await p.createServer({ name: 'a', offer, sshKeys: [key.id], mounts: [{ volume: fs }] });
         await expect(p.deleteVolume(fs.id)).rejects.toMatchObject({ code: 'filesystems/filesystem-in-use' });
-        expect(await p.deleteServerAndWait(s.id, fast)).toBe(true);
+        await p.deleteServer(s.id, fast);
         await p.deleteVolume(fs.id);
         expect(await p.listVolumes()).toEqual([]);
     });
 
-    it('deleteServerAndWait returns once Lambda has let go of the filesystems the instance mounted, which it does late', async () => {
+    it('a server\'s delete returns once Lambda has let go of the filesystems the instance mounted, which it does late', async () => {
         const { fake, p } = make();
         const [offer] = await p.listOffers();
         const [key] = await p.listSSHKeys();
         const fs = await p.createVolume({ name: 'models', region: offer.regions[0] });
-        const s = await p.createServer({ name: 'a', offer, sshKeyIds: [key.id], mounts: [{ volume: fs }] });
+        const s = await p.createServer({ name: 'a', offer, sshKeys: [key.id], mounts: [{ volume: fs }] });
         await p.waitUntilRunning(s.id, fast);
-        expect(await p.deleteServerAndWait(s.id, fast)).toBe(true);
+        await p.deleteServer(s.id, fast);
         // Let go of: a delete is taken at once, with no wait of its own.
         expect(await p.getVolume(fs.id)).toMatchObject({ status: 'available' });
         const before = reads(fake);
@@ -390,17 +405,15 @@ describe('Lambda filesystems', () => {
         const [offer] = await p.listOffers();
         const [key] = await p.listSSHKeys();
         const fs = await p.createVolume({ name: 'models', region: offer.regions[0] });
-        const s = await p.createServer({ name: 'a', offer, sshKeyIds: [key.id], mounts: [{ volume: fs }] });
+        const s = await p.createServer({ name: 'a', offer, sshKeys: [key.id], mounts: [{ volume: fs }] });
         await p.waitUntilRunning(s.id, fast);
-        // The instance goes by a plain delete: nothing waits for its filesystem.
-        await p.deleteServer(s.id);
-        while (await p.getServer(s.id)) { /* the fake moves on with every read */ }
+        await terminated(p, s.id);
         expect(await p.getVolume(fs.id)).toMatchObject({ status: 'attached' });
         await p.deleteVolume(fs.id, fast);
         expect(await p.getVolume(fs.id)).toBeNull();
         // In use by a live instance: refused, not waited for.
         const other = await p.createVolume({ name: 'data', region: offer.regions[0] });
-        await p.createServer({ name: 'b', offer, sshKeyIds: [key.id], mounts: [{ volume: other }] });
+        await p.createServer({ name: 'b', offer, sshKeys: [key.id], mounts: [{ volume: other }] });
         const t0 = reads(fake);
         await expect(p.deleteVolume(other.id, fast)).rejects.toMatchObject({ code: 'filesystems/filesystem-in-use' });
         expect(reads(fake) - t0).toBeLessThanOrEqual(1);
@@ -417,7 +430,7 @@ describe('Lambda filesystems', () => {
         const { fake, p } = make();
         const models = await p.createVolume({ name: 'models', region: 'us-east-1' });
         const data = await p.createVolume({ name: 'data', region: 'us-east-1' });
-        const o = { offer: 'gpu_1x_a10', region: 'us-east-1' as const, sshKeyIds: ['laptop'] };
+        const o = { offer: 'gpu_1x_a10', region: 'us-east-1' as const, sshKeys: ['laptop'] };
         const path = `/data/${'x'.repeat(250)}`;
         expect(path).toHaveLength(256);
         await p.createServer({ ...o, name: 'a', mounts: [{ volume: models }, { volume: data.id, path }] });
@@ -439,7 +452,7 @@ describe('Lambda filesystems', () => {
         }) });
         const held = await p.createVolume({ name: 'models', region: 'us-east-1' });
         const free = await p.createVolume({ name: 'data', region: 'us-east-1' });
-        await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'], mounts: [{ volume: held }] });
+        await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'], mounts: [{ volume: held }] });
         sent.length = 0;
         await expect(p.deleteVolume(held.id, fast)).rejects.toMatchObject({ status: 400, code: 'filesystems/filesystem-in-use' });
         // The refusal, and the read that shows a live instance mounts it: no wait, no second delete.
@@ -454,28 +467,27 @@ describe('Lambda filesystems', () => {
         const fake = fakeLambda({ releaseReads: 5 });
         const p = new LambdaCloud({ apiKey: 'lambda-test', fetchImpl: fake.fetchImpl, sleep: noSleep });
         const fs = await p.createVolume({ name: 'models', region: 'us-east-1' });
-        const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'], mounts: [{ volume: fs }] });
+        const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'], mounts: [{ volume: fs }] });
         await p.waitUntilRunning(s.id, fast);
-        await p.deleteServer(s.id);
-        while (await p.getServer(s.id)) { /* the fake moves on with every read */ }
+        await terminated(p, s.id);
         await p.deleteVolume(fs.id, fast);
         expect(await p.getVolume(fs.id)).toBeNull();
         // Refused while Lambda held it, then deleted once it let go.
         expect(fake.calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual([`/api/v1/filesystems/${fs.id}`, `/api/v1/filesystems/${fs.id}`]);
     });
 
-    it('waits up to 5 minutes by default, reading every 10 s, for Lambda to let go of what an instance mounted; then says which filesystems it still holds', async () => {
+    it('a delete waits up to 5 minutes by default, reading every 5 s, for Lambda to let go of what the instance mounted; then says which filesystems it still holds', async () => {
         // Lambda never lets go here.
         const fake = fakeLambda({ releaseReads: 1e9 });
         await clocked(fake, async (p) => {
             const models = await p.createVolume({ name: 'models', region: 'us-east-1' });
             const data = await p.createVolume({ name: 'data', region: 'us-east-1' });
-            const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'], mounts: [{ volume: models }, { volume: data }] });
+            const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'], mounts: [{ volume: models }, { volume: data }] });
             await p.waitUntilRunning(s.id, fast);
             const before = reads(fake);
-            await expect(p.deleteServerAndWait(s.id)).rejects.toThrow(`timed out after 300 s waiting for filesystem(s) to be let go by instance ${s.id}: models, data in use, by no live instance`);
-            // At 0 s, 10 s, ... 300 s.
-            expect(reads(fake) - before).toBe(31);
+            await expect(p.deleteServer(s)).rejects.toThrow(`timed out after 300 s waiting for filesystem(s) to be let go by instance ${s.id}: models, data in use, by no live instance`);
+            // The instance is gone at 5 s: read then, at 10 s, ... 300 s.
+            expect(reads(fake) - before).toBe(60);
         });
     });
 
@@ -483,7 +495,7 @@ describe('Lambda filesystems', () => {
         const fake = fakeLambda();
         await clocked(fake, async (p) => {
             const fs = await p.createVolume({ name: 'models', region: 'us-east-1' });
-            const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: ['laptop'], mounts: [{ volume: fs }] });
+            const s = await p.createServer({ name: 'a', offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: ['laptop'], mounts: [{ volume: fs }] });
             fake.state.instances.get(s.id).status = 'preempted';
             expect((await p.listServers()).find((x) => x.id === s.id)).toMatchObject({ status: 'terminated', mounts: [{ volumeId: fs.id }] });
             await expect(p.deleteVolume(fs.id, { timeoutMs: 60_000 })).rejects.toThrow('timed out after 60 s waiting for filesystem(s) to be let go: models in use, by no live instance');

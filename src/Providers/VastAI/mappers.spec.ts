@@ -12,11 +12,13 @@ describe('Vast places', () => {
         expect(['unknown', '', null, undefined, 'Texas, us', 'Texas,US', 'Texas, USA', 'US, Texas'].map(countryOf)).toEqual(Array(8).fill(undefined));
     });
 
-    it('an offer is in its machine\'s country by both of its names: where it is, and the machine it is', () => {
+    it('an offer is in its machine\'s country by both of its names: the machine it is, and where that is; an instance is on its machine', () => {
         const o = toOffer({ id: 1, gpu_name: 'RTX 4090', num_gpus: 1, gpu_ram: 24000, dph_total: 0.4, geolocation: 'Japan, JP', machine_id: 7 } as VastOffer, false);
-        expect([o.regions, o.locations]).toEqual([['Japan, JP', 'machine:7'], [{ region: 'Japan, JP', country: 'JP' }, { region: 'machine:7', country: 'JP' }]]);
+        expect([o.regions, o.locations]).toEqual([['machine:7', 'Japan, JP'], [{ region: 'machine:7', country: 'JP' }, { region: 'Japan, JP', country: 'JP' }]]);
         const nowhere = toOffer({ id: 2, gpu_name: 'RTX 4090', num_gpus: 1, gpu_ram: 24000, dph_total: 0.4, machine_id: 8 } as VastOffer, false);
-        expect(nowhere.locations).toEqual([{ region: 'unknown' }, { region: 'machine:8' }]);
+        expect(nowhere.locations).toEqual([{ region: 'machine:8' }, { region: 'unknown' }]);
+        expect(toServer({ id: 5, actual_status: 'running', geolocation: 'Norway, NO', machine_id: 7 } as VastInstance)).toMatchObject({ region: 'machine:7', country: 'NO' });
+        expect(toServer({ id: 5, actual_status: 'running', geolocation: 'Norway, NO' } as VastInstance).region).toBe('Norway, NO');
         expect(toServer({ id: 5, actual_status: 'running', geolocation: 'Norway, NO' } as VastInstance).country).toBe('NO');
         expect('country' in toServer({ id: 5, actual_status: 'running' } as VastInstance)).toBe(false);
     });
@@ -133,7 +135,7 @@ describe('Vast snapshots and keys', () => {
 
     it('a key is read from `key`, else `public_key`; one with neither, or one the parser does not read, has no name and no fingerprint', () => {
         const line = testPublicKey('laptop');
-        expect(toSSHKey({ id: 3, public_key: line })).toMatchObject({ id: 3, name: 'laptop', publicKey: line, fingerprint: expect.stringMatching(/^SHA256:/) });
-        expect(toSSHKey({ id: 4 })).toEqual({ id: 4, name: '', publicKey: '', fingerprint: '' });
+        expect(toSSHKey({ id: 3, public_key: line })).toMatchObject({ provider: 'vast', id: '3', name: 'laptop', publicKey: line, fingerprint: expect.stringMatching(/^SHA256:/) });
+        expect(toSSHKey({ id: 4 })).toEqual({ provider: 'vast', id: '4', name: '', publicKey: '', fingerprint: '' });
     });
 });

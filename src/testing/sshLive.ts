@@ -1,5 +1,5 @@
 // What the SSH layer promises, against a provider's live API: a server made
-// with `sshKeyIds` is logged in to with RemoteMachine, by each key named, as
+// with `sshKeys` is logged in to with RemoteMachine, by each key named, as
 // the login its endpoint says; commands run as that login and as root; and a
 // user made there (addUser) logs in with its own key, with sudo and then
 // without. The same steps on every provider it is run on: a VM whose platform
@@ -33,7 +33,7 @@ export function describeLiveSsh(id: 'runpod' | 'vast' | 'lambda'): void {
     const container = providerInfo(id).capabilities.compute?.kind === 'container';
 
     (requested ? describe : describe.skip)(`${id}: logging in over SSH and a user of its own, against the live API${
-        requested ? '' : ` (set ASAP_VPS_LIVE=${id} to run it: it rents a real GPU machine)`}`, () => {
+        requested ? '' : ` (npm run test:live -- ${id} runs it: it rents a real GPU machine)`}`, () => {
         const runName = newRunName();
         const run = runMatcher(runName);
         let p: ComputeSubject;
@@ -61,21 +61,21 @@ export function describeLiveSsh(id: 'runpod' | 'vast' | 'lambda'): void {
                     // What each read says while it comes up, where it changes: when the platform says it runs, and when it says where to log in.
                     const read = p.getServer.bind(p);
                     let last = '';
-                    p.getServer = async (serverId: string) => {
-                        const s = await read(serverId);
+                    p.getServer = async (ref) => {
+                        const s = await read(ref);
                         if (shown(s) !== last) log(`  ${Math.round((Date.now() - rented!.at) / 1000)} s: ${last = shown(s)}`);
                         return s;
                     };
                     try {
                         // The documented way in: what waitUntilRunning returns is what RemoteMachine.connect takes.
-                        return await p.waitUntilRunning(made.id, WAIT);
+                        return await p.waitUntilRunning(made, WAIT);
                     } finally {
                         p.getServer = read;
                     }
                 } catch (e) {
                     log(`${offer.id} did not give a server to log in to: ${(e as Error).message.slice(0, 300)}`);
                     if (!(e instanceof CapacityError) && !(made && e instanceof ProviderError)) throw e;
-                    if (made) expect(await p.deleteServerAndWait(made.id, WAIT)).toBe(true);
+                    if (made) await p.deleteServer(made, WAIT);
                 }
             }
             throw new Error('no offer could be rented and started');
@@ -112,9 +112,9 @@ export function describeLiveSsh(id: 'runpod' | 'vast' | 'lambda'): void {
             const [first, second, deployKeys] = await Promise.all([createSSHKeyPair(`${runName}-a`), createSSHKeyPair(`${runName}-b`), createSSHKeyPair('deploy')]);
             const named = [await keysOf.addSSHKey(first.publicKey, `${runName}-a`), await keysOf.addSSHKey(second.publicKey, `${runName}-b`)];
             const server = await rentRunning({
-                name: runName, sshKeyIds: named.map((k) => k.id),
+                name: runName, sshKeys: named,
                 // A port of the caller's own beside the SSH server's, to see both mapped.
-                ...(container ? { image: TEST_IMAGE, minCudaVersion: TEST_IMAGE_CUDA, command: ['sleep', 'infinity'], ports: ['8080/tcp'] } : {}),
+                ...(container ? { container: { image: TEST_IMAGE, minCudaVersion: TEST_IMAGE_CUDA, command: ['sleep', 'infinity'], ports: ['8080/tcp'] } } : {}),
             });
             const login = id === 'lambda' ? 'ubuntu' : 'root';
             log(`${server.id}: waitUntilRunning returned it ${Math.round((Date.now() - rented!.at) / 1000)} s after the create, as ${shown(server)}`);
@@ -137,7 +137,7 @@ export function describeLiveSsh(id: 'runpod' | 'vast' | 'lambda'): void {
             const dialed = Date.now();
             const machine = await RemoteMachine.connect(server, { privateKey: first.privateKey }).catch(async (e) => {
                 // A container that could start no SSH server says why in its log.
-                const logs = supports(p, 'logs') ? await p.getServerLogs(server.id).catch(() => '') : '';
+                const logs = supports(p, 'logs') ? await p.getServerLogs(server).catch(() => '') : '';
                 throw new Error(`no SSH session to ${server.id} at ${server.ssh?.host}:${server.ssh?.port}: ${(e as Error).message}${logs ? `\n${logs.slice(-2000)}` : ''}`);
             });
             const sessions = [machine];
@@ -201,7 +201,7 @@ export function describeLiveSsh(id: 'runpod' | 'vast' | 'lambda'): void {
             } finally {
                 await Promise.all(sessions.map((s) => s.close().catch(() => undefined)));
             }
-            expect(await p.deleteServerAndWait(server.id, WAIT)).toBe(true);
+            await p.deleteServer(server, WAIT);
             const seconds = Math.round((Date.now() - rented!.at) / 1000);
             log(`${server.id} is deleted, verified, ${seconds} s after its create: about $${(rented!.pricePerHour * seconds / 3600).toFixed(3)} at its offer's price`);
         }, 45 * 60_000);

@@ -57,7 +57,6 @@ describe('DigitalOceanApi', () => {
 
     it('a key reference a droplet create takes: all digits is an id, sent as a number; anything else (a fingerprint, a name) as it is', () => {
         expect(sshKeyRef('5001')).toBe(5001);
-        expect(sshKeyRef(5001)).toBe(5001);
         const md5 = '3b:21:6f:0a:9c:84:12:5e:77:d0:4a:b3:c8:19:e6:42';
         expect(sshKeyRef(md5)).toBe(md5);
         expect(sshKeyRef('laptop-2')).toBe('laptop-2');

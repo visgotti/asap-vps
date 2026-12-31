@@ -1,11 +1,10 @@
-// SSH keys in OpenSSH's formats, in-process (no ssh-keygen): what SSHService
-// generates, and how every initializer reads and fingerprints the keys a
-// provider holds.
+// SSH keys in OpenSSH's formats, in-process (no ssh-keygen): how a pair is
+// made, and how every provider reads and fingerprints the keys it holds.
 
 import { createHash, generateKeyPair, KeyObject } from 'crypto';
 import { promisify } from 'util';
 import { NotFoundError } from '../../errors';
-import type { InitializedSSHKeyData, SSHKeyData } from '../../types';
+import type { SSHKey, SSHKeyPair } from '../../types';
 
 export type ParsedSSHPublicKey = { type: string, blob: string, comment: string };
 
@@ -41,9 +40,9 @@ export function findSSHKey<K extends { fingerprint?: string }>(keys: K[], public
  * Whether `ref` names `key`: its id, its name, its fingerprint (SHA256, or the
  * MD5 one DigitalOcean shows), or its public key line, whatever its comment.
  */
-export function sshKeyMatches(key: InitializedSSHKeyData, ref: string | number): boolean {
-    const r = String(ref).trim();
-    if (String(key.id) === r || key.name === r || (!!key.fingerprint && key.fingerprint === r)) return true;
+export function sshKeyMatches(key: SSHKey, ref: string): boolean {
+    const r = ref.trim();
+    if (key.id === r || key.name === r || (!!key.fingerprint && key.fingerprint === r)) return true;
     try {
         if (sshKeyFingerprint(key.publicKey, 'md5') === r) return true;
         return /\s/.test(r) && sshKeyFingerprint(key.publicKey) === sshKeyFingerprint(r);
@@ -58,7 +57,7 @@ export function sshKeyMatches(key: InitializedSSHKeyData, ref: string | number):
  * the account does not hold is a NotFoundError, so nothing is created that
  * nobody can log in to.
  */
-export function pickSSHKeys(keys: InitializedSSHKeyData[], refs: Array<string | number>, provider: string): InitializedSSHKeyData[] {
+export function pickSSHKeys<K extends SSHKey>(keys: K[], refs: string[], provider: string): K[] {
     return refs.map((ref) => {
         const k = keys.find((x) => sshKeyMatches(x, ref));
         if (!k) throw new NotFoundError(provider, `no SSH key "${ref}" on the account (addSSHKey adds one)`);
@@ -90,7 +89,7 @@ export function toOpenSSHPublicKey(key: KeyObject, comment = ''): string {
  * `ssh-keygen -m PEM -t rsa -b 2048` writes, read by ssh, node-ssh and every
  * provider) and its authorized_keys line.
  */
-export async function createSSHKeyPair(comment = ''): Promise<SSHKeyData> {
+export async function createSSHKeyPair(comment = ''): Promise<SSHKeyPair> {
     const { publicKey, privateKey } = await promisify(generateKeyPair)('rsa', { modulusLength: 2048 });
     return {
         publicKey: toOpenSSHPublicKey(publicKey, comment),

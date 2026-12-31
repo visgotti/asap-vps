@@ -3,7 +3,7 @@
 // default), never NaN or a crash, and a status word it adds later reads as
 // 'unknown'.
 
-import { countryOf, toCpuOffer, toEndpoint, toOffer, toServer, toServerlessCpuOffer, toServerlessGpuOffer, toSSHKey } from './mappers';
+import { countryOf, gpuOfferId, parseGpuOfferId, toCpuOffer, toEndpoint, toOffer, toServer, toServerlessCpuOffer, toServerlessGpuOffer, toSSHKey } from './mappers';
 import type { RunPodCpuType, RunPodEndpoint, RunPodGpuType, RunPodPod } from './types';
 
 const gpu = (o: Partial<RunPodGpuType> = {}) => ({ id: 'NVIDIA L4', secure: true, community: true, price: { secure: 0.4, community: 0.3, serverless: 0.5 }, ...o }) as RunPodGpuType;
@@ -32,8 +32,16 @@ describe('RunPod GPU and CPU offers', () => {
     });
 
     it('memory the catalog does not state is the model\'s known size, else 0; no data centers is no stock', () => {
-        expect(toOffer(gpu(), 2, 'SECURE')).toMatchObject({ vramGb: 24, gpuCount: 2, pricePerHour: 0.8, regions: [] });
+        expect(toOffer(gpu(), 2, 'SECURE')).toMatchObject({ id: '2x NVIDIA L4', vramGb: 24, gpuCount: 2, pricePerHour: 0.8, regions: [] });
         expect(toOffer(gpu({ id: 'Acme Z9' }), 1, 'SECURE')).toMatchObject({ gpu: 'Acme Z9', vramGb: 0 });
+    });
+
+    it('an offer\'s id says how many GPUs it has, but for one; a pod\'s says the same', () => {
+        expect([gpuOfferId('NVIDIA L4', 1), gpuOfferId('NVIDIA L4', 8)]).toEqual(['NVIDIA L4', '8x NVIDIA L4']);
+        expect(['NVIDIA L4', '8x NVIDIA L4', '12x AMD Instinct MI300X OAM', 'NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb'].map(parseGpuOfferId)).toEqual([
+            { type: 'NVIDIA L4', count: 1 }, { type: 'NVIDIA L4', count: 8 }, { type: 'AMD Instinct MI300X OAM', count: 12 }, { type: 'NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb', count: 1 },
+        ]);
+        expect(toServer(pod({ gpu: { id: 'NVIDIA L4', count: 4 } } as Partial<RunPodPod>))).toMatchObject({ offerId: '4x NVIDIA L4', gpu: 'L4', gpuCount: 4 });
     });
 
     it('an offer\'s CUDA version is the newest its type has free, by number, whatever order the catalog lists them in', () => {
@@ -114,6 +122,12 @@ describe('RunPod serverless endpoints', () => {
         expect(toEndpoint(endpoint({ ports: ['9000/http'] })).port).toBe(9000);
         expect(toEndpoint(endpoint({ ports: ['22/tcp'] })).port).toBe(80);
         expect(toEndpoint(endpoint()).port).toBe(80);
+    });
+
+    it('a GPU endpoint\'s offer is the type the library noted in its environment; one it did not make says none', () => {
+        const pool = { gpu: { pools: ['ADA_24'], count: 1 } } as Partial<RunPodEndpoint>;
+        expect(toEndpoint(endpoint({ ...pool, env: { ASAP_VPS_OFFER: 'NVIDIA GeForce RTX 4090' } })).offerId).toBe('NVIDIA GeForce RTX 4090');
+        expect(toEndpoint(endpoint(pool)).offerId).toBeUndefined();
     });
 
     it('what RunPod leaves out: a queue endpoint, no image, no workers, no region unless it names exactly one, no date', () => {

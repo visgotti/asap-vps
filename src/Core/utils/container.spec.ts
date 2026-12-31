@@ -3,14 +3,18 @@
 // nvidia-smi and nvidia-ctk) on a PATH that holds nothing else, so what each
 // was called with is exactly what a machine would run.
 
-import { execFileSync } from 'child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
+import { execFileSync, spawnSync } from 'child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { ContainerSpec } from '../../types';
-import { cloudInitParts, CONTAINER_KEEP_ALIVE, containerBootScript, parsePort, resolveContainer, shellQuote, VM_CONTAINER_ENV_FILE, VM_CONTAINER_NAME, withUserData } from './container';
+import {
+    cloudInitParts, CONTAINER_KEEP_ALIVE, containerBootScript, parsePort, resolveContainer, shellQuote, tagsEnv, tagsOfEnv, userDataScript, VM_CONTAINER_ENV_FILE, VM_CONTAINER_NAME,
+} from './container';
 
 const ENV_DIR = VM_CONTAINER_ENV_FILE.replace(/\/[^/]+$/, '');
+/** Where systemd reads what is added to Docker's unit. */
+const DOCKER_UNIT_DIR = '/etc/systemd/system/docker.service.d';
 
 type Machine = {
     /** Docker is installed already (else apt-get "installs" it). */
@@ -24,7 +28,8 @@ type Machine = {
 /**
  * Runs `script` on a stand-in machine: each command it calls, one line each
  * (`docker [run] [-d] ...`, a login's stdin as `stdin [...]`), the env file it
- * wrote (with its mode), and its exit status and stderr.
+ * wrote (with its mode), what it added to Docker's unit, and its exit status
+ * and stderr.
  */
 function runOn(script: string, m: Machine = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'asap-vps-boot-'));
@@ -52,11 +57,15 @@ function runOn(script: string, m: Machine = {}) {
             chmodSync(join(dir, 'docker.stub'), 0o755);
         }
         stub('systemctl');
+        // As systemd-escape names the mount unit of each path: no leading slash, a dash as \x2d, a slash as a dash.
+        writeFileSync(join(bin, 'systemd-escape'), `#!/bin/bash\nshift 2\nout=()\nfor p in "$@"; do p=\${p#/}; p=\${p//-/\\\\x2d}; out+=("\${p//\\//-}.mount"); done\necho "\${out[*]}"\n`);
+        chmodSync(join(bin, 'systemd-escape'), 0o755);
         if (m.nvidia) stub('nvidia-smi');
         if (m.nvidia === 'driver+toolkit') stub('nvidia-ctk');
         const envDir = join(dir, 'etc-asap-vps');
         const path = join(dir, 'boot.sh');
-        writeFileSync(path, script.split(ENV_DIR).join(envDir));
+        const unitDir = join(dir, 'docker.service.d');
+        writeFileSync(path, script.split(ENV_DIR).join(envDir).split(DOCKER_UNIT_DIR).join(unitDir));
         let status = 0;
         let stderr = '';
         try {
@@ -72,7 +81,8 @@ function runOn(script: string, m: Machine = {}) {
         } catch {
             env = undefined;
         }
-        return { calls: readFileSync(log, 'utf8').trim().split('\n').filter(Boolean), env, envFile, status, stderr };
+        const unit = existsSync(unitDir) ? readdirSync(unitDir).map((f) => [f, readFileSync(join(unitDir, f), 'utf8')]) : [];
+        return { calls: readFileSync(log, 'utf8').trim().split('\n').filter(Boolean), env, envFile, unit, status, stderr };
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -82,7 +92,11 @@ describe('resolveContainer: a container as it runs', () => {
     it('an image named by the library\'s enums is its registry reference, kept up when it is given no command', () => {
         expect(CONTAINER_KEEP_ALIVE).toEqual(['sleep', 'infinity']);
         expect(resolveContainer({ image: 'ubuntu24' })).toEqual({ image: 'ubuntu:24.04', command: ['sleep', 'infinity'] });
-        expect(resolveContainer({ image: { os: 'ubuntu22', cuda: '12.8' }, command: [], env: { A: 'b' } })).toEqual({ image: 'nvidia/cuda:12.8.2-base-ubuntu22.04', command: ['sleep', 'infinity'], env: { A: 'b' } });
+        expect(resolveContainer({ image: { os: 'ubuntu22', cuda: '12.8' }, command: [], env: { A: 'b' } }))
+            .toEqual({ image: 'nvidia/cuda:12.8.2-base-ubuntu22.04', command: ['sleep', 'infinity'], env: { A: 'b' }, minCudaVersion: '12.8' });
+        // The CUDA version asked for is the least its host must run, unless another is said.
+        expect(resolveContainer({ image: { os: 'ubuntu24', cuda: '13.0' }, minCudaVersion: '12.8' }).minCudaVersion).toBe('12.8');
+        expect(resolveContainer({ image: 'ubuntu24', minCudaVersion: '12.8' }).minCudaVersion).toBe('12.8');
         // The command is its own each time: nothing a caller changes reaches the next container.
         expect(resolveContainer({ image: 'ubuntu24' }).command).not.toBe(resolveContainer({ image: 'ubuntu24' }).command);
         expect(Object.isFrozen(CONTAINER_KEEP_ALIVE)).toBe(true);
@@ -217,6 +231,19 @@ describe('containerBootScript: a container on a VM, run at the first boot', () =
         expect(containerBootScript({ image: 'busybox' }, { gpu: false })).not.toContain('nvidia');
     });
 
+    it('gives the container the server\'s volumes where the server has them, and Docker starts after they are mounted at every boot', () => {
+        const r = runOn(containerBootScript({ image: 'busybox' }, { gpu: false, paths: ['/srv/models-v2', '/data'] }));
+        expect(r.status).toBe(0);
+        expect(r.calls).toEqual([
+            'systemctl [enable] [--now] [docker]', 'systemctl [daemon-reload]', 'docker [pull] [busybox]', 'docker [rm] [-f] [asap-vps]',
+            `docker [run] [-d] [--name] [asap-vps] [--restart] [unless-stopped] [--env-file] [${r.envFile}] `
+            + '[--mount] [type=bind,source=/srv/models-v2,target=/srv/models-v2] [--mount] [type=bind,source=/data,target=/data] [busybox]',
+        ]);
+        expect(r.unit).toEqual([['asap-vps-mounts.conf', '[Unit]\nAfter=srv-models\\x2dv2.mount data.mount\n']]);
+        // With none to give, Docker's unit is left as it is.
+        expect(runOn(containerBootScript({ image: 'busybox' }, { gpu: false, paths: [] })).unit).toEqual([]);
+    });
+
     it('stops at the first failure: a pull that fails runs nothing', () => {
         const r = runOn(containerBootScript({ image: 'busybox' }, { gpu: false }), { failing: 'pull' });
         expect(r.status).not.toBe(0);
@@ -241,13 +268,68 @@ describe('containerBootScript: a container on a VM, run at the first boot', () =
     });
 });
 
-describe('withUserData: the caller\'s user data and the container\'s script, as one cloud-init document', () => {
-    const script = containerBootScript({ image: 'busybox' }, { gpu: false });
-
-    it('is just the script when the caller has none', () => {
-        expect(withUserData(script)).toBe(script);
-        expect(withUserData(script, '')).toBe(script);
+describe('userDataScript: a server\'s userData in a container, which has no cloud-init', () => {
+    const LIB = '/var/lib/asap-vps';
+    let root: string;
+    beforeEach(() => {
+        root = mkdtempSync(join(tmpdir(), 'asap-vps-userdata-'));
     });
+    afterEach(() => rmSync(root, { recursive: true, force: true }));
+    /** Starts a container of the disk `root` as the library does: the script, then its command, by the image's sh. */
+    const start = (userData: string, hostname: string | undefined = 'c0ffee') => {
+        const script = `${userDataScript(userData).split(LIB).join(join(root, 'lib'))}exec "$@"`;
+        const env: Record<string, string> = { PATH: process.env.PATH!, OUT: join(root, 'out'), ...(hostname ? { HOSTNAME: hostname } : {}) };
+        const r = spawnSync('/bin/sh', ['-c', script, 'asap-vps', 'echo', 'command ran'], { env, encoding: 'utf8' });
+        return { status: r.status, stdout: r.stdout, stderr: r.stderr, out: existsSync(join(root, 'out')) ? readFileSync(join(root, 'out'), 'utf8') : '' };
+    };
+
+    it('runs it before the command, by what its #! line names, or by sh', () => {
+        // Bash's own words, which sh need not have.
+        expect(start('#!/bin/bash\na=(one two); echo "${a[1]} $0" | sed "s#.*/##" >> "$OUT"')).toEqual({ status: 0, stdout: 'command ran\n', stderr: '', out: 'user-data\n' });
+        expect(start('#!/usr/bin/env python3\nimport os\nopen(os.environ["OUT"], "a").write("python\\n")', 'other').out).toBe('user-data\npython\n');
+        expect(start('echo "it\'s $HOSTNAME" >> "$OUT"', 'third').out).toBe('user-data\npython\nit\'s third\n');
+    });
+
+    it('runs it once on a disk, as cloud-init does: a container started again does not, one made of an image of it does', () => {
+        const script = '#!/bin/sh\necho ran >> "$OUT"';
+        expect([start(script).out, start(script).out, start(script, 'another').out, start(script, 'another').out]).toEqual(['ran\n', 'ran\n', 'ran\nran\n', 'ran\nran\n']);
+        // It is kept for root alone, as it was given.
+        const kept = join(root, 'lib', 'c0ffee');
+        expect([statSync(kept).mode & 0o777, statSync(join(kept, 'user-data')).mode & 0o777, readFileSync(join(kept, 'user-data'), 'utf8')]).toEqual([0o700, 0o700, `${script}\n`]);
+    });
+
+    it('one that fails is said so in the log, and the command runs all the same', () => {
+        expect(start('#!/bin/sh\necho half >> "$OUT"\nexit 7')).toEqual({ status: 0, stdout: 'command ran\n', stderr: 'asap-vps: the server\'s userData failed (exit 7)\n', out: 'half\n' });
+        // Not tried again on that disk: what it left half done is there.
+        expect(start('#!/bin/sh\necho half >> "$OUT"\nexit 7')).toEqual({ status: 0, stdout: 'command ran\n', stderr: '', out: 'half\n' });
+    });
+
+    it('a container that is told no host name runs it all the same, and once', () => {
+        // By the name its shell has for the host (bash's own HOSTNAME), or none.
+        expect([start('echo ran >> "$OUT"', '').out, start('echo ran >> "$OUT"', '').out]).toEqual(['ran\n', 'ran\n']);
+        expect(readdirSync(join(root, 'lib'))).toHaveLength(1);
+    });
+});
+
+describe('tagsEnv and tagsOfEnv: a server\'s tags in a container\'s environment', () => {
+    it('come back as they were given, whatever is in them, from a value with no space, comma or quote of its own', () => {
+        const tags = ['prod', 'team:infra', 'a b', 'x,y', `it's "100%"`, 'naïve/ü'];
+        const env = tagsEnv(tags);
+        expect(env).toEqual({ ASAP_VPS_TAGS: `prod,team%3Ainfra,a%20b,x%2Cy,it%27s%20%22100%25%22,na%C3%AFve%2F%C3%BC` });
+        expect(tagsOfEnv(env)).toEqual(tags);
+    });
+
+    it('none is no variable, and no variable is none; one set by hand is read as it is', () => {
+        expect([tagsEnv(undefined), tagsEnv([])]).toEqual([{}, {}]);
+        expect([undefined, null, {}, { ASAP_VPS_TAGS: '' }, { ASAP_VPS_TAGS: 5 }].map((env) => tagsOfEnv(env))).toEqual([[], [], [], [], []]);
+        expect(tagsOfEnv({ ASAP_VPS_TAGS: '100%,web' })).toEqual(['100%', 'web']);
+    });
+});
+
+describe('cloudInitParts: the caller\'s user data beside a script of the library\'s, as one cloud-init document', () => {
+    const script = containerBootScript({ image: 'busybox' }, { gpu: false });
+    /** The caller's, then the library's. */
+    const both = (userData: string) => cloudInitParts([userData, script])!;
 
     /** The parts of a multipart document: each part's headers and body. */
     const parts = (doc: string) => {
@@ -260,7 +342,7 @@ describe('withUserData: the caller\'s user data and the container\'s script, as 
     };
 
     it('the caller\'s script first, then the container\'s, each a shell script', () => {
-        const doc = withUserData(script, '#!/bin/bash\necho mine\n');
+        const doc = both('#!/bin/bash\necho mine\n');
         expect(doc).toMatch(/^Content-Type: multipart\/mixed; boundary="[^"]+"\nMIME-Version: 1\.0\n\n/);
         expect(parts(doc)).toEqual([
             { type: 'text/x-shellscript', body: '#!/bin/bash\necho mine\n' },
@@ -269,8 +351,8 @@ describe('withUserData: the caller\'s user data and the container\'s script, as 
     });
 
     it('a cloud-config stays a cloud-config, leading space or not', () => {
-        expect(parts(withUserData(script, '#cloud-config\npackages: [htop]\n'))[0].type).toBe('text/cloud-config');
-        expect(parts(withUserData(script, '\n  #cloud-config\nruncmd: []\n'))[0].type).toBe('text/cloud-config');
+        expect(parts(both('#cloud-config\npackages: [htop]\n'))[0].type).toBe('text/cloud-config');
+        expect(parts(both('\n  #cloud-config\nruncmd: []\n'))[0].type).toBe('text/cloud-config');
     });
 
     /** The leaf parts of a MIME document, nested multiparts walked as cloud-init walks them: each one's type and body. */
@@ -305,7 +387,7 @@ describe('withUserData: the caller\'s user data and the container\'s script, as 
             // Anything else runs as a script, as it did.
             ['echo no shebang', 'text/x-shellscript'],
         ];
-        for (const [body, type] of formats) expect([body, leaves(withUserData(script, body))[0]]).toEqual([body, { type, body }]);
+        for (const [body, type] of formats) expect([body, leaves(both(body))[0]]).toEqual([body, { type, body }]);
     });
 
     it('a MIME document of the caller\'s goes in whole, nested: its parts keep their own types, and the container\'s script follows', () => {
@@ -320,9 +402,9 @@ describe('withUserData: the caller\'s user data and the container\'s script, as 
             { type: 'text/x-shellscript-per-boot', body: '#!/bin/sh\necho every boot' },
             { type: 'text/x-shellscript', body: script },
         ];
-        expect(leaves(withUserData(script, theirs))).toEqual(expected);
+        expect(leaves(both(theirs))).toEqual(expected);
         // As a mailbox writes it too (a "From " line first).
-        expect(leaves(withUserData(script, `From nobody Wed Oct  7 2026\n${theirs}`))).toEqual(expected);
+        expect(leaves(both(`From nobody Wed Oct  7 2026\n${theirs}`))).toEqual(expected);
     });
 
     it('its boundary is one no part contains: a document of its own nests in another', () => {

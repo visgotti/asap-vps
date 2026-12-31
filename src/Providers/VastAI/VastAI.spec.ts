@@ -6,7 +6,7 @@
 // machine, whose driver's CUDA version is read before it is rented.
 
 import { COUNTRY_TYPES, CUDA_TYPES, MACHINE_TYPES } from '../../constants';
-import { RegistryClient, sshdBootScript } from '../../Core/utils';
+import { RegistryClient, sshdBootScript, userDataScript } from '../../Core/utils';
 import { CapacityError, isRetriable, NotFoundError, NotSupportedError, ProviderError } from '../../errors';
 import { json, testPublicKey, waitingClock } from '../../testing/fakes/util';
 import { FAKE_SNAPSHOTS, fakeVast } from '../../testing/fakes/vast';
@@ -30,17 +30,17 @@ describe('VastAI', () => {
     it('offers each machine once, filters unreliable hosts, and marks bid offers interruptible', async () => {
         const { p } = make();
         const offers = await p.listOffers();
-        expect(offers.map((o) => o.id)).toEqual(['104', '101', '102', '106']);
-        // Where it is, and the machine it is (where a volume of it is).
-        expect(offers[1]).toMatchObject({ gpu: 'RTX 4000 Ada', vramGb: 20, regions: ['Texas, US', 'machine:11'] });
+        expect(offers.map((o) => o.id)).toEqual(['104', '101', '102', '106', '107']);
+        // The machine it is (where a volume its server mounts is), and where that is.
+        expect(offers[1]).toMatchObject({ gpu: 'RTX 4000 Ada', vramGb: 20, regions: ['machine:11', 'Texas, US'] });
         const withBids = await p.listOffers({ includeInterruptible: true });
-        expect(withBids.filter((o) => o.interruptible).map((o) => o.pricePerHour)).toEqual([0.05, 0.12, 0.14, 0.3]);
+        expect(withBids.filter((o) => o.interruptible).map((o) => o.pricePerHour)).toEqual([0.05, 0.12, 0.14, 0.3, 0.6]);
     });
 
     it('renting is never retried: a lost answer must not rent a second machine', async () => {
         const { p, fake } = make();
         fake.state.failNextRentWith = 503;
-        await expect(p.createServer({ name: 'x', offer: '101', image: 'img' })).rejects.toBeInstanceOf(ProviderError);
+        await expect(p.createServer({ name: 'x', offer: '101', container: { image: 'img' } })).rejects.toBeInstanceOf(ProviderError);
         expect(fake.calls.filter((c) => c.method === 'PUT' && c.path.startsWith('/api/v0/asks/'))).toHaveLength(1);
     });
 
@@ -48,26 +48,26 @@ describe('VastAI', () => {
         // docs.vast.ai create guide, Common Pitfalls: "the env field must be a JSON object (dict), not a Docker flag string";
         // the official CLI (vast.py) sends parse_env(...), a dict.
         const { p, fake } = make();
-        const s = await p.createServer({ name: 'x', offer: '101', image: 'img', env: { A: '1', B: 'x=y' }, ports: ['8080/tcp', '9000/udp'], command: ['sleep', 'infinity'] });
+        const s = await p.createServer({ name: 'x', offer: '101', container: { image: 'img', env: { A: '1', B: 'x=y' }, ports: ['8080/tcp', '9000/udp'], command: ['sleep', 'infinity'] } });
         expect(fake.calls.find((c) => c.path === '/api/v0/asks/101/')?.body).toMatchObject({
             env: { A: '1', B: 'x=y', '-p 8080:8080': '1', '-p 9000:9000/udp': '1' }, runtype: 'args', args: ['sleep', 'infinity'], label: 'x', cancel_unavail: true });
         const read = await p.getServer(s.id);
         expect(read?.ports?.map((x) => [x.privatePort, x.protocol, typeof x.publicPort])).toEqual([[8080, 'tcp', 'number'], [9000, 'udp', 'number']]);
         expect(read?.ports?.every((x) => x.publicPort !== x.privatePort)).toBe(true);
-        await expect(p.createServer({ name: 'y', offer: '102', image: 'img', env: { A: 'has space' } })).rejects.toThrow(/spaces or quotes/);
+        await expect(p.createServer({ name: 'y', offer: '102', container: { image: 'img', env: { A: 'has space' } } })).rejects.toThrow(/spaces or quotes/);
     });
 
     it('rents an interruptible offer with its bid, never at the on-demand price', async () => {
         const { p, fake } = make();
         const bid = (await p.listOffers({ includeInterruptible: true })).find((o) => o.interruptible && o.id.startsWith('101:'));
         expect(bid).toMatchObject({ id: '101:bid:0.12', pricePerHour: 0.12 });
-        await p.createServer({ name: 'cheap', offer: bid!.id, image: 'img' });
+        await p.createServer({ name: 'cheap', offer: bid!.id, container: { image: 'img' } });
         expect(fake.calls.find((c) => c.method === 'PUT' && c.path === '/api/v0/asks/101/')?.body).toMatchObject({ price: 0.12 });
     });
 
     it('follows keyset pages to list every instance', async () => {
         const { p, fake } = make();
-        const s = await p.createServer({ name: 'x', offer: '101', image: 'img' });
+        const s = await p.createServer({ name: 'x', offer: '101', container: { image: 'img' } });
         const all = await p.listServers();
         expect(all).toHaveLength(fake.liveServers());
         expect(all.length).toBeGreaterThan(25);
@@ -76,7 +76,7 @@ describe('VastAI', () => {
 
     it('fetches the uploaded log, as many last lines as asked, without sending the API key to the upload host', async () => {
         const { p, fake } = make();
-        const s = await p.createServer({ name: 'logs', offer: '101', image: 'img', command: ['sh', '-c', 'nvidia-smi -L; echo "one"; echo "two"; echo "three"'] });
+        const s = await p.createServer({ name: 'logs', offer: '101', container: { image: 'img', command: ['sh', '-c', 'nvidia-smi -L; echo "one"; echo "two"; echo "three"'] } });
         // Only what the command printed.
         expect(await p.getServerLogs(s.id)).toBe('GPU 0: NVIDIA RTX 4000Ada (UUID: GPU-9a8b7c6d-0)\none\ntwo\nthree\n');
         expect(await p.getServerLogs(s.id, { tail: 2 })).toBe('two\nthree\n');
@@ -87,7 +87,7 @@ describe('VastAI', () => {
 
     it('a log Vast hands no address for is empty; one never uploaded is an error worth retrying, after 10 fetches', async () => {
         const { p, fake } = make();
-        const s = await p.createServer({ name: 'logs', offer: '101', image: 'img', command: ['sh', '-c', 'echo "one"'] });
+        const s = await p.createServer({ name: 'logs', offer: '101', container: { image: 'img', command: ['sh', '-c', 'echo "one"'] } });
         fake.state.logs.get(s.id)!.fetchesBeforeReady = 1e9;
         const e = await p.getServerLogs(s.id).catch((x) => x);
         expect([e.constructor.name, e.message, isRetriable(e)]).toEqual(['ProviderError', `vast: the log of instance ${s.id} was not uploaded in time`, true]);
@@ -99,33 +99,49 @@ describe('VastAI', () => {
 
     it('refuses before anything is rented: an offer id that names no ask, a port of no protocol Vast maps, an env name no shell takes', async () => {
         const { p, fake } = make();
-        const o = { name: 'x', offer: '101', image: 'img' };
+        const o = { name: 'x', offer: '101', container: { image: 'img' } };
         await expect(p.createServer({ ...o, offer: 'gpu-x' })).rejects.toThrow('bad offer id "gpu-x"');
-        await expect(p.createServer({ ...o, ports: ['80/sctp'] })).rejects.toThrow('bad port "80/sctp": use <port>/<tcp|udp|http>');
-        await expect(p.createServer({ ...o, env: { '1BAD': 'x' } })).rejects.toThrow('bad env name "1BAD"');
+        await expect(p.createServer({ ...o, container: { ...o.container, ports: ['80/sctp'] } })).rejects.toThrow('bad port "80/sctp": use <port>/<tcp|udp|http>');
+        await expect(p.createServer({ ...o, container: { ...o.container, env: { '1BAD': 'x' } } })).rejects.toThrow('bad env name "1BAD"');
         expect(fake.calls).toEqual([]);
     });
 
     it('rents the disk asked for in whole GB, rounded up', async () => {
         const { p, fake } = make();
-        await p.createServer({ name: 'x', offer: '101', image: 'img', diskGb: 20.5 });
+        await p.createServer({ name: 'x', offer: '101', container: { image: 'img' }, diskGb: 20.5 });
         expect(fake.calls.find((c) => c.method === 'PUT' && c.path === '/api/v0/asks/101/')?.body.disk).toBe(21);
+        // More than the machine has is not asked of it: this one has 400 GB. An offer named by its id is read first.
+        await expect(p.createServer({ name: 'y', offer: '102', container: { image: 'img' }, diskGb: 401 })).rejects.toMatchObject({
+            name: 'CapacityError', message: 'vast: offer 102 has a 400 GB disk, less than the 401 GB asked for (diskGb): pick one with more',
+        });
+        expect(fake.calls.filter((c) => c.method === 'PUT')).toHaveLength(1);
+    });
+
+    it('tags ride in the instance\'s environment, which its record gives back, each as it was given', async () => {
+        const { p, fake } = make();
+        const tags = ['prod', 'team:a b', "it's 100%", 'x,y'];
+        const s = await p.createServer({ name: 'tagged', offer: '101', container: { image: 'img', env: { MODE: 'serve' } }, tags });
+        // No space or quote is left in it: Vast makes docker flags of the environment.
+        expect(fake.calls.find((c) => c.method === 'PUT' && c.path === '/api/v0/asks/101/')?.body.env).toEqual({ MODE: 'serve', ASAP_VPS_TAGS: 'prod,team%3Aa%20b,it%27s%20100%25,x%2Cy' });
+        expect([s.tags, (await p.getServer(s))?.tags]).toEqual([tags, tags]);
+        const listed = await p.listServers();
+        expect(listed.filter((x) => x.tags.length).map((x) => [x.id, x.tags])).toEqual([[s.id, tags]]);
     });
 
     it('a rental that answers no instance id is an error; an instance not listed yet is what the rental said of it', async () => {
         const fake = fakeVast();
         const none = new VastAI({ apiKey: 'vast-test', sleep: noSleep,
             fetchImpl: answering(fake, (method, path) => (method === 'PUT' && path === '/api/v0/asks/101/' ? json(200, { success: true }) : undefined)) });
-        await expect(none.createServer({ name: 'x', offer: '101', image: 'img' })).rejects.toThrow('vast: the rental returned no instance id (new_contract)');
+        await expect(none.createServer({ name: 'x', offer: '101', container: { image: 'img' } })).rejects.toThrow('vast: the rental returned no instance id (new_contract)');
         // Rented, but neither the list nor the single read has it yet.
         const p = new VastAI({ apiKey: 'vast-test', sleep: noSleep, fetchImpl: answering(fake, (method, path) => {
             if (method === 'GET' && path === '/api/v1/instances/') return json(200, { success: true, instances: [], next_token: null });
             return method === 'GET' && /^\/api\/v0\/instances\/\d+\/$/.test(path) ? json(200, { instances: null }) : undefined;
         }) });
-        const s = await p.createServer({ name: 'x', offer: '101', image: 'img' });
+        const s = await p.createServer({ name: 'x', offer: '101', container: { image: 'img' } });
         const id = Math.max(...[...fake.state.instances.values()].map((i) => i.id));
         expect(s).toEqual({
-            provider: 'vast', id: String(id), name: 'x', status: 'pending', providerStatus: 'created/?', offerId: '101', billing: VastAI.BILLING,
+            provider: 'vast', id: String(id), name: 'x', status: 'pending', providerStatus: 'created/?', offerId: '101', billing: VastAI.BILLING, tags: [],
             raw: { id, label: 'x', actual_status: 'created' },
         });
     });
@@ -169,16 +185,16 @@ describe('Vast.ai API facts', () => {
         expect(await answered('DELETE', '/api/v0/instances/424242/')).toEqual([404, { success: false, error: 'not_found', msg: 'Instance not found' }]);
         await expect(p.deleteServer('424242')).resolves.toBeUndefined();
         // An offer Vast does not have: no stock, like one rented since it was listed.
-        const unknown = await p.createServer({ name: 'x', offer: '999', image: 'img' }).catch((e) => e);
+        const unknown = await p.createServer({ name: 'x', offer: '999', container: { image: 'img' } }).catch((e) => e);
         expect(unknown).toBeInstanceOf(CapacityError);
         expect(unknown).toMatchObject({ status: 404, code: 'invalid_args', message: expect.stringMatching(/error 404\/3603: no_such_ask Instance type by id 999 is not available/) });
         fake.state.asks.find((a) => a.id === 101)!.rentable = false;
-        const taken = await p.createServer({ name: 'x', offer: '101', image: 'img' }).catch((e) => e);
+        const taken = await p.createServer({ name: 'x', offer: '101', container: { image: 'img' } }).catch((e) => e);
         expect(taken).toBeInstanceOf(CapacityError);
         expect(taken).toMatchObject({ status: 410, code: 'no_such_ask' });
         // A key that is not there: nothing to delete.
         expect(await answered('DELETE', '/api/v0/ssh/1/')).toEqual([400, { success: false, error: 'no_ssh_key', msg: 'No ssh key provided' }]);
-        expect(await p.deleteSSHKey('1')).toBe(false);
+        await expect(p.deleteSSHKey('1')).resolves.toBeUndefined();
     });
 
     it('asks Vast for the model and vendor it wants: a data-center card behind 600 cheap ones is one search away', async () => {
@@ -217,7 +233,7 @@ describe('Vast.ai API facts', () => {
 
     it('a container that crashed, went silent or went offline is an error, not pending forever', async () => {
         const { p, fake } = make();
-        const s = await p.createServer({ name: 'probe', offer: '101', image: 'img', command: ['nvidia-smi', '-L'] });
+        const s = await p.createServer({ name: 'probe', offer: '101', container: { image: 'img', command: ['nvidia-smi', '-L'] } });
         const inst = fake.state.instances.get(s.id);
         for (const actual of ['exited', 'unknown', 'offline']) {
             Object.assign(inst, { actual_status: actual, cur_state: 'running', intended_status: 'running', reads: 99 });
@@ -259,7 +275,7 @@ describe('Vast.ai API facts', () => {
         expect((await p.listOffers()).some((o) => ['3900', '3901', '3902'].includes(o.id))).toBe(false);
         // In lower case too, as a caller the compiler does not check may write a code.
         const japan = await p.listOffers({ countries: ['jp' as COUNTRY_TYPES] });
-        expect(japan.map((o) => [o.id, o.pricePerHour, o.regions])).toEqual([['3901', 0.8, ['Osaka, JP', 'machine:4901']], ['3900', 0.9, ['Tokyo, JP', 'machine:4900']]]);
+        expect(japan.map((o) => [o.id, o.pricePerHour, o.regions])).toEqual([['3901', 0.8, ['machine:4901', 'Osaka, JP']], ['3900', 0.9, ['machine:4900', 'Tokyo, JP']]]);
         expect((await p.listOffers({ countries: ['BR', 'jp' as COUNTRY_TYPES, 'BR'] })).map((o) => o.id)).toEqual(['3902', '3901', '3900']);
         // What the search was asked: nothing of countries where none was named, the codes as ISO writes them (each once) where some were.
         expect(searches(fake).slice(before).map((c) => c.body.geolocation)).toEqual([undefined, { in: ['JP'] }, { in: ['BR', 'JP'] }]);
@@ -312,7 +328,7 @@ describe('Vast.ai API facts', () => {
             sent++;
             return json(429, { success: false, error: 'rate_limited', msg: 'Too many requests' });
         }) });
-        const e = await p.createServer({ name: 'x', offer: '101', image: 'img' }).catch((x) => x);
+        const e = await p.createServer({ name: 'x', offer: '101', container: { image: 'img' } }).catch((x) => x);
         expect([e.constructor.name, e.status, e.code, isRetriable(e)]).toEqual(['ProviderError', 429, 'rate_limited', true]);
         expect(sent).toBe(4);
     });
@@ -352,15 +368,15 @@ describe('minCudaVersion on Vast: every offer is one machine, read before it is 
         expect((await p.listOffers()).map((o) => o.id)).toEqual(['101']);
         const offers = await p.listOffers({ minCudaVersion: '12.2' });
         expect(last(fake.calls)?.body.cuda_max_good).toEqual({ gte: 12.2 });
-        expect(offers.map((o) => [o.id, o.cudaVersion])).toEqual([['104', '12.2'], ['101', '12.9'], ['102', '12.8'], ['106', '12.8']]);
+        expect(offers.map((o) => [o.id, o.cudaVersion])).toEqual([['104', '12.2'], ['101', '12.9'], ['102', '12.8'], ['106', '12.8'], ['107', '12.8']]);
     });
 
     it('a machine whose driver is older is not rented; a newer one is, on demand or by bid', async () => {
         const { p, fake } = make();
-        await expect(p.createServer({ name: 't4', offer: '104', image: 'img', minCudaVersion: '12.8' })).rejects.toThrow(/runs CUDA 12\.2, below 12\.8/);
+        await expect(p.createServer({ name: 't4', offer: '104', container: { image: 'img', minCudaVersion: '12.8' } })).rejects.toThrow(/runs CUDA 12\.2, below 12\.8/);
         expect(rents(fake)).toHaveLength(0);
-        await expect(p.createServer({ name: 'ada', offer: '101:bid:0.12', image: 'img', minCudaVersion: '12.8' })).resolves.toMatchObject({ name: 'ada' });
-        await expect(p.createServer({ name: 'a5000', offer: '102', image: 'img', minCudaVersion: '12.8' })).resolves.toMatchObject({ name: 'a5000' });
+        await expect(p.createServer({ name: 'ada', offer: '101:bid:0.12', container: { image: 'img', minCudaVersion: '12.8' } })).resolves.toMatchObject({ name: 'ada' });
+        await expect(p.createServer({ name: 'a5000', offer: '102', container: { image: 'img', minCudaVersion: '12.8' } })).resolves.toMatchObject({ name: 'a5000' });
         expect(rents(fake)).toHaveLength(2);
         // The machine is read by ask_contract_id: Vast's search matches no offer by `id` (observed live).
         const reads = fake.calls.filter((c) => c.path === '/api/v0/bundles/' && c.body?.limit === 1);
@@ -371,32 +387,32 @@ describe('minCudaVersion on Vast: every offer is one machine, read before it is 
     it('a machine whose driver Vast does not report is not rented with a floor', async () => {
         const { p, fake } = make();
         delete (fake.state.asks.find((a) => a.id === 101) as { cuda_max_good?: number }).cuda_max_good;
-        const e = await p.createServer({ name: 'x', offer: '101', image: 'img', minCudaVersion: '12.0' }).catch((x) => x);
+        const e = await p.createServer({ name: 'x', offer: '101', container: { image: 'img', minCudaVersion: '12.0' } }).catch((x) => x);
         expect([e.constructor.name, e.message]).toEqual(['CapacityError', 'vast: offer 101: its host\'s driver runs CUDA (unknown), below 12.0']);
         expect(rents(fake)).toHaveLength(0);
     });
 
     it('an image by the library\'s names is Docker Hub\'s: an Ubuntu is rented unread; with cuda, only a machine whose driver runs that version', async () => {
         const { p, fake } = make();
-        await p.createServer({ name: 'plain', offer: '106', image: MACHINE_TYPES.UBUNTU_24, command: ['nvidia-smi', '-L'] });
+        await p.createServer({ name: 'plain', offer: '106', container: { image: MACHINE_TYPES.UBUNTU_24, command: ['nvidia-smi', '-L'] } });
         expect(rents(fake).pop()?.body).toMatchObject({ image: 'ubuntu:24.04', args: ['nvidia-smi', '-L'] });
         // Nothing to check the machine for: it is not read.
         expect(fake.calls.filter((c) => c.path === '/api/v0/bundles/' && c.body?.limit === 1)).toHaveLength(0);
         const image = { os: MACHINE_TYPES.UBUNTU_24, cuda: CUDA_TYPES.CUDA_12_8 };
-        await expect(p.createServer({ name: 't4', offer: '104', image })).rejects.toMatchObject({ name: 'CapacityError', message: expect.stringMatching(/runs CUDA 12\.2, below 12\.8$/) });
+        await expect(p.createServer({ name: 't4', offer: '104', container: { image } })).rejects.toMatchObject({ name: 'CapacityError', message: expect.stringMatching(/runs CUDA 12\.2, below 12\.8$/) });
         expect(rents(fake)).toHaveLength(1);
         // Given no command it is kept up: the command of NVIDIA's image, as of a bare Ubuntu, exits at once.
         await p.createServer({ name: 'a5000', offer: '102', container: { image } });
         expect(rents(fake).pop()?.body).toMatchObject({ image: 'nvidia/cuda:12.8.2-base-ubuntu24.04', args: ['sleep', 'infinity'] });
         // minCudaVersion, where given, is the floor: this machine runs 12.2.
-        await p.createServer({ name: 'low', offer: '104', image: { os: 'ubuntu22', cuda: '12.8' }, minCudaVersion: '12.2' });
+        await p.createServer({ name: 'low', offer: '104', container: { image: { os: 'ubuntu22', cuda: '12.8' }, minCudaVersion: '12.2' } });
         expect(rents(fake).pop()?.body.image).toBe('nvidia/cuda:12.8.2-base-ubuntu22.04');
         await expect(p.createServer({ name: 'x', offer: '101', image: { os: 'ubuntu20', cuda: '13.0' } })).rejects.toMatchObject({
             name: 'NotSupportedError', message: 'vast: image "ubuntu20" with cuda "13.0" (NVIDIA publishes no CUDA 13.0 image of Ubuntu 20.04: it has 22.04, 24.04) is not supported',
         });
         expect(rents(fake)).toHaveLength(3);
         // An image of the caller's own runs its own command: none is added.
-        await p.createServer({ name: 'own', offer: '101', image: 'ubuntu:24.04' });
+        await p.createServer({ name: 'own', offer: '101', container: { image: 'ubuntu:24.04' } });
         expect(rents(fake).pop()?.body.args).toBeUndefined();
     });
 });
@@ -409,7 +425,7 @@ describe('Vast stop and start, as the live API answers them (observed 2026-10-02
     };
     const running = async (p: VastAI) => {
         const [offer] = await p.listOffers();
-        const s = await p.createServer({ name: 'cycle', offer, image: 'img', command: ['sleep', 'infinity'] });
+        const s = await p.createServer({ name: 'cycle', offer, container: { image: 'img', command: ['sleep', 'infinity'] } });
         return p.waitUntilRunning(s.id, fast);
     };
     /** What `p` reads of its servers from here on: each status, and how Vast worded it. */
@@ -489,7 +505,7 @@ describe('Vast stop and start, as the live API answers them (observed 2026-10-02
         try {
             const { p, slept } = make({ bootReads: 1_000_000 }, (ms) => void clock.sleep(ms));
             const [offer] = await p.listOffers();
-            const s = await p.createServer({ name: 'cycle', offer, image: 'img', command: ['sleep', 'infinity'] });
+            const s = await p.createServer({ name: 'cycle', offer, container: { image: 'img', command: ['sleep', 'infinity'] } });
             await p.stopServer(s.id, fast);
             slept.length = 0;
             await expect(p.startServer(s.id, { intervalMs: 10_000, timeoutMs: 30_000 })).rejects.toMatchObject({ code: 'timeout', message: `vast: timed out after 30 s waiting for server ${s.id}: pending (loading/running)` });
@@ -625,28 +641,28 @@ describe('Vast private registry login', () => {
     it('goes with the rental as docker login arguments, for the host the login names, else the image\'s, else Docker Hub', async () => {
         const { fake, p } = make();
         const offers = await p.listOffers();
-        await p.createServer({ name: 'a', offer: offers[0], image: 'ghcr.io/acme/worker:1', registryAuth: { username: 'puller', password: 'ghp_x' } });
-        await p.createServer({ name: 'b', offer: offers[1], image: 'acme/worker:1', registryAuth: { username: 'puller', password: 'dckr_x' } });
-        await p.createServer({ name: 'c', offer: offers[2], image: 'acme/worker:1', registryAuth: { username: 'puller', password: 'x', server: 'registry.example.com:5000' } });
-        await p.createServer({ name: 'd', offer: offers[3], image: 'acme/public:1' });
+        await p.createServer({ name: 'a', offer: offers[0], container: { image: 'ghcr.io/acme/worker:1', registryAuth: { username: 'puller', password: 'ghp_x' } } });
+        await p.createServer({ name: 'b', offer: offers[1], container: { image: 'acme/worker:1', registryAuth: { username: 'puller', password: 'dckr_x' } } });
+        await p.createServer({ name: 'c', offer: offers[2], container: { image: 'acme/worker:1', registryAuth: { username: 'puller', password: 'x', server: 'registry.example.com:5000' } } });
+        await p.createServer({ name: 'd', offer: offers[3], container: { image: 'acme/public:1' } });
         expect(rentals(fake).map((b) => b.image_login)).toEqual(['-u puller -p ghp_x ghcr.io', '-u puller -p dckr_x docker.io', '-u puller -p x registry.example.com:5000', undefined]);
     });
 
     it('a login part with a space or a quote would split the string: refused before anything is rented; so is a second login in providerOptions', async () => {
         const { fake, p } = make();
         const [offer] = await p.listOffers();
-        const o = { name: 'a', offer, image: 'ghcr.io/acme/worker:1' };
-        await expect(p.createServer({ ...o, registryAuth: { username: 'pull er', password: 'p' } })).rejects.toThrow(/registryAuth username/);
-        await expect(p.createServer({ ...o, registryAuth: { username: 'u', password: 'p"q' } })).rejects.toThrow(/registryAuth password/);
-        await expect(p.createServer({ ...o, registryAuth: { username: 'u', password: '' } })).rejects.toThrow(/registryAuth password/);
-        await expect(p.createServer({ ...o, registryAuth: { username: 'u', password: 'p', server: 'ghcr .io' } })).rejects.toThrow(/registryAuth server/);
-        await expect(p.createServer({ ...o, registryAuth: { username: 'u', password: 'p' }, providerOptions: { image_login: '-u a -p b ghcr.io' } })).rejects.toThrow(/not both/);
+        const o = { name: 'a', offer, container: { image: 'ghcr.io/acme/worker:1' } };
+        await expect(p.createServer({ ...o, container: { ...o.container, registryAuth: { username: 'pull er', password: 'p' } } })).rejects.toThrow(/registryAuth username/);
+        await expect(p.createServer({ ...o, container: { ...o.container, registryAuth: { username: 'u', password: 'p"q' } } })).rejects.toThrow(/registryAuth password/);
+        await expect(p.createServer({ ...o, container: { ...o.container, registryAuth: { username: 'u', password: '' } } })).rejects.toThrow(/registryAuth password/);
+        await expect(p.createServer({ ...o, container: { ...o.container, registryAuth: { username: 'u', password: 'p', server: 'ghcr .io' } } })).rejects.toThrow(/registryAuth server/);
+        await expect(p.createServer({ ...o, container: { ...o.container, registryAuth: { username: 'u', password: 'p' } }, providerOptions: { image_login: '-u a -p b ghcr.io' } })).rejects.toThrow(/not both/);
         expect(rentals(fake)).toEqual([]);
         await expect(p.createServer(o)).resolves.toMatchObject({ name: 'a' });
     });
 });
 
-describe('Vast userData: a script run before the command, each time the container starts', () => {
+describe('Vast userData and sshKeys: what the container\'s start runs before its command', () => {
     const make = () => {
         const fake = fakeVast();
         return { fake, p: new VastAI({ apiKey: 'vast-test', fetchImpl: fake.fetchImpl, sleep: async () => {} }) };
@@ -657,7 +673,7 @@ describe('Vast userData: a script run before the command, each time the containe
         const { fake, p } = make();
         const [first, second] = await p.listOffers({ minCudaVersion: '12.8' });
         const [a, b] = [await p.addSSHKey(testPublicKey('a'), 'a'), await p.addSSHKey(testPublicKey('b'), 'b')];
-        const s = await p.createServer({ name: 'ssh', offer: first, image: 'ghcr.io/acme/app:1', command: ['python', 'serve.py'], ports: ['8000/tcp'], sshKeyIds: [a.id, b.id] });
+        const s = await p.createServer({ name: 'ssh', offer: first, container: { image: 'ghcr.io/acme/app:1', command: ['python', 'serve.py'], ports: ['8000/tcp'] }, sshKeys: [a.id, b.id] });
         expect(rentals(fake).pop()).toMatchObject({
             runtype: 'args', onstart: 'sh', args: ['-c', `${sshdBootScript([a.publicKey, b.publicKey])}exec "$@"`, 'asap-vps', 'python', 'serve.py'],
             env: { '-p 8000:8000': '1', '-p 22:22': '1' },
@@ -669,9 +685,9 @@ describe('Vast userData: a script run before the command, each time the containe
         expect(running.ssh!.host).not.toBe('ssh5.vast.ai');
         expect(fake.machine!(running.ssh!.host, running.ssh!.port)?.keys).toEqual([a.publicKey, b.publicKey]);
         // With a script of the caller's own: after the SSH server, before the command.
-        const script = 'echo "asap-vps-boot=ok" > /tmp/booted';
-        await p.createServer({ name: 'both', offer: second, image: MACHINE_TYPES.UBUNTU_24, userData: script, command: ['sleep', '60'], sshKeyIds: [a.id] });
-        expect(rentals(fake).pop().args).toEqual(['-c', `${sshdBootScript([a.publicKey])}${script}\nexec "$@"`, 'asap-vps', 'sleep', '60']);
+        const script = '#!/bin/bash\necho "asap-vps-boot=ok" > /tmp/booted';
+        await p.createServer({ name: 'both', offer: second, container: { image: MACHINE_TYPES.UBUNTU_24, command: ['sleep', '60'] }, userData: script, sshKeys: [a.id] });
+        expect(rentals(fake).pop().args).toEqual(['-c', `${sshdBootScript([a.publicKey])}${userDataScript(script)}exec "$@"`, 'asap-vps', 'sleep', '60']);
     });
 
     it('an instance that runs is returned by waitUntilRunning once each port it was launched to expose is mapped, its port 22 among them: a read that says running before then is not one to log in from', async () => {
@@ -694,7 +710,7 @@ describe('Vast userData: a script run before the command, each time the containe
         }) as typeof fetch });
         const [offer] = await p.listOffers();
         const key = await p.addSSHKey(testPublicKey('k'), 'k');
-        const s = await p.createServer({ name: 'ssh', offer, image: 'ghcr.io/acme/app:1', command: ['serve'], ports: ['8000/tcp', '53/udp'], sshKeyIds: [key.id] });
+        const s = await p.createServer({ name: 'ssh', offer, container: { image: 'ghcr.io/acme/app:1', command: ['serve'], ports: ['8000/tcp', '53/udp'] }, sshKeys: [key.id] });
         const running = await p.waitUntilRunning(s.id, fast);
         // Not returned at the reads that said running with nothing mapped: at the first that names where it is reached.
         expect(reads.slice(0, 3)).toEqual(['running, no ports', 'running, no ports', 'running, no ports']);
@@ -703,7 +719,7 @@ describe('Vast userData: a script run before the command, each time the containe
         expect(running.ssh).toEqual({ host: running.ip, port: running.ports!.find((x) => x.privatePort === 22)!.publicPort, username: 'root' });
         // One that asked for no port is returned as soon as it runs, mapped or not.
         withoutPorts = 3;
-        const plain = await p.createServer({ name: 'plain', offer: (await p.listOffers())[0], image: 'ghcr.io/acme/app:1', command: ['serve'] });
+        const plain = await p.createServer({ name: 'plain', offer: (await p.listOffers())[0], container: { image: 'ghcr.io/acme/app:1', command: ['serve'] } });
         const before = reads.length;
         expect((await p.waitUntilRunning(plain.id, fast)).status).toBe('running');
         expect(reads.slice(before)).toEqual(['running, no ports']);
@@ -720,7 +736,7 @@ describe('Vast userData: a script run before the command, each time the containe
             return json(200, body);
         }) as typeof fetch });
         const key = await p.addSSHKey(testPublicKey('k'), 'k');
-        const s = await p.createServer({ name: 'ssh', offer: (await p.listOffers())[0], image: MACHINE_TYPES.UBUNTU_24, sshKeyIds: [key.id] });
+        const s = await p.createServer({ name: 'ssh', offer: (await p.listOffers())[0], image: MACHINE_TYPES.UBUNTU_24, sshKeys: [key.id] });
         try {
             await expect(p.waitUntilRunning(s.id, { timeoutMs: 60_000, intervalMs: 10_000 })).rejects.toMatchObject({
                 name: 'ProviderError', code: 'timeout',
@@ -735,35 +751,35 @@ describe('Vast userData: a script run before the command, each time the containe
         const { fake, p } = make();
         const [offer] = await p.listOffers();
         const key = await p.addSSHKey(testPublicKey('k'), 'k');
-        await p.createServer({ name: 'ubuntu', offer, image: MACHINE_TYPES.UBUNTU_22, sshKeyIds: [key.id] });
+        await p.createServer({ name: 'ubuntu', offer, image: MACHINE_TYPES.UBUNTU_22, sshKeys: [key.id] });
         expect(rentals(fake).pop()).toMatchObject({ image: 'ubuntu:22.04', onstart: 'sh', args: ['-c', `${sshdBootScript([key.publicKey])}exec "$@"`, 'asap-vps', 'sleep', 'infinity'] });
         const asked = fake.calls.length;
-        await expect(p.createServer({ name: 'own', offer: '101', image: 'ghcr.io/acme/app:1', sshKeyIds: [key.id] })).rejects.toMatchObject({
+        await expect(p.createServer({ name: 'own', offer: '101', container: { image: 'ghcr.io/acme/app:1' }, sshKeys: [key.id] })).rejects.toMatchObject({
             name: 'NotSupportedError',
-            message: 'vast: createServer option "sshKeyIds" without "command" on an image of your own (the SSH server is started before the command, which replaces the image\'s own start: say what it runs) is not supported',
+            message: 'vast: createServer option "sshKeys" without "container.command" on an image of your own (an SSH server is started before the command, which replaces the image\'s own start: say what it runs) is not supported',
         });
-        await expect(p.createServer({ name: 'mode', offer: '101', image: 'ghcr.io/acme/app:1', command: ['serve'], sshKeyIds: [key.id], providerOptions: { runtype: 'ssh' } }))
-            .rejects.toMatchObject({ name: 'ProviderError', message: 'vast: pass sshKeyIds or providerOptions.runtype, not both' });
+        await expect(p.createServer({ name: 'mode', offer: '101', container: { image: 'ghcr.io/acme/app:1', command: ['serve'] }, sshKeys: [key.id], providerOptions: { runtype: 'ssh' } }))
+            .rejects.toMatchObject({ name: 'ProviderError', message: 'vast: pass sshKeys or providerOptions.runtype, not both' });
         expect(fake.calls).toHaveLength(asked);
         // A key the account does not hold is refused, and nothing is rented.
         const rented = rentals(fake).length;
-        await expect(p.createServer({ name: 'none', offer: '101', image: 'ghcr.io/acme/app:1', command: ['serve'], sshKeyIds: ['no-such-key'] })).rejects.toBeInstanceOf(NotFoundError);
+        await expect(p.createServer({ name: 'none', offer: '101', container: { image: 'ghcr.io/acme/app:1', command: ['serve'] }, sshKeys: ['no-such-key'] })).rejects.toBeInstanceOf(NotFoundError);
         expect(rentals(fake)).toHaveLength(rented);
         // An instance rented without keys maps no port 22 and starts no SSH server: nothing answers for it.
-        const plain = await p.waitUntilRunning((await p.createServer({ name: 'plain', offer: '101', image: 'ghcr.io/acme/app:1', command: ['serve'] })).id, fast);
+        const plain = await p.waitUntilRunning((await p.createServer({ name: 'plain', offer: '101', container: { image: 'ghcr.io/acme/app:1', command: ['serve'] } })).id, fast);
         expect(rentals(fake).pop().env).toBeUndefined();
         expect(plain.ports?.some((x) => x.privatePort === 22) ?? false).toBe(false);
         expect(fake.machine!(plain.ip!, 22)).toBeUndefined();
     });
 
-    it('becomes the entrypoint `sh -c <script>; exec "$@"` over the command; without one, args are the command as before', async () => {
+    it('userData is run by the entrypoint, `sh -c <start>`, which then hands over to the command; without one, args are the command', async () => {
         const { fake, p } = make();
         const offers = await p.listOffers();
         const script = '#!/bin/bash\necho "asap-vps-boot=ok" > /tmp/booted';
-        await p.createServer({ name: 'a', offer: offers[0], image: 'nvidia/cuda:12.8.1-base-ubuntu24.04', userData: script, command: ['bash', '-c', 'echo "asap-vps-cmd=ran"; sleep 1'] });
-        await p.createServer({ name: 'b', offer: offers[1], image: 'nvidia/cuda:12.8.1-base-ubuntu24.04', command: ['nvidia-smi', '-L'] });
+        await p.createServer({ name: 'a', offer: offers[0], container: { image: 'nvidia/cuda:12.8.1-base-ubuntu24.04', command: ['bash', '-c', 'echo "asap-vps-cmd=ran"; sleep 1'] }, userData: script });
+        await p.createServer({ name: 'b', offer: offers[1], container: { image: 'nvidia/cuda:12.8.1-base-ubuntu24.04', command: ['nvidia-smi', '-L'] } });
         const [withScript, plain] = rentals(fake);
-        expect(withScript).toMatchObject({ runtype: 'args', onstart: 'sh', args: ['-c', `${script}\nexec "$@"`, 'asap-vps', 'bash', '-c', 'echo "asap-vps-cmd=ran"; sleep 1'] });
+        expect(withScript).toMatchObject({ runtype: 'args', onstart: 'sh', args: ['-c', `${userDataScript(script)}exec "$@"`, 'asap-vps', 'bash', '-c', 'echo "asap-vps-cmd=ran"; sleep 1'] });
         expect(plain).toMatchObject({ runtype: 'args', args: ['nvidia-smi', '-L'] });
         expect(plain.onstart).toBeUndefined();
     });
@@ -771,20 +787,20 @@ describe('Vast userData: a script run before the command, each time the containe
     it('a cloud-config, or a script with no command to hand over to, is refused before anything is rented', async () => {
         const { fake, p } = make();
         const [offer] = await p.listOffers();
-        await expect(p.createServer({ name: 'a', offer, image: 'busybox', userData: '#cloud-config\nruncmd: [true]', command: ['true'] })).rejects.toThrow(NotSupportedError);
-        await expect(p.createServer({ name: 'a', offer, image: 'busybox', userData: 'echo hi' })).rejects.toThrow(/without "command"/);
+        await expect(p.createServer({ name: 'a', offer, container: { image: 'busybox', command: ['true'] }, userData: '#cloud-config\nruncmd: [true]' })).rejects.toThrow(NotSupportedError);
+        await expect(p.createServer({ name: 'a', offer, container: { image: 'busybox' }, userData: 'echo hi' })).rejects.toThrow(/without "container\.command"/);
         expect(rentals(fake)).toEqual([]);
     });
 
     it('cloud-config is told by how it starts, blank space before it and all; a script that only mentions it is a script', async () => {
         const { fake, p } = make();
         const [offer] = await p.listOffers();
-        await expect(p.createServer({ name: 'a', offer, image: 'busybox', userData: '\n  #cloud-config\nruncmd: [true]', command: ['true'] }))
-            .rejects.toThrow('createServer option "userData" as cloud-config (a Vast container runs no cloud-init: pass a shell script) is not supported');
+        await expect(p.createServer({ name: 'a', offer, container: { image: 'busybox', command: ['true'] }, userData: '\n  #cloud-config\nruncmd: [true]' }))
+            .rejects.toThrow('createServer option "userData" as cloud-config (a container runs no cloud-init: pass a script) is not supported');
         expect(rentals(fake)).toEqual([]);
         const script = '#!/bin/sh\necho "not #cloud-config" > /tmp/note';
-        await p.createServer({ name: 'b', offer, image: 'busybox', userData: script, command: ['true'] });
-        expect(rentals(fake)).toMatchObject([{ onstart: 'sh', args: ['-c', `${script}\nexec "$@"`, 'asap-vps', 'true'] }]);
+        await p.createServer({ name: 'b', offer, container: { image: 'busybox', command: ['true'] }, userData: script });
+        expect(rentals(fake)).toMatchObject([{ onstart: 'sh', args: ['-c', `${userDataScript(script)}exec "$@"`, 'asap-vps', 'true'] }]);
     });
 });
 
@@ -793,13 +809,13 @@ describe('Vast volumes: storage on one machine, mounted by an instance rented th
         const fake = fakeVast(o);
         return { fake, p: new VastAI({ apiKey: 'vast-test', fetchImpl: fake.fetchImpl, sleep: noSleep }) };
     };
-    const IMAGE = { image: 'nvidia/cuda:12.8.1-base-ubuntu24.04', command: ['sleep', 'infinity'] };
+    const IMAGE = { container: { image: 'nvidia/cuda:12.8.1-base-ubuntu24.04', command: ['sleep', 'infinity'] } };
     const rentals = (fake: ReturnType<typeof fakeVast>) => fake.calls.filter((c) => c.method === 'PUT' && /^\/api\/v0\/asks\/\d+\/$/.test(c.path)).map((c) => c.body);
 
     it('an offer names its machine among its regions; offersOn finds the offers on a machine, interruptible ones when asked', async () => {
         const { p } = make();
         const [offer] = await p.listOffers({ kind: 'gpu' });
-        expect(offer.regions).toEqual(['Ohio, US', 'machine:14']);
+        expect(offer.regions).toEqual(['machine:14', 'Ohio, US']);
         expect((await p.offersOn('machine:14')).map((o) => o.id)).toEqual(['104']);
         expect((await p.offersOn('machine:14', { includeInterruptible: true })).map((o) => o.id)).toEqual(['104:bid:0.05', '104']);
         expect(await p.offersOn('machine:999')).toEqual([]);
@@ -835,12 +851,12 @@ describe('Vast volumes: storage on one machine, mounted by an instance rented th
         await expect(p.deleteVolume(other.id, fast)).resolves.toBeUndefined();
     });
 
-    it('refuses before anything is made: a name Vast does not take, a size that is not whole GB, a region that is no machine; a machine with no room is a CapacityError', async () => {
+    it('refuses before anything is made: a name Vast does not take, a size that is none, a region that is no machine; a machine with no room is a CapacityError', async () => {
         const { p, fake } = make();
         for (const name of ['asap-vps-vol', 'a b', 'x'.repeat(65), '']) {
             await expect(p.createVolume({ name, region: 'machine:14', sizeGb: 1 })).rejects.toThrow(/letters, digits and underscores only, at most 64/);
         }
-        for (const sizeGb of [0, 1.5, -2]) await expect(p.createVolume({ name: 'v', region: 'machine:14', sizeGb })).rejects.toThrow(/whole GB, 1 GB or more/);
+        for (const sizeGb of [0, -2, NaN]) await expect(p.createVolume({ name: 'v', region: 'machine:14', sizeGb })).rejects.toThrow(`vast: a volume is at least 1 GB (sizeGb), not ${sizeGb}`);
         await expect(p.createVolume({ name: 'v', region: 'Ohio, US', sizeGb: 1 })).rejects.toThrow(/on one machine: region "Ohio, US" names none/);
         expect(fake.calls).toEqual([]);
         await expect(p.createVolume({ name: 'v', region: 'machine:14', sizeGb: 401 })).rejects.toBeInstanceOf(CapacityError);
@@ -875,24 +891,23 @@ describe('Vast volumes: storage on one machine, mounted by an instance rented th
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'attached', serverIds: [s.id] });
         await expect(p.deleteVolume(vol.id)).rejects.toThrow(`volume ${vol.id} is attached to instance ${s.id}: delete the instance first`);
         // Deleted: verified gone, and the volume no longer lists it (Vast lets go a read or two later).
-        expect(await p.deleteServerAndWait(s.id, fast)).toBe(true);
+        await p.deleteServer(s.id, fast);
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'available', serverIds: [] });
         // Mounted again, by id, at a path of its own, by an offer given as its id (its machine read from Vast).
         fake.state.asks.find((a) => a.id === 104)!.rentable = true;
         const again = await p.createServer({ name: 'again', offer: '104', ...IMAGE, mounts: [{ volume: vol.id, path: '/models' }] });
         expect((await p.waitUntilRunning(again.id, fast)).mounts).toEqual([{ volumeId: vol.id, path: '/models' }]);
-        expect(await p.deleteServerAndWait(again.id, fast)).toBe(true);
+        await p.deleteServer(again.id, fast);
         await p.deleteVolume(vol.id, fast);
     });
 
-    it('refuses before anything is rented: two volumes, a relative path, a volume that is not there, one on another machine, one another instance mounts, a disk of its own', async () => {
+    it('refuses before anything is rented: two volumes, a volume that is not there, one on another machine, one another instance mounts', async () => {
         const { p, fake } = make();
         const [offer] = await p.listOffers({ kind: 'gpu' });
         const vol = await p.createVolume({ name: 'here', region: 'machine:14', sizeGb: 10, ...fast });
         const far = await p.createVolume({ name: 'far', region: 'machine:11', sizeGb: 10, ...fast });
         const base = { name: 'x', offer, ...IMAGE };
         await expect(p.createServer({ ...base, mounts: [{ volume: vol }, { volume: far }] })).rejects.toBeInstanceOf(NotSupportedError);
-        await expect(p.createServer({ ...base, mounts: [{ volume: vol, path: 'data' }] })).rejects.toThrow(/mount path "data" is not absolute/);
         await expect(p.createServer({ ...base, mounts: [{ volume: '424242' }] })).rejects.toThrow(/no volume 424242/);
         await expect(p.createServer({ ...base, mounts: [{ volume: far.id }] })).rejects.toThrow(`volume ${far.id} is on machine:11: only an instance rented there mounts it, and offer 104 is on machine:14`);
         await expect(p.createServer({ ...base, offer: '104', mounts: [{ volume: far.id }] })).rejects.toThrow(/is on machine:11/);
@@ -908,7 +923,6 @@ describe('Vast volumes: storage on one machine, mounted by an instance rented th
         delete (fake.state.asks.find((a) => a.id === 102) as { machine_id?: number }).machine_id;
         await expect(p.createServer({ ...base, offer: '102', mounts: [{ volume: far.id }] }))
             .rejects.toThrow(`volume ${far.id} is on machine:11: only an instance rented there mounts it, and offer 102 is on (an unknown machine)`);
-        await expect(p.createServer({ ...base, volume: { sizeGb: 10, path: '/x' } } as never)).rejects.toBeInstanceOf(NotSupportedError);
         expect(rentals(fake)).toHaveLength(1);
     });
 
@@ -976,18 +990,20 @@ describe('Vast volumes: storage on one machine, mounted by an instance rented th
         await expect(p.deleteVolume(String(id), { timeoutMs: 0 })).rejects.toThrow(`timed out after 0 s waiting for delete of volume ${id}: created`);
     });
 
-    it('deleteServerAndWait says false when the instance is still there at the timeout; a volume Vast never lets go of times out saying so', async () => {
+    it('a delete that times out says what is left: the instance, which may still bill, or a volume Vast never lets go of', async () => {
         const fake = fakeVast({ volumeReleaseReads: 1e9 });
         let kept = false;
         const p = new VastAI({ apiKey: 'vast-test', sleep: noSleep, fetchImpl: answering(fake, (method, path) => (kept && method === 'DELETE' && /^\/api\/v0\/instances\/\d+\/$/.test(path)
             ? json(200, { success: true, msg: 'destroying instance' }) : undefined)) });
         const vol = await p.createVolume({ name: 'data', region: 'machine:14', sizeGb: 10, ...fast });
-        const s = await p.createServer({ name: 'x', offer: '104', ...IMAGE, mounts: [{ volume: vol }] });
+        const s = await p.waitUntilRunning(await p.createServer({ name: 'x', offer: '104', ...IMAGE, mounts: [{ volume: vol }] }), fast);
         // The delete is taken, but the instance stays.
         kept = true;
-        expect(await p.deleteServerAndWait(s.id, { timeoutMs: 0 })).toBe(false);
+        await expect(p.deleteServer(s, { timeoutMs: 0 })).rejects.toMatchObject({
+            code: 'timeout', message: `vast: server ${s.id} is not deleted after 0 s (still running (running/running) after its delete was accepted): it may still bill`,
+        });
         kept = false;
-        await expect(p.deleteServerAndWait(s.id, { timeoutMs: 0 })).rejects.toThrow(`timed out after 0 s waiting for volume ${vol.id} to let go of instance ${s.id}: still in use by instance ${s.id}, which is gone`);
+        await expect(p.deleteServer(s, { timeoutMs: 0 })).rejects.toThrow(`timed out after 0 s waiting for volume ${vol.id} to let go of instance ${s.id}: still in use by instance ${s.id}, which is gone`);
         expect(await p.getServer(s.id)).toBeNull();
     });
 });
@@ -997,7 +1013,7 @@ describe('Vast images: snapshots an instance pushes to a registry of yours (obse
         const fake = fakeVast(o);
         return { fake, p: new VastAI({ apiKey: 'vast-test', fetchImpl: fake.fetchImpl, sleep: noSleep, snapshots }) };
     };
-    const IMAGE = { image: 'nvidia/cuda:12.8.1-base-ubuntu24.04', command: ['sleep', 'infinity'] };
+    const IMAGE = { container: { image: 'nvidia/cuda:12.8.1-base-ubuntu24.04', command: ['sleep', 'infinity'] } };
     const rentals = (fake: ReturnType<typeof fakeVast>) => fake.calls.filter((c) => c.method === 'PUT' && /^\/api\/v0\/asks\/\d+\/$/.test(c.path)).map((c) => c.body);
     const running = async (p: VastAI, offer = '104') => p.waitUntilRunning((await p.createServer({ name: 'source', offer, ...IMAGE })).id, fast);
 
@@ -1031,12 +1047,12 @@ describe('Vast images: snapshots an instance pushes to a registry of yours (obse
     it('boots on any machine, pulled with the snapshot login unless the create gives one; deleted with every tag of it, idempotently', async () => {
         const { p, fake } = make();
         const image = await p.createImage((await running(p)).id, { name: 'boot-me', ...fast });
-        await p.createServer({ name: 'from-snapshot', offer: '101', image: image.id, command: ['nvidia-smi'] });
+        await p.createServer({ name: 'from-snapshot', offer: '101', container: { image: image.id, command: ['nvidia-smi'] } });
         expect(last(rentals(fake))).toMatchObject({ image: image.id, image_login: '-u pusher -p push-secret registry.fake' });
-        await p.createServer({ name: 'own-login', offer: '102', image: image.id, command: ['nvidia-smi'], registryAuth: { username: 'other', password: 'pw' } });
+        await p.createServer({ name: 'own-login', offer: '102', container: { image: image.id, command: ['nvidia-smi'], registryAuth: { username: 'other', password: 'pw' } } });
         expect(last(rentals(fake))?.image_login).toBe('-u other -p pw registry.fake');
         // Another repository's image (or Docker Hub's) goes with no login.
-        await p.createServer({ name: 'public', offer: '106', image: 'registry.fake/acme/other:1', command: ['nvidia-smi'] });
+        await p.createServer({ name: 'public', offer: '106', container: { image: 'registry.fake/acme/other:1', command: ['nvidia-smi'] } });
         expect(last(rentals(fake))?.image_login).toBeUndefined();
         await p.deleteImage(image.id);
         expect(await p.getImage(image.id)).toBeNull();
@@ -1109,9 +1125,9 @@ describe('Vast images: snapshots an instance pushes to a registry of yours (obse
 
     it('a Docker Hub repository is read as Docker Hub names it: its short names are its images too', async () => {
         const { p, fake } = make({}, { server: 'docker.io', repository: 'acme/snaps', username: 'hubber', password: 'hub-token' });
-        await p.createServer({ name: 'short', offer: '104', image: 'acme/snaps:v1', command: ['nvidia-smi'] });
+        await p.createServer({ name: 'short', offer: '104', container: { image: 'acme/snaps:v1', command: ['nvidia-smi'] } });
         expect(last(rentals(fake))?.image_login).toBe('-u hubber -p hub-token docker.io');
-        await p.createServer({ name: 'library', offer: '101', image: 'ubuntu:24.04', command: ['nvidia-smi'] });
+        await p.createServer({ name: 'library', offer: '101', container: { image: 'ubuntu:24.04', command: ['nvidia-smi'] } });
         expect(last(rentals(fake))?.image_login).toBeUndefined();
     });
 });
@@ -1121,13 +1137,13 @@ describe('Vast regions: an offer is one machine, rented where it is', () => {
         const fake = fakeVast();
         return { fake, p: new VastAI({ apiKey: 'vast-test', fetchImpl: fake.fetchImpl, sleep: noSleep }) };
     };
-    const IMAGE = { image: 'nvidia/cuda:12.8.1-base-ubuntu24.04', command: ['nvidia-smi', '-L'] };
+    const IMAGE = { container: { image: 'nvidia/cuda:12.8.1-base-ubuntu24.04', command: ['nvidia-smi', '-L'] } };
     const rentals = (fake: ReturnType<typeof fakeVast>) => fake.calls.filter((c) => c.method === 'PUT' && /^\/api\/v0\/asks\/\d+\/$/.test(c.path));
 
     it('a region that is the offer\'s (its location, or its machine) rents it; an offer given by its id is looked up first', async () => {
         const { p, fake } = make();
         const [offer] = await p.listOffers({ kind: 'gpu' });
-        expect(offer.regions).toEqual(['Ohio, US', 'machine:14']);
+        expect(offer.regions).toEqual(['machine:14', 'Ohio, US']);
         await p.createServer({ name: 'by-location', offer, region: 'Ohio, US', ...IMAGE });
         fake.state.asks.find((a) => a.id === 104)!.rentable = true;
         await p.createServer({ name: 'by-machine', offer, region: 'machine:14', ...IMAGE });
@@ -1144,8 +1160,8 @@ describe('Vast regions: an offer is one machine, rented where it is', () => {
     it('a region that is not the offer\'s is refused before anything is rented; an offer with no stock anywhere is a CapacityError', async () => {
         const { p, fake } = make();
         const [offer] = await p.listOffers({ kind: 'gpu' });
-        await expect(p.createServer({ name: 'x', offer, region: 'Texas, US', ...IMAGE })).rejects.toThrow('offer 104 is in Ohio, US, machine:14, not in Texas, US: a Vast offer is one machine, rented where it is');
-        await expect(p.createServer({ name: 'x', offer: '104', region: 'machine:11', ...IMAGE })).rejects.toThrow(/offer 104 is in Ohio, US, machine:14, not in machine:11/);
+        await expect(p.createServer({ name: 'x', offer, region: 'Texas, US', ...IMAGE })).rejects.toThrow('offer 104 is in machine:14, Ohio, US, not in Texas, US: a Vast offer is one machine, rented where it is');
+        await expect(p.createServer({ name: 'x', offer: '104', region: 'machine:11', ...IMAGE })).rejects.toThrow(/offer 104 is in machine:14, Ohio, US, not in machine:11/);
         // The 4090 in Sweden is rented out: no stock anywhere, whatever is asked.
         const taken = (await p.listOffers({ kind: 'gpu', includeUnavailable: true })).find((o) => o.id === '103')!;
         await expect(p.createServer({ name: 'x', offer: taken, region: 'Sweden, SE', ...IMAGE })).rejects.toBeInstanceOf(CapacityError);

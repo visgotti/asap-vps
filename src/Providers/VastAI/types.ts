@@ -2,9 +2,9 @@
 // (https://docs.vast.ai/api-reference/openapi.yaml, read 2026-09-29 and
 // 2026-10-06), and VastTypes, which types its records and create options by them.
 
-import type { COUNTRY_TYPES } from '../../constants';
-import type { MountPath, ProviderParams, VolumeSize } from '../../types';
-import type { VAST_REFUSED } from './mappers';
+import type { COUNTRY_TYPES, MACHINE_TYPES } from '../../constants';
+import type { ProviderParams, VolumeSize } from '../../types';
+import type { VAST_ID } from './mappers';
 
 /**
  * Vast's own names for its places: a machine (`machine:<id>`: where a volume
@@ -216,31 +216,29 @@ export type VastCreateInstanceBody = {
     volume_info?: VastVolumeInfo,
 };
 
-/**
- * Vast's records, as the VastAI provider's records carry them (`raw`), and the
- * options its createServer takes. Instances boot registry images; the
- * account's own are snapshots in a repository of yours. A volume is sized when
- * made, on one machine (its region, `machine:<id>`), and mounted at a path of your choosing.
- */
+/** Vast as types: its records (`raw`), and what its options offer. */
 export type VastTypes = {
+    id: typeof VAST_ID,
     server: VastInstance,
     offer: VastOffer,
+    /** Instances boot registry images; the account's own are snapshots in a repository of yours. */
     image: VastImage,
     volume: VastVolume,
-    createBody: VastCreateInstanceBody,
-    volumeBody: VastCreateVolumeBody,
-    imageImportBody: never,
     endpoint: never,
     endpointOffer: never,
-    endpointBody: never,
-    refused: (typeof VAST_REFUSED)[number],
-    volumeSize: VolumeSize,
-    volumeKind: {},
-    mount: MountPath,
     /** A marketplace has no place the library names: each offer is one machine, which says where it is. */
     region: never,
     /** A machine as a region (machineRegion), or where its host is. */
     regionName: VastRegionName,
     /** Its machines are wherever their hosts are: every country the library names, and any other code. */
     country: COUNTRY_TYPES,
+    /** Every image Docker Hub has by the library's names. */
+    machine: MACHINE_TYPES,
+    cudaMachine: MACHINE_TYPES,
+    needs: never,
+    serverBody: VastCreateInstanceBody,
+    importBody: never,
+    volumeOptions: VolumeSize & { shared?: false, providerOptions?: Partial<VastCreateVolumeBody> & Record<string, unknown> },
+    endpointOptions: {},
+    endpointLacks: never,
 };

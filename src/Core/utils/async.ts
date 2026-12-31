@@ -12,24 +12,6 @@ export const asyncTimeout = async (ts: number) => {
     });
 };
 
-export const retryInvoke = async (fn: () => Promise<any>, timeBetween: number, maxTries: number): Promise<any> => {
-    let i = 0;
-    let lastErr;
-    while (i < maxTries) {
-        try {
-            const c = await fn();
-            return c;
-        } catch (err) {
-            lastErr = err.message;
-            if (i + 1 < maxTries) {
-                await asyncTimeout(timeBetween);
-            }
-        }
-        i++;
-    }
-    throw new Error(lastErr as string || `Can not invoke without failing.`);
-};
-
 /** A wait that is the rest of a longer one: `budgetMs` is the whole of it, which a timeout reports (not the rest that ran out). */
 export type Deadline = WaitOptions & { budgetMs?: number };
 

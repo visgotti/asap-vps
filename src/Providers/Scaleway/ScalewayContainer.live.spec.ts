@@ -4,7 +4,7 @@
 // pulled with a pull-only login, run, rebooted, deleted). Cents. Runs only when
 // asked, with the Scaleway key and Project in .env.test (the registry is in the
 // same account):
-//   ASAP_VPS_LIVE=scaleway-cpu npx jest --config jest.live.config.js ScalewayContainer.live
+//   npm run test:live -- scaleway-cpu ScalewayContainer
 // The run's volumes are audited as the other Scaleway runs' are.
 
 import { describeContainerOnVm, liveKey } from '../../testing/containerOnVm';

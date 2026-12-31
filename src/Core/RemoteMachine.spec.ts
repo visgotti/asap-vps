@@ -6,15 +6,15 @@
 // it sends, which sshd.spec runs for real on a stand-in machine.
 
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
-import type { NodeSSH } from 'node-ssh';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
+import { NodeSSH } from 'node-ssh';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { RemoteCommandError } from '../errors';
 import { testPublicKey } from '../testing/fakes/util';
+import { fakeSSH } from '../testing/ssh';
 import type { Server, SSHEndpoint } from '../types';
-import { RemoteMachine } from './RemoteMachine';
-import { SSHService } from './SSHService';
+import { RemoteMachine, RemoteOS } from './RemoteMachine';
 import { addUserScript, authorizeKeysScript } from './utils';
 
 const DIR = mkdtempSync(join(tmpdir(), 'asap-vps-remote-'));
@@ -38,8 +38,6 @@ function localSession() {
             const text = (s: string) => (options?.noTrim ? s : s.trim());
             return { stdout: text(r.stdout), stderr: text(r.stderr), code: r.status, signal: r.signal };
         }),
-        putFile: jest.fn(async () => undefined),
-        getFile: jest.fn(async () => undefined),
         dispose: jest.fn(),
     };
     return { ssh: ssh as unknown as NodeSSH, mock: ssh, sent };
@@ -62,8 +60,6 @@ function scriptedSession(answer: { stdout?: string, stderr?: string, code?: numb
 const word = (x: string) => `'${x.split("'").join(`'\\''`)}'`;
 /** A script as the one command a login that is not root runs it as root with: by bash where the machine has it, else sh. */
 const asRootOf = (script: string) => `sudo -n sh -c 'exec "$(command -v bash || command -v sh)" -c "$1"' asap-vps ${word(script)}`;
-/** A server's first login is tried for three minutes unless the caller says. */
-const FIRST_LOGIN = { maxRetries: 36, retryTimeout: 5000 };
 
 const ROOT: SSHEndpoint = { host: '203.0.113.7', port: 22, username: 'root' };
 const UBUNTU: SSHEndpoint = { host: '198.51.100.9', port: 22, username: 'ubuntu' };
@@ -76,73 +72,75 @@ describe('RemoteMachine', () => {
     afterEach(() => jest.restoreAllMocks());
 
     describe('connect: one way in, whichever provider rented the machine', () => {
+        const PRIVATE = { privateKey: 'PRIVATE' };
+
         it('logs in where the server says and as whom it says: a VM as root, Lambda as ubuntu, a container at its mapped port', async () => {
-            const session = scriptedSession().ssh;
-            const connect = jest.spyOn(SSHService, 'connect').mockResolvedValue(session);
+            const { dialed } = fakeSSH();
             for (const [provider, endpoint] of [['digitalocean', ROOT], ['lambda', UBUNTU], ['runpod', CONTAINER]] as const) {
-                const m = await RemoteMachine.connect(server(provider, endpoint), { privateKey: 'PRIVATE' });
-                expect(connect).toHaveBeenLastCalledWith({ ...endpoint, privateKey: 'PRIVATE', retry: FIRST_LOGIN });
-                expect([m.endpoint, m.username, m.login, m.ssh]).toEqual([endpoint, endpoint.username, `${endpoint.username}@${endpoint.host}`, session]);
+                const m = await RemoteMachine.connect(server(provider, endpoint), PRIVATE);
+                expect(dialed.pop()).toEqual({ ...endpoint, privateKey: 'PRIVATE' });
+                expect([m.endpoint, m.username, m.login, m.ssh instanceof NodeSSH]).toEqual([endpoint, endpoint.username, `${endpoint.username}@${endpoint.host}`, true]);
             }
-            expect(connect).toHaveBeenCalledTimes(3);
+            expect(dialed).toEqual([]);
         });
 
-        it('takes an endpoint as it is, and passes on how the key is decrypted and how often to try', async () => {
-            const connect = jest.spyOn(SSHService, 'connect').mockResolvedValue(scriptedSession().ssh);
-            const m = await RemoteMachine.connect(CONTAINER, { privateKey: 'ENCRYPTED', decryptionKey: 'secret', retry: { maxRetries: 3, retryTimeout: 250 } });
-            expect(connect.mock.calls).toEqual([[{ ...CONTAINER, privateKey: 'ENCRYPTED', decryptionKey: 'secret', retry: { maxRetries: 3, retryTimeout: 250 } }]]);
-            expect(m.endpoint).toEqual(CONTAINER);
+        it('takes an address as it is: root on port 22 where it does not say', async () => {
+            const { dialed } = fakeSSH();
+            expect((await RemoteMachine.connect({ host: 'example.com' }, PRIVATE)).endpoint).toEqual({ host: 'example.com', port: 22, username: 'root' });
+            expect((await RemoteMachine.connect({ host: 'example.com', port: 2222 }, PRIVATE)).endpoint).toEqual({ host: 'example.com', port: 2222, username: 'root' });
+            expect((await RemoteMachine.connect(CONTAINER, PRIVATE)).endpoint).toEqual(CONTAINER);
+            expect(dialed.map((d) => [d.host, d.port, d.username])).toEqual([['example.com', 22, 'root'], ['example.com', 2222, 'root'], [CONTAINER.host, CONTAINER.port, 'root']]);
         });
 
-        it('a server\'s first login is given three minutes, since its SSH server may still be coming up; an endpoint given as it is, SSHService\'s own tries; what the caller says, always', async () => {
-            const connect = jest.spyOn(SSHService, 'connect').mockResolvedValue(scriptedSession().ssh);
-            expect(RemoteMachine.FIRST_LOGIN).toEqual({ maxRetries: 36, retryTimeout: 5000 });
-            expect(Object.isFrozen(RemoteMachine.FIRST_LOGIN)).toBe(true);
-            await RemoteMachine.connect(server('vast', CONTAINER), { privateKey: 'PRIVATE' });
-            await RemoteMachine.connect(CONTAINER, { privateKey: 'PRIVATE' });
-            await RemoteMachine.connect(server('vast', CONTAINER), { privateKey: 'PRIVATE', retry: { maxRetries: 1, retryTimeout: 0 } });
-            expect(connect.mock.calls).toEqual([
-                [{ ...CONTAINER, privateKey: 'PRIVATE', retry: { maxRetries: 36, retryTimeout: 5000 } }],
-                [{ ...CONTAINER, privateKey: 'PRIVATE' }],
-                [{ ...CONTAINER, privateKey: 'PRIVATE', retry: { maxRetries: 1, retryTimeout: 0 } }],
-            ]);
-            // Its own copy each time: a caller that changes what it was handed changes nobody else's.
-            expect(connect.mock.calls[0][0]).not.toBe(RemoteMachine.FIRST_LOGIN);
+        it('a server\'s first login is given three minutes, since its SSH server may still be coming up; an address, 45 seconds; what the caller says, always', async () => {
+            jest.useFakeTimers();
+            try {
+                const { dialed } = fakeSSH({ login: () => { throw new Error('connect ECONNREFUSED'); } });
+                expect([RemoteMachine.FIRST_LOGIN, Object.isFrozen(RemoteMachine.FIRST_LOGIN)]).toEqual([{ maxRetries: 36, retryTimeout: 5000 }, true]);
+                for (const [target, login, tries, waited] of [
+                    [server('vast', CONTAINER), PRIVATE, 36, 35 * 5000],
+                    [CONTAINER, PRIVATE, 10, 9 * 5000],
+                    [server('vast', CONTAINER), { ...PRIVATE, retry: { maxRetries: 2, retryTimeout: 700 } }, 2, 700],
+                ] as const) {
+                    dialed.length = 0;
+                    const failed = RemoteMachine.connect(target, login).catch((e) => e);
+                    await jest.advanceTimersByTimeAsync(waited - 1);
+                    expect(dialed).toHaveLength(tries - 1);
+                    await jest.advanceTimersByTimeAsync(1);
+                    expect([dialed.length, (await failed).message]).toEqual([tries, `root@192.0.2.44:41022: connect ECONNREFUSED (tried ${tries} times)`]);
+                }
+            } finally {
+                jest.useRealTimers();
+            }
         });
 
         it('as another user when one is named: the same host and port, that login; a name that is no login name is refused before anything is dialed', async () => {
-            const connect = jest.spyOn(SSHService, 'connect').mockResolvedValue(scriptedSession().ssh);
-            const m = await RemoteMachine.connect(server('vast', CONTAINER), { privateKey: 'PRIVATE', username: 'deploy' });
-            expect(connect.mock.calls).toEqual([[{ host: CONTAINER.host, port: CONTAINER.port, username: 'deploy', privateKey: 'PRIVATE', retry: FIRST_LOGIN }]]);
+            const { dialed } = fakeSSH();
+            const m = await RemoteMachine.connect(server('vast', CONTAINER), { ...PRIVATE, username: 'deploy' });
+            expect(dialed).toEqual([{ host: CONTAINER.host, port: CONTAINER.port, username: 'deploy', privateKey: 'PRIVATE' }]);
             expect([m.username, m.login, m.endpoint]).toEqual(['deploy', `deploy@${CONTAINER.host}`, { ...CONTAINER, username: 'deploy' }]);
             for (const bad of ['de ploy; id', '-oProxyCommand=id', '.hidden', '', 'a/b', 'back\\slash', 'new\nline']) {
-                await expect(RemoteMachine.connect(CONTAINER, { privateKey: 'PRIVATE', username: bad })).rejects.toThrow(
+                await expect(RemoteMachine.connect(CONTAINER, { ...PRIVATE, username: bad })).rejects.toThrow(
                     new Error(`bad login name ${JSON.stringify(bad)}: letters, digits, underscores, dots, dashes and at signs, not beginning with a dash or a dot`));
             }
-            expect(connect).toHaveBeenCalledTimes(1);
+            expect(dialed).toHaveLength(1);
         });
 
         it('a login the machine names its own way is one to log in as: capitals, dots, a directory\'s name@domain (a user this makes is named more narrowly)', async () => {
-            const connect = jest.spyOn(SSHService, 'connect').mockResolvedValue(scriptedSession().ssh);
+            const { dialed } = fakeSSH();
             for (const username of ['john.doe', 'Admin', 'jdoe@example.com', 'svc_backup-2', '9front']) {
-                const m = await RemoteMachine.connect(CONTAINER, { privateKey: 'PRIVATE', username });
-                expect([m.username, connect.mock.lastCall]).toEqual([username, [{ host: CONTAINER.host, port: CONTAINER.port, username, privateKey: 'PRIVATE' }]]);
+                const m = await RemoteMachine.connect(CONTAINER, { ...PRIVATE, username });
+                expect([m.username, dialed.pop()]).toEqual([username, { host: CONTAINER.host, port: CONTAINER.port, username, privateKey: 'PRIVATE' }]);
             }
             // Making one is another matter: every image family must take the name, and sudo skips a sudoers file with a dot in its name.
             await expect(new RemoteMachine(scriptedSession().ssh, ROOT).addUser('john.doe')).rejects.toThrow(/^bad user name "john.doe"/);
         });
 
         it('a server with no ssh endpoint (not running yet, or created with no key) says so, by provider and id, and dials nothing', async () => {
-            const connect = jest.spyOn(SSHService, 'connect').mockResolvedValue(scriptedSession().ssh);
-            await expect(RemoteMachine.connect(server('runpod'), { privateKey: 'PRIVATE' })).rejects.toThrow(
-                new Error('runpod: server s-1 reports no ssh endpoint: wait until it runs (waitUntilRunning), and create it with sshKeyIds'));
-            expect(connect).not.toHaveBeenCalled();
-        });
-
-        it('a login the machine refuses is the caller\'s to see, as SSHService threw it', async () => {
-            const refused = new Error('All configured authentication methods failed');
-            jest.spyOn(SSHService, 'connect').mockRejectedValue(refused);
-            await expect(RemoteMachine.connect(ROOT, { privateKey: 'WRONG' })).rejects.toBe(refused);
+            const { dialed } = fakeSSH();
+            await expect(RemoteMachine.connect(server('runpod'), PRIVATE)).rejects.toThrow(
+                new Error('runpod: server s-1 reports no ssh endpoint: wait until it runs (waitUntilRunning), and create it with sshKeys'));
+            expect(dialed).toEqual([]);
         });
 
         it('wraps a session someone else opened, and keeps its own copy of where it is', () => {
@@ -151,6 +149,48 @@ describe('RemoteMachine', () => {
             const m = new RemoteMachine(ssh, endpoint);
             endpoint.username = 'changed';
             expect([m.ssh, m.endpoint, Object.isFrozen(m.endpoint)]).toEqual([ssh, UBUNTU, true]);
+        });
+    });
+
+    describe('os: what it runs', () => {
+        /** A machine whose os-release is `text`, and how often it was read. */
+        const running = (text: string) => {
+            const { ssh, sent } = scriptedSession({ stdout: text });
+            return { m: new RemoteMachine(ssh, UBUNTU), sent };
+        };
+
+        it('reads its os-release, whatever its quoting: the system, its version, and whose family it is of', async () => {
+            const cases: Array<[string, RemoteOS]> = [
+                ['PRETTY_NAME="Ubuntu 24.04.3 LTS"\nNAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\nID_LIKE=debian\n', { id: 'ubuntu', version: '24.04', family: 'debian' }],
+                // 26.04 is Ubuntu 26, not whatever was the newest when this was written.
+                ['NAME="Ubuntu"\nVERSION_ID="26.04"\nID=ubuntu\n', { id: 'ubuntu', version: '26.04', family: 'debian' }],
+                ['PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nVERSION_ID="13"\nID=debian\n', { id: 'debian', version: '13', family: 'debian' }],
+                ['PRETTY_NAME="Debian GNU/Linux forky/sid"\nID=debian\n', { id: 'debian', version: '', family: 'debian' }],
+                ["NAME='Raspbian'\nID=raspbian\nID_LIKE='debian'\nVERSION_ID='12'", { id: 'raspbian', version: '12', family: 'debian' }],
+                ['NAME="Rocky Linux"\nID="rocky"\nID_LIKE="rhel centos fedora"\nVERSION_ID="9.6"\n', { id: 'rocky', version: '9.6', family: 'rhel' }],
+                ['NAME="AlmaLinux"\nID="almalinux"\nID_LIKE="rhel centos fedora"\nVERSION_ID="10.1"\n', { id: 'almalinux', version: '10.1', family: 'rhel' }],
+                ['NAME="CentOS Stream"\nID="centos"\nID_LIKE="rhel fedora"\nVERSION_ID="9"\n', { id: 'centos', version: '9', family: 'rhel' }],
+                ['NAME="Fedora Linux"\nID=fedora\nVERSION_ID=43\n', { id: 'fedora', version: '43', family: 'rhel' }],
+                // Of neither family: said so, never taken for the most common one.
+                ['NAME="Alpine Linux"\nID=alpine\nVERSION_ID=3.22.1\n', { id: 'alpine', version: '3.22.1', family: 'other' }],
+                ['NAME="openSUSE Leap"\nID="opensuse-leap"\nID_LIKE="suse opensuse"\nVERSION_ID="15.6"\n', { id: 'opensuse-leap', version: '15.6', family: 'other' }],
+                ['# nothing said\n', { id: 'linux', version: '', family: 'other' }],
+            ];
+            for (const [text, os] of cases) expect(await running(text).m.os()).toEqual(os);
+        });
+
+        it('is read once, however often it is asked for; a read that failed is tried again', async () => {
+            const { m, sent } = running('ID=debian\nVERSION_ID="12"\n');
+            expect(await Promise.all([m.os(), m.os()])).toEqual([{ id: 'debian', version: '12', family: 'debian' }, { id: 'debian', version: '12', family: 'debian' }]);
+            await m.os();
+            expect(sent).toEqual([{ command: `cat -- '/etc/os-release'`, options: { noTrim: true } }]);
+            const { ssh, mock } = scriptedSession({ stdout: 'ID=fedora\n' });
+            mock.execCommand.mockRejectedValueOnce(new Error('Not connected to server'));
+            const dropped = new RemoteMachine(ssh, ROOT);
+            await expect(dropped.os()).rejects.toThrow('Not connected to server');
+            expect(await dropped.os()).toEqual({ id: 'fedora', version: '', family: 'rhel' });
+            const none = scriptedSession({ code: 1, stderr: 'cat: /etc/os-release: No such file or directory' });
+            await expect(new RemoteMachine(none.ssh, ROOT).os()).rejects.toBeInstanceOf(RemoteCommandError);
         });
     });
 
@@ -281,11 +321,8 @@ describe('RemoteMachine', () => {
             };
             expect(spawnSync('/bin/sh', ['-c', 'command -v bash'], { env: { PATH: bare }, encoding: 'utf8' }).status).not.toBe(0);
             expect(await on(bare).sudo('echo "ran: $(cat)"', { stdin: 'piped in' })).toEqual({ stdout: 'ran: piped in', stderr: '', code: 0 });
-            // The session a SetupPipeline's steps run on goes the same way: it ran under `sudo -n bash -c` before, which such a machine has not.
-            expect(await on(bare).root.execCommand('echo "step ran"')).toMatchObject({ stdout: 'step ran', stderr: '', code: 0 });
-            // Where bash is there it is bash that runs it: what a step written for bash needs.
+            // Where bash is there it is bash that runs it: what a script written for bash needs.
             expect(await on(`${BIN}:/bin:/usr/bin`).sudo('[[ a == a ]] && echo "a bash test"')).toEqual({ stdout: 'a bash test', stderr: '', code: 0 });
-            expect(await on(`${BIN}:/bin:/usr/bin`).root.execCommand('[[ a == a ]] && echo "a bash test"')).toMatchObject({ stdout: 'a bash test', code: 0 });
         });
 
         it('a login that may not sudo gets sudo\'s own refusal, as the error of the command it asked for', async () => {
@@ -394,12 +431,108 @@ describe('RemoteMachine', () => {
             expect(sudoLog()).toBe('sudo -n\n');
         });
 
-        it('upload and download copy a file over the session, each the right way round', async () => {
-            const { ssh, mock } = localSession();
-            const m = new RemoteMachine(ssh, ROOT);
-            await m.upload('./dist/app.tgz', '/srv/app.tgz');
-            await m.download('/var/log/app.log', './app.log');
-            expect([mock.putFile.mock.calls, mock.getFile.mock.calls]).toEqual([[['./dist/app.tgz', '/srv/app.tgz']], [['./app.log', '/var/log/app.log']]]);
+        it('mkdir makes a directory and those it is in, as the login or as root, with a mode and an owner of its own; one that is there stays', async () => {
+            const { ssh, sent } = localSession();
+            const m = new RemoteMachine(ssh, UBUNTU);
+            await m.mkdir("srv/it's an app/data", { mode: '750' });
+            writeFileSync(join(DIR, "srv/it's an app/data/kept"), 'x');
+            await m.mkdir("srv/it's an app/data");
+            expect([(statSync(join(DIR, "srv/it's an app/data")).mode & 0o777).toString(8), readdirSync(join(DIR, "srv/it's an app/data")), sudoLog()]).toEqual(['750', ['kept'], '']);
+            expect(sent.map((x) => x.command)).toEqual([`mkdir -p -- ${word("srv/it's an app/data")} && chmod -- '750' ${word("srv/it's an app/data")}`, `mkdir -p -- ${word("srv/it's an app/data")}`]);
+            const owned = scriptedSession();
+            await new RemoteMachine(owned.ssh, UBUNTU).mkdir('/srv/app', { owner: 'deploy:deploy', mode: '755' });
+            expect(owned.sent).toEqual([{ command: asRootOf(`mkdir -p -- '/srv/app' && chown -- 'deploy:deploy' '/srv/app' && chmod -- '755' '/srv/app'`), options: {} }]);
+            writeFileSync(join(DIR, 'a-file'), '');
+            await expect(m.mkdir('a-file/dir')).rejects.toBeInstanceOf(RemoteCommandError);
+        });
+
+        describe('upload and download', () => {
+            const local = join(DIR, 'local');
+            const mode = (file: string) => (statSync(join(DIR, file)).mode & 0o777).toString(8);
+            const left = () => readdirSync(DIR).filter((f) => f.startsWith('.asap-vps-upload-'));
+            beforeAll(() => {
+                mkdirSync(join(local, 'site/conf.d'), { recursive: true });
+                writeFileSync(join(local, 'app.conf'), 'a=1\n');
+                writeFileSync(join(local, 'site/index.html'), '<p>hi</p>');
+                writeFileSync(join(local, 'site/.env'), 'TOKEN=secret');
+                writeFileSync(join(local, 'site/conf.d/b.conf'), 'b');
+            });
+
+            /** node-ssh's own client, its SFTP a stand-in that writes in DIR as sshd would in the login's home, its commands run there. */
+            function sftpSession(o: { refuse?: RegExp } = {}) {
+                const { ssh: shell, sent } = localSession();
+                const ssh = new NodeSSH();
+                const at = (path: string) => (path.startsWith('/') ? path : join(DIR, path));
+                const answer = (done: (e: Error | null, v?: unknown) => void, work: () => unknown) => {
+                    try {
+                        const v = work();
+                        done(null, v);
+                    } catch (e) {
+                        done(new Error((e as { code?: string }).code === 'ENOENT' ? 'No such file' : (e as Error).message));
+                    }
+                };
+                const sftp = {
+                    fastPut: (from: string, to: string, _o: unknown, done: (e: Error | null) => void) => answer(done, () => {
+                        if (o.refuse?.test(to)) throw new Error('Permission denied');
+                        copyFileSync(from, at(to));
+                    }),
+                    fastGet: (from: string, to: string, _o: unknown, done: (e: Error | null) => void) => answer(done, () => copyFileSync(at(from), to)),
+                    stat: (path: string, done: (e: Error | null, v?: unknown) => void) => answer(done, () => statSync(at(path))),
+                    mkdir: (path: string, done: (e: Error | null) => void) => answer(done, () => mkdirSync(at(path))),
+                    end: () => undefined,
+                };
+                ssh.execCommand = shell.execCommand.bind(shell);
+                ssh.requestSFTP = (async () => sftp) as unknown as NodeSSH['requestSFTP'];
+                return { ssh, sent };
+            }
+
+            it('a file goes where it is told as the login, its directory made; download brings one back', async () => {
+                const { ssh, sent } = sftpSession();
+                const m = new RemoteMachine(ssh, UBUNTU);
+                await m.upload(join(local, 'app.conf'), 'up/here/app.conf');
+                await m.download('up/here/app.conf', join(DIR, 'back.conf'));
+                expect([readFileSync(join(DIR, 'up/here/app.conf'), 'utf8'), readFileSync(join(DIR, 'back.conf'), 'utf8')]).toEqual(['a=1\n', 'a=1\n']);
+                // Over SFTP alone: no command is run for it, and none as root where the login is root already.
+                await new RemoteMachine(ssh, ROOT).upload(join(local, 'app.conf'), 'up/root.conf', { sudo: true });
+                expect([existsSync(join(DIR, 'up/root.conf')), sent]).toEqual([true, []]);
+            });
+
+            it('a directory goes with all that is in it, what begins with a dot too; a file of it that cannot be copied is an error that names it', async () => {
+                const m = new RemoteMachine(sftpSession().ssh, ROOT);
+                await m.upload(join(local, 'site'), 'www');
+                expect(['index.html', '.env', 'conf.d/b.conf'].map((f) => readFileSync(join(DIR, 'www', f), 'utf8'))).toEqual(['<p>hi</p>', 'TOKEN=secret', 'b']);
+                await expect(new RemoteMachine(sftpSession({ refuse: /b\.conf$/ }).ssh, ROOT).upload(join(local, 'site'), 'www2'))
+                    .rejects.toThrow(`root@203.0.113.7: 1 of the files of ${join(local, 'site')} were not copied: www2/conf.d/b.conf: Permission denied`);
+                await expect(m.upload(join(local, 'nothing-here'), 'www3')).rejects.toThrow(/ENOENT/);
+            });
+
+            it('with a mode or as root it goes by way of a directory closed to others, which is gone after: the file is at no time open', async () => {
+                const { ssh, sent } = sftpSession();
+                await new RemoteMachine(ssh, UBUNTU).upload(join(local, 'app.conf'), 'etc/app/app.conf', { sudo: true, mode: '640' });
+                expect([readFileSync(join(DIR, 'etc/app/app.conf'), 'utf8'), mode('etc/app/app.conf'), sudoLog(), left()]).toEqual(['a=1\n', '640', 'sudo -n\n', []]);
+                const staging = /^mkdir -m 700 -- (\.asap-vps-upload-[0-9a-f]{16})$/.exec(sent[0].command)![1];
+                expect(sent.slice(1).map((x) => x.command)).toEqual([
+                    asRootOf(`mkdir -p -- 'etc/app' && umask 077 && : >> 'etc/app/app.conf' && chmod -- 600 'etc/app/app.conf' && cat -- '${staging}/it' > 'etc/app/app.conf' && chmod -- '640' 'etc/app/app.conf'`),
+                    `rm -rf -- ${staging}`,
+                ]);
+            });
+
+            it('a directory\'s mode is given to all of it, a directory\'s `x` by X', async () => {
+                const m = new RemoteMachine(sftpSession().ssh, UBUNTU);
+                await m.upload(join(local, 'site'), 'srv/www', { mode: 'u=rwX,go=rX' });
+                expect(['srv/www', 'srv/www/conf.d', 'srv/www/.env', 'srv/www/conf.d/b.conf'].map(mode)).toEqual(['755', '755', '644', '644']);
+                await m.upload(join(local, 'site'), 'srv/closed', { mode: 'u=rwX,go=' });
+                expect(['srv/closed', 'srv/closed/conf.d', 'srv/closed/.env'].map(mode)).toEqual(['700', '700', '600']);
+                expect(left()).toEqual([]);
+            });
+
+            it('one that cannot be given its owner is an error: what was put there stays closed, and nothing is left behind', async () => {
+                const { ssh } = sftpSession();
+                await expect(new RemoteMachine(ssh, UBUNTU).upload(join(local, 'app.conf'), 'owned.conf', { mode: '644', owner: 'no-such-user-of-this-machine' })).rejects.toBeInstanceOf(RemoteCommandError);
+                expect([mode('owned.conf'), left()]).toEqual(['600', []]);
+                await expect(new RemoteMachine(sftpSession({ refuse: /it$/ }).ssh, UBUNTU).upload(join(local, 'app.conf'), 'x.conf', { sudo: true })).rejects.toThrow('Permission denied');
+                expect([existsSync(join(DIR, 'x.conf')), left()]).toEqual([false, []]);
+            });
         });
     });
 
@@ -445,34 +578,21 @@ describe('RemoteMachine', () => {
         });
 
         it('as() logs in to the same machine as another user, on a session of its own: the first stays open', async () => {
+            const far = fakeSSH();
             const first = scriptedSession();
-            const second = scriptedSession();
-            const connect = jest.spyOn(SSHService, 'connect').mockResolvedValue(second.ssh);
             const root = new RemoteMachine(first.ssh, CONTAINER);
-            const deploy = await root.as('deploy', { privateKey: 'DEPLOY-PRIVATE', retry: { maxRetries: 2, retryTimeout: 0 } });
-            expect(connect.mock.calls).toEqual([[{ host: CONTAINER.host, port: CONTAINER.port, username: 'deploy', privateKey: 'DEPLOY-PRIVATE', retry: { maxRetries: 2, retryTimeout: 0 } }]]);
-            expect([deploy.login, deploy.ssh, root.login]).toEqual([`deploy@${CONTAINER.host}`, second.ssh, `root@${CONTAINER.host}`]);
-            // The new user's root goes through its sudo; the first session's is the session itself.
+            const deploy = await root.as('deploy', { privateKey: 'DEPLOY-PRIVATE' });
+            expect(far.dialed).toEqual([{ host: CONTAINER.host, port: CONTAINER.port, username: 'deploy', privateKey: 'DEPLOY-PRIVATE' }]);
+            expect([deploy.login, root.login]).toEqual([`deploy@${CONTAINER.host}`, `root@${CONTAINER.host}`]);
+            // The new user's root goes through its sudo; the first session is sent nothing, and stays open.
             await deploy.sudo('id -u');
-            expect([second.sent, first.sent, first.mock.dispose.mock.calls.length]).toEqual([[{ command: asRootOf('id -u'), options: {} }], [], 0]);
+            expect([far.sent, first.sent, first.mock.dispose.mock.calls.length]).toEqual([[asRootOf('id -u')], [], 0]);
         });
     });
 
-    describe('root and close', () => {
-        it('root is the session itself for a root login, and one whose every command goes through sudo for any other: what a SetupPipeline runs on', async () => {
-            const asRootLogin = scriptedSession();
-            expect(new RemoteMachine(asRootLogin.ssh, ROOT).root).toBe(asRootLogin.ssh);
-            const asUbuntu = scriptedSession();
-            const root = new RemoteMachine(asUbuntu.ssh, UBUNTU).root;
-            expect(root).not.toBe(asUbuntu.ssh);
-            await root.execCommand('apt-get install -y nginx');
-            expect(asUbuntu.sent).toEqual([{ command: asRootOf('apt-get install -y nginx') }]);
-        });
-
-        it('close ends the session, and only this one', async () => {
-            const { ssh, mock } = scriptedSession();
-            await new RemoteMachine(ssh, ROOT).close();
-            expect(mock.dispose).toHaveBeenCalledTimes(1);
-        });
+    it('close ends the session, and only this one', async () => {
+        const { ssh, mock } = scriptedSession();
+        await new RemoteMachine(ssh, ROOT).close();
+        expect(mock.dispose).toHaveBeenCalledTimes(1);
     });
 });

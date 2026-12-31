@@ -4,7 +4,7 @@
 // X-Auth-Token), refused without it, and deleted with its namespace: the run in
 // src/testing/serverlessLive.ts. An instance bills per second while it runs
 // (within the monthly free tier for a run this short). Runs only when asked:
-//   ASAP_VPS_LIVE=scaleway-cpu npx jest --config jest.live.config.js ScalewayServerless.live
+//   npm run test:live -- scaleway-cpu ScalewayServerless
 
 import { liveKey } from '../../testing/containerOnVm';
 import { describeServerlessLive } from '../../testing/serverlessLive';

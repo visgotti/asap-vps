@@ -3,12 +3,15 @@
 // stated default), never NaN or a crash, and a status word it adds later
 // reads as 'unknown'.
 
-import { countryOf, DIGITALOCEAN_ENUMS, formattedAs, FS_TAG, nfsMounts, nfsMountScript, nfsTag, toImage, toNfsVolume, toOffer, toServer, toVolume, volumeMountScript } from './mappers';
+import { sshKeyFingerprint } from '../../Core/utils';
+import { testPublicKey } from '../../testing/fakes/util';
+import { BLOCK_TAG, blockMount, countryOf, DIGITALOCEAN_ENUMS, mountTag, NFS_TAG, shareMount, toImage, toNfsVolume, toOffer, toServer, toSSHKey, toVolume, volumeMountPath } from './mappers';
 import type { DigitalOceanDropletData, DigitalOceanImageData, DigitalOceanNfsShare, DigitalOceanSizeData, DigitalOceanVolumeData } from './types';
 
 const size = (o: Partial<DigitalOceanSizeData> = {}) => ({ slug: 's-1vcpu-1gb', price_hourly: 0.00893, available: true, regions: ['nyc3'], vcpus: 1, memory: 1024, disk: 25, ...o }) as DigitalOceanSizeData;
 const droplet = (o: Partial<DigitalOceanDropletData> = {}) => ({ id: 7, name: 'd', status: 'active', created_at: '2026-10-01T00:00:00Z', ...o }) as DigitalOceanDropletData;
 const SHARE = '0b4c5b1e-6a0e-4c47-9c1a-0a1b2c3d4e5f';
+const BLOCK = '5f1c2d3e-6a0e-4c47-9c1a-0a1b2c3d4e5f';
 
 describe('DigitalOcean places', () => {
     it('the country of each datacenter it has (GET /v2/regions, 2026-10-12), by the letters its slug begins with; none for one it does not know', () => {
@@ -64,29 +67,31 @@ describe('DigitalOcean droplets', () => {
         expect(toServer(droplet({ gpu_info: { count: 2 } } as Partial<DigitalOceanDropletData>))).toMatchObject({ gpu: undefined, gpuCount: 2, offerId: undefined });
     });
 
-    it('mounts: its volumes, and the shares its tags name with their paths; none is no mounts', () => {
+    it('mounts: the volumes attached to it, each where its tag says it is mounted (one attached later has none), and the shares its tags name; none is no mounts', () => {
         expect(toServer(droplet()).mounts).toBeUndefined();
-        expect(toServer(droplet({ tags: [nfsTag(SHARE, '/mnt/models'), 'web'] })).mounts).toEqual([{ volumeId: SHARE, path: '/mnt/models' }]);
-        expect(toServer(droplet({ volume_ids: ['v-1'], tags: [nfsTag(SHARE, '/data')] })).mounts).toEqual([{ volumeId: 'v-1' }, { volumeId: SHARE, path: '/data' }]);
+        const tags = [mountTag(BLOCK_TAG, BLOCK, '/srv/data'), 'web', mountTag(NFS_TAG, SHARE, '/mnt/modèles')];
+        expect(toServer(droplet({ volume_ids: ['v-2', BLOCK], tags }))).toMatchObject({
+            mounts: [{ volumeId: 'v-2' }, { volumeId: BLOCK, path: '/srv/data' }, { volumeId: SHARE, path: '/mnt/modèles' }], tags: ['web'],
+        });
+        // Detached since: its tag is only a note of where it was.
+        expect(toServer(droplet({ volume_ids: [], tags: tags.slice(0, 2) })).mounts).toBeUndefined();
     });
 
-    it('a share tag that is not one of the library\'s is ignored', () => {
-        expect(nfsMounts(undefined)).toEqual([]);
-        expect(nfsMounts([`asap-vps-nfs:${SHARE}:zz`, 'asap-vps-nfs:not-a-uuid:2f61', `asap-vps-nfs:${SHARE}:2f61`])).toEqual([{ volumeId: SHARE, path: '/a' }]);
+    it('a mount tag is the volume and its path in hex, as DigitalOcean takes tags; one that is not one of the library\'s names no mount', () => {
+        expect(mountTag(NFS_TAG, SHARE, '/a')).toBe(`asap-vps-nfs:${SHARE}:2f61`);
+        const s = toServer(droplet({ tags: [`asap-vps-nfs:${SHARE}:zz`, 'asap-vps-nfs:not-a-uuid:2f61', `asap-vps-nfs:${SHARE}:2f61`, 'asap-vps-nfs'] }));
+        expect([s.mounts, s.tags]).toEqual([[{ volumeId: SHARE, path: '/a' }], ['asap-vps-nfs']]);
+    });
+
+    it('tags: none where DigitalOcean gives none', () => {
+        expect([toServer(droplet()).tags, toServer(droplet({ tags: ['a', 'b:c'] })).tags]).toEqual([[], ['a', 'b:c']]);
     });
 });
 
 describe('DigitalOcean volumes, images and shares', () => {
-    it('a volume\'s filesystem: DigitalOcean\'s word, else the library\'s tag, else none (a bare disk)', () => {
-        expect(formattedAs({ filesystem_type: 'ext4', tags: [] })).toBe('ext4');
-        expect(formattedAs({ filesystem_type: '', tags: ['team', `${FS_TAG}xfs`] })).toBe('xfs');
-        expect(formattedAs({ filesystem_type: '', tags: undefined } as unknown as DigitalOceanVolumeData)).toBeUndefined();
-    });
-
     it('a volume attached to nothing is available; a date DigitalOcean garbles is no date', () => {
         const v = toVolume({ id: 'v-1', name: 'models', size_gigabytes: 10, created_at: 'never', tags: [] } as unknown as DigitalOceanVolumeData);
-        expect(v).toMatchObject({ status: 'available', providerStatus: 'detached', serverIds: [], createdAt: undefined });
-        expect(v.mountPath).toBeUndefined();
+        expect(v).toMatchObject({ status: 'available', providerStatus: 'detached', serverIds: [], createdAt: undefined, mountPath: '/mnt/models' });
     });
 
     it('an image\'s status: NEW and pending are pending; another word is an error when DigitalOcean gives one, else unknown', () => {
@@ -103,54 +108,24 @@ describe('DigitalOcean volumes, images and shares', () => {
     });
 });
 
-describe('DigitalOcean user data: the scripts that mount a droplet\'s volumes', () => {
-    it('mounts each formatted Block Storage volume at its mountPath, by its device, now and at every boot; a bare disk is left out', () => {
-        const script = volumeMountScript([
-            { name: 'models-v2', filesystem_type: '', tags: [`${FS_TAG}ext4`] },
-            { name: 'raw', filesystem_type: '', tags: [] },
-            { name: 'logs', filesystem_type: 'xfs', tags: [] },
-        ]);
-        expect(script).toBe([
-            '#!/bin/bash',
-            '# asap-vps: mounts the droplet\'s volumes (CreateServerOptions.mounts) at their mountPath, now and at every boot.',
-            'cat > /var/lib/cloud/scripts/per-boot/asap-vps-volumes.sh <<\'ASAP_VPS_VOLUMES\'',
-            '#!/bin/bash',
-            'mount_volume() {',
-            '  device="/dev/disk/by-id/scsi-0DO_Volume_$1"',
-            '  for i in $(seq 1 60); do [ -e "$device" ] && break; sleep 2; done',
-            '  mkdir -p "$2"',
-            '  findmnt -n "$2" >/dev/null || mount -o defaults,nofail,discard,noatime "$device" "$2"',
-            '}',
-            "mount_volume 'models-v2' '/mnt/models_v2'",
-            "mount_volume 'logs' '/mnt/logs'",
-            'ASAP_VPS_VOLUMES',
-            'chmod 755 /var/lib/cloud/scripts/per-boot/asap-vps-volumes.sh',
-            '/var/lib/cloud/scripts/per-boot/asap-vps-volumes.sh',
-            '',
-        ].join('\n'));
-        expect(volumeMountScript([{ name: 'raw', filesystem_type: '', tags: [] }])).toBeUndefined();
+describe('DigitalOcean volumes as a droplet mounts them', () => {
+    it('a Block Storage volume by its device, at /mnt/<name> (dashes as underscores) unless told; a share from its host over NFS', () => {
+        expect(['models', 'models-v2-a'].map(volumeMountPath)).toEqual(['/mnt/models', '/mnt/models_v2_a']);
+        expect(blockMount({ name: 'models-v2' }, '/srv/models')).toEqual({
+            source: '/dev/disk/by-id/scsi-0DO_Volume_models-v2', path: '/srv/models', type: 'auto', options: 'defaults,nofail,discard,noatime',
+        });
+        expect(shareMount({ host: '10.10.0.5', mount_path: '/2559851/abc' }, '/data')).toEqual({
+            source: '10.10.0.5:/2559851/abc', path: '/data', type: 'nfs', options: '_netdev,nofail,nconnect=8,vers=4.1',
+        });
     });
+});
 
-    it('mounts each share over NFS at its path, through /etc/fstab, nfs-common installed where it is missing; a path is quoted for the shell, a quote in it too', () => {
-        const script = nfsMountScript([
-            { share: { host: '10.10.0.5', mount_path: '/2559851/abc' }, path: "/mnt/it's" },
-            { share: { host: '10.10.0.6', mount_path: '/2559851/def' }, path: '/data' },
-        ]);
-        expect(script).toBe([
-            '#!/bin/bash',
-            '# asap-vps: mounts the droplet\'s shared volumes (CreateServerOptions.mounts) over NFS, now and at every boot.',
-            'export DEBIAN_FRONTEND=noninteractive',
-            'apt_get() { for i in $(seq 1 60); do apt-get -o DPkg::Lock::Timeout=60 "$@" && return 0; sleep 10; done; return 1; }',
-            'command -v mount.nfs >/dev/null 2>&1 || { apt_get update -y; apt_get install -y nfs-common; }',
-            'mount_share() {',
-            '  mkdir -p "$2"',
-            '  grep -qs " $2 nfs " /etc/fstab || echo "$1 $2 nfs _netdev,nofail,nconnect=8,vers=4.1 0 0" >> /etc/fstab',
-            '  for i in $(seq 1 30); do findmnt -n "$2" >/dev/null && break; mount "$2" && break; sleep 5; done',
-            '}',
-            "mount_share '10.10.0.5:/2559851/abc' '/mnt/it'\\''s'",
-            "mount_share '10.10.0.6:/2559851/def' '/data'",
-            '',
-        ].join('\n'));
-        expect(nfsMountScript([])).toBeUndefined();
+describe('DigitalOcean keys', () => {
+    it('a key\'s id is a string, as every record\'s is; a key this parser does not read keeps DigitalOcean\'s own fingerprint', () => {
+        const line = testPublicKey('laptop');
+        expect(toSSHKey({ id: 512189, name: 'laptop', public_key: line, fingerprint: '3b:16' })).toEqual({
+            provider: 'digitalocean', id: '512189', name: 'laptop', publicKey: line, fingerprint: sshKeyFingerprint(line),
+        });
+        expect(toSSHKey({ id: 1, name: 'odd', public_key: 'not a key', fingerprint: '3b:16' })).toMatchObject({ id: '1', fingerprint: '3b:16' });
     });
 });

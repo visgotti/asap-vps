@@ -166,7 +166,7 @@ export function addUserScript(name: string, o: RemoteUser = {}): string {
 }
 
 /**
- * The start of a container that is to be logged in to (sshKeyIds on a
+ * The start of a container that is to be logged in to (`sshKeys` on a
  * container platform, which gives it no SSH server): shell that starts one
  * taking `publicKeys` as root's, and leaves the rest of the start to what
  * follows it (a script, then `exec "$@"`: the container's own command). An
@@ -182,7 +182,7 @@ export function sshdBootScript(publicKeys: readonly string[]): string {
     const keys = checkPublicKeys(publicKeys);
     if (!keys.length) throw new Error('an SSH server needs a key to take: none was given');
     return [
-        '# asap-vps: an SSH server for this container (CreateServerOptions.sshKeyIds), started before its command.',
+        '# asap-vps: an SSH server for this container (CreateServerOptions.sshKeys), started before its command.',
         ...INSTALL,
         ...KEYS,
         // Called on the left of `||` (below), where a shell ignores `set -e`, here and in what this calls: each step that can

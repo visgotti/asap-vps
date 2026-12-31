@@ -14,22 +14,21 @@
 // snapshots and buckets for about an hour (cents). Runs only when asked, with
 // the secret key, its access key and the Project in .env.test (or
 // ~/.config/asap-vps/credentials.env):
-//   ASAP_VPS_LIVE=scaleway-cpu npx jest --config jest.live.config.js ScalewayImages.live
+//   npm run test:live -- scaleway-cpu ScalewayImages
 // What the run creates is named after it and deleted at the end; the watchdog
 // (src/testing/live.ts) deletes its servers, keys and images if the run dies.
 
 import { writeFileSync } from 'fs';
 import { ProvisionResult, ServerProvisioner } from '../../Core/ServerProvisioner';
-import { RunCommandStep } from '../../Core/steps';
 import { AuthError } from '../../errors';
 import {
-    deleteRunImages, deleteRunKeys, deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, startWatchdog, sweepLeftovers, teardown, trackSSHKeys, trackVolumes,
+    deleteRunImages, deleteRunKeys, deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runAll, runMatcher, startWatchdog, sweepLeftovers, teardown, trackSSHKeys, trackVolumes,
 } from '../../testing/live';
 import { AuditedScaleway, describeScalewayAudit } from '../../testing/scalewayAudit';
-import type { CreateServerOptions, Offer, Server, ServerImage } from '../../types';
+import type { CreateServerOptions, Offer, ServerImage } from '../../types';
 import { copyTag, regionOfZone } from './mappers';
 import { Scaleway } from './Scaleway';
-import type { ScalewayImage, ScalewayOfferRaw, ScalewayServer, ScalewayTypes, ScalewayZone } from './types';
+import type { ScalewayTypes, ScalewayZone } from './types';
 import { SCALEWAY_ZONES } from './types';
 
 const requested = liveRequested('scaleway-cpu');
@@ -47,7 +46,7 @@ const MARK = '/root/asap-vps-image-mark';
 let host: AuditedScaleway | undefined;
 
 (requested ? describe : describe.skip)(`Scaleway image import and copy: a cloud image from a URL, copied across zones and regions, each booted, against the live API${
-    requested ? '' : ' (set ASAP_VPS_LIVE=scaleway-cpu to run it: it imports and copies real images and creates Instances)'}`, () => {
+    requested ? '' : ' (npm run test:live -- scaleway-cpu runs it: it imports and copies real images and creates Instances)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     let account: Scaleway;
@@ -55,15 +54,15 @@ let host: AuditedScaleway | undefined;
     let refused = false;
     let volumeIds = new Set<string>();
     let keyIds = new Set<string>();
-    let offer: Offer<ScalewayOfferRaw>;
+    let offer: Offer<ScalewayTypes>;
     /** Where the import is, and the server on local storage. */
     let home: ScalewayZone;
     /** Another zone of home's region. */
     let near: ScalewayZone;
     /** A zone of another region, with stock. */
     let away: ScalewayZone;
-    let imported: ServerImage<ScalewayImage> | undefined;
-    let captured: ServerImage<ScalewayImage> | undefined;
+    let imported: ServerImage<ScalewayTypes> | undefined;
+    let captured: ServerImage<ScalewayTypes> | undefined;
     const p = () => host!;
     const need = <T>(x: T | undefined, what: string): T => {
         if (x === undefined) throw new Error(`no ${what} (an earlier step failed)`);
@@ -74,8 +73,8 @@ let host: AuditedScaleway | undefined;
         sshKeyName: name,
         wait: WAIT,
         sshRetry: { maxRetries: 40, retryTimeout: 10_000 },
-    }, (pipeline) => void pipeline.addStep(new RunCommandStep(commands, 'image'))) as Promise<ProvisionResult<Server<ScalewayServer>>>;
-    const output = (r: ProvisionResult) => r.setupResults.map((x) => `${x.output ?? ''}${x.message ?? ''}`).join('\n');
+    }, (pipeline) => void pipeline.addStep('image', runAll(commands)));
+    const output = (r: ProvisionResult) => r.setupResults.map((x) => x.output ?? '').join('\n');
     const uuidOf = (zonedId: string) => zonedId.split('/').pop()!;
 
     beforeAll(async () => {
@@ -114,7 +113,7 @@ let host: AuditedScaleway | undefined;
 
     paid('importImage: the QCOW2 put in a bucket of its own, imported as a Block snapshot and imaged, in a zone of the cheapest type in stock in two regions', async () => {
         const offers = await p().listOffers({ kind: 'cpu' });
-        const regions = (o: Offer<ScalewayOfferRaw>) => new Set(o.regions.map((r) => regionOfZone(r as ScalewayZone)));
+        const regions = (o: Offer<ScalewayTypes>) => new Set(o.regions.map((r) => regionOfZone(r as ScalewayZone)));
         // Block Storage (an import boots from it), 10 GB of local storage (the server on local storage), stock in two regions.
         offer = offers.find((o) => o.raw.serverType.capabilities?.block_storage && o.raw.serverType.volumes_constraint.max_size >= 10e9 && regions(o).size >= 2)!;
         if (!offer) throw new Error('no CPU type with Block Storage and 10 GB of local storage is in stock in two regions right now');
@@ -132,11 +131,11 @@ let host: AuditedScaleway | undefined;
 
     paid('a server boots from it: logged into over SSH, its OS the image\'s, its cloud-init done', async () => {
         const image = need(imported, 'imported image');
-        const a = await provision(`${runName}-a`, home, BOOTED, { image: image.id, userData: ROOT_LOGIN });
+        const a = await provision(`${runName}-a`, home, BOOTED, { image, userData: ROOT_LOGIN });
         expect(output(a)).toContain('os=ubuntu 24.04');
         expect(output(a)).toMatch(/status: done/);
         expect(a.server.raw.image?.id).toBe(uuidOf(image.id));
-        expect(await p().deleteServerAndWait(a.server.id, WAIT)).toBe(true);
+        await p().deleteServer(a.server.id, WAIT);
     }, 30 * 60_000);
 
     paid('copyImage: to another zone of its region and one of the other region, each a copy of it there; a server of the other region boots the copy for its id', async () => {
@@ -151,16 +150,16 @@ let host: AuditedScaleway | undefined;
         expect((await p().getImage(image.id))?.regions.slice().sort()).toEqual(all);
         // Again: nothing more to copy, nothing done.
         expect([...(await p().copyImage(image.id, [away], IMAGE_WAIT)).regions].sort()).toEqual(all);
-        const b = await provision(`${runName}-b`, away, BOOTED, { image: image.id, userData: ROOT_LOGIN });
+        const b = await provision(`${runName}-b`, away, BOOTED, { image, userData: ROOT_LOGIN });
         expect(output(b)).toContain('os=ubuntu 24.04');
         expect(b.server.region).toBe(away);
         expect(b.server.raw.image?.id).toBe(uuidOf(copies.find((c) => c.regions[0] === away)!.id));
-        expect(await p().deleteServerAndWait(b.server.id, WAIT)).toBe(true);
+        await p().deleteServer(b.server.id, WAIT);
     }, 150 * 60_000);
 
     paid('an image of a server on local storage (an Instance snapshot) is copied too: its copy boots in another zone of its region with the file the server wrote', async () => {
         // The cheapest type with 10 GB of local storage in stock in two zones of one region: the server in one, its copy booted in the other.
-        const pair = (o: Offer<ScalewayOfferRaw>): [ScalewayZone, ScalewayZone] | undefined => {
+        const pair = (o: Offer<ScalewayTypes>): [ScalewayZone, ScalewayZone] | undefined => {
             const zones = o.regions as ScalewayZone[];
             const a = zones.find((z) => zones.some((y) => y !== z && regionOfZone(y) === regionOfZone(z)));
             return a ? [a, zones.find((y) => y !== a && regionOfZone(y) === regionOfZone(a))!] : undefined;
@@ -177,17 +176,17 @@ let host: AuditedScaleway | undefined;
         await p().stopServer(local.server.id);
         captured = await p().createImage(local.server.id, { name: `${runName}-local-image`, ...IMAGE_WAIT });
         expect(captured.raw.root_volume?.volume_type).not.toBe('sbs_snapshot');
-        expect(await p().deleteServerAndWait(local.server.id, WAIT)).toBe(true);
+        await p().deleteServer(local.server.id, WAIT);
         const copied = await p().copyImage(captured.id, [to], IMAGE_WAIT);
         expect([...copied.regions].sort()).toEqual([from, to].sort());
-        const c = await provision(`${runName}-c`, to, [`cat ${MARK}`, ...BOOTED], { offer: localOffer, image: captured.id });
+        const c = await provision(`${runName}-c`, to, [`cat ${MARK}`, ...BOOTED], { offer: localOffer, image: captured });
         expect(output(c)).toContain(runName);
         expect(output(c)).toContain('os=ubuntu 24.04');
-        expect(await p().deleteServerAndWait(c.server.id, WAIT)).toBe(true);
+        await p().deleteServer(c.server.id, WAIT);
     }, 150 * 60_000);
 
     paid('deleteImage deletes each image with its copies: gone, and deleting again is no error', async () => {
-        for (const image of [imported, captured].filter((x): x is ServerImage<ScalewayImage> => !!x)) {
+        for (const image of [imported, captured].filter((x): x is ServerImage<ScalewayTypes> => !!x)) {
             await p().deleteImage(image.id);
             expect(await p().getImage(image.id)).toBeNull();
             await expect(p().deleteImage(image.id)).resolves.toBeUndefined();

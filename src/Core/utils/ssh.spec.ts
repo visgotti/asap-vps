@@ -1,4 +1,4 @@
-// SSH key formats, in-process: what SSHService generates and how every
+// SSH key formats, in-process: what createSSHKeyPair makes and how every
 // provider's keys are read and fingerprinted. Held by answers recorded from
 // ssh-keygen and by the wire format itself, so the suite proves them without
 // ssh-keygen; where it is installed, it is asked too.
@@ -92,7 +92,7 @@ describe('SSH keys', () => {
         expect(md5.split(' ')[1]).toBe(`MD5:${sshKeyFingerprint(line, 'md5')}`);
     });
 
-    it('makes the RSA pair SSHService has always made (ssh-keygen -m PEM -t rsa -b 2048), in-process', async () => {
+    it('makes the RSA pair ssh-keygen -m PEM -t rsa -b 2048 makes, in-process', async () => {
         const { publicKey, privateKey } = await createSSHKeyPair('me@host');
         expect(privateKey).toMatch(/^-----BEGIN RSA PRIVATE KEY-----\n[\s\S]+\n-----END RSA PRIVATE KEY-----\n?$/);
         expect(createPrivateKey(privateKey).asymmetricKeyDetails?.modulusLength).toBe(2048);
@@ -133,12 +133,12 @@ describe('SSH keys', () => {
 
     it('sshKeyMatches names a key by its id, its name, either fingerprint or its line whatever the comment, and by nothing else', () => {
         const [rsa, ed] = RECORDED;
-        const key = { id: 42, name: 'laptop', publicKey: `${ed.line} me@host`, fingerprint: ed.sha256 };
-        for (const ref of [42, '42', ' laptop ', ed.sha256, ed.md5, ed.line, `${ed.line} renamed@box`]) expect([ref, sshKeyMatches(key, ref)]).toEqual([ref, true]);
+        const key = { provider: 'p', id: '42', name: 'laptop', publicKey: `${ed.line} me@host`, fingerprint: ed.sha256 };
+        for (const ref of ['42', ' laptop ', ed.sha256, ed.md5, ed.line, `${ed.line} renamed@box`]) expect([ref, sshKeyMatches(key, ref)]).toEqual([ref, true]);
         // Another key's line or fingerprints, another name, and a reference that is no key line at all.
         for (const ref of [rsa.line, rsa.sha256, rsa.md5, 'desktop', 'not a key']) expect([ref, sshKeyMatches(key, ref)]).toEqual([ref, false]);
         // A key it cannot read is named by its id and its name alone.
-        const unreadable = { id: 7, name: 'odd', publicKey: 'x509v3-sign-rsa AAAA', fingerprint: '' };
+        const unreadable = { provider: 'p', id: '7', name: 'odd', publicKey: 'x509v3-sign-rsa AAAA', fingerprint: '' };
         expect([sshKeyMatches(unreadable, 'odd'), sshKeyMatches(unreadable, 'x509v3-sign-rsa AAAA'), sshKeyMatches(unreadable, '')]).toEqual([true, false, false]);
     });
 });

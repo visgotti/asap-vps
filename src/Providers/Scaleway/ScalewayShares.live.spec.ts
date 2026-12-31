@@ -6,22 +6,21 @@
 // then the Instances and the filesystem deleted, verified. Runs only when
 // asked, with the secret key and the Project in .env.test (or
 // ~/.config/asap-vps/credentials.env):
-//   ASAP_VPS_LIVE=scaleway-vps npx jest --config jest.live.config.js ScalewayShares.live
+//   npm run test:live -- scaleway-vps ScalewayShares
 // What the run creates is named after it and deleted at the end (the
 // filesystem after the Instances); the watchdog (src/testing/live.ts) deletes it
 // if the run dies, and the audit (src/testing/scalewayAudit.ts) proves no volume of it is left.
 
 import { writeFileSync } from 'fs';
 import { ProvisionResult, ServerProvisioner } from '../../Core/ServerProvisioner';
-import { RunCommandStep } from '../../Core/steps';
 import { AuthError } from '../../errors';
 import {
-    deleteRunKeys, deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, startWatchdog, sweepLeftovers, teardown, trackSSHKeys, trackVolumes,
+    deleteRunKeys, deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runAll, runMatcher, startWatchdog, sweepLeftovers, teardown, trackSSHKeys, trackVolumes,
 } from '../../testing/live';
 import { AuditedScaleway, describeScalewayAudit } from '../../testing/scalewayAudit';
-import type { Offer, Server, Volume } from '../../types';
+import type { Offer, Volume } from '../../types';
 import { Scaleway } from './Scaleway';
-import type { ScalewayFileSystem, ScalewayOfferRaw, ScalewayRegionName, ScalewayServer } from './types';
+import type { ScalewayFileSystem, ScalewayRegionName, ScalewayTypes } from './types';
 
 const requested = liveRequested('scaleway-vps');
 const { freeOnly } = liveOptions();
@@ -32,7 +31,7 @@ const PATH = '/mnt/shared';
 let host: AuditedScaleway | undefined;
 
 (requested ? describe : describe.skip)(`Scaleway shared volumes: a File Storage filesystem two Instances mount at once, against the live API${
-    requested ? '' : ' (set ASAP_VPS_LIVE=scaleway-vps to run it: it creates a real filesystem and Instances)'}`, () => {
+    requested ? '' : ' (npm run test:live -- scaleway-vps runs it: it creates a real filesystem and Instances)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     let account: Scaleway;
@@ -40,21 +39,21 @@ let host: AuditedScaleway | undefined;
     let refused = false;
     let volumeIds = new Set<string>();
     let keyIds = new Set<string>();
-    let offer: Offer<ScalewayOfferRaw, ScalewayRegionName>;
+    let offer: Offer<ScalewayTypes>;
     let zone: ScalewayRegionName;
-    let share: Volume<ScalewayFileSystem, ScalewayRegionName>;
-    const servers: Array<ProvisionResult<Server<ScalewayServer, ScalewayRegionName>>> = [];
+    let share: Volume<ScalewayTypes, ScalewayFileSystem>;
+    const servers: Array<ProvisionResult<ScalewayTypes>> = [];
     const p = () => host!;
     const provision = (name: string, commands: string[]) => new ServerProvisioner(p()).provision({
         serverOptions: { name, offer, region: zone, mounts: [{ volume: share, path: PATH }] },
         sshKeyName: name,
         wait: WAIT,
         sshRetry: { maxRetries: 30, retryTimeout: 10_000 },
-    }, (pipeline) => void pipeline.addStep(new RunCommandStep(commands, 'share'))) as Promise<ProvisionResult<Server<ScalewayServer, ScalewayRegionName>>>;
+    }, (pipeline) => void pipeline.addStep('share', runAll(commands)));
     /** Until cloud-init is done and the filesystem is mounted: its filesystem type, or a failure on stderr. */
     const mounted = `cloud-init status --wait >/dev/null 2>&1 || true; for i in $(seq 1 60); do findmnt -n ${PATH} >/dev/null && break; sleep 2; done; `
         + `findmnt -n -o FSTYPE ${PATH} || { echo "nothing is mounted at ${PATH}: $(tail -5 /var/log/cloud-init-output.log)" >&2; exit 1; }`;
-    const output = (r: ProvisionResult) => r.setupResults.map((x) => `${x.output ?? ''}${x.message ?? ''}`).join('\n');
+    const output = (r: ProvisionResult) => r.setupResults.map((x) => x.output ?? '').join('\n');
 
     beforeAll(async () => {
         loadCredentials();
@@ -117,7 +116,7 @@ let host: AuditedScaleway | undefined;
     }, 25 * 60_000);
 
     paid('the Instances go; the filesystem stays until deleteVolume, then it is gone', async () => {
-        for (const s of servers) expect(await p().deleteServerAndWait(s.server.id, WAIT)).toBe(true);
+        for (const s of servers) await p().deleteServer(s.server.id, WAIT);
         expect(await p().getVolume(share.id)).toMatchObject({ status: 'available' });
         await p().deleteVolume(share.id, WAIT);
         expect(await p().getVolume(share.id)).toBeNull();

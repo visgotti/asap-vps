@@ -109,7 +109,7 @@ export function countryCodes(countries: readonly string[]): Set<string> {
  * The one meaning of OfferQuery on every provider: providers push what they
  * can into their own search, then apply this. Cheapest first.
  */
-export function filterOffers<O extends Offer<any>>(offers: O[], q: OfferQuery = {}): O[] {
+export function filterOffers<O extends Offer<any, any>>(offers: O[], q: OfferQuery = {}): O[] {
     // Read once, whatever is listed: a query that is not well formed is refused of an empty list too. A list of countries
     // is the places allowed: an empty one allows none (left out, any place is).
     const { kind, vendor, countries, minCuda } = readOfferQuery(q);
@@ -123,6 +123,9 @@ export function filterOffers<O extends Offer<any>>(offers: O[], q: OfferQuery = 
         .filter((o) => (countries ? o.regions.length > 0 : q.includeUnavailable || o.regions.length > 0)
             && (q.includeInterruptible || !o.interruptible)
             && (q.maxPricePerHour === undefined || o.pricePerHour <= q.maxPricePerHour)
+            // At least: an offer that does not say how much it has is not known to have it.
+            && (q.minVcpus === undefined || (o.vcpus ?? 0) >= q.minVcpus)
+            && (q.minMemoryGb === undefined || (o.memoryGb ?? 0) >= q.minMemoryGb)
             && isKind(o.gpuCount, kind)
             // A machine without GPUs matches no GPU filter.
             && (o.gpuCount === 0 ? !gpuOnly : (!vendor || o.vendor === vendor)

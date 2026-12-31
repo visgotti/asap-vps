@@ -8,6 +8,10 @@
 // on any provider asks `supports(p, 'power')`, which narrows `p` to one that has
 // stopServer and startServer.
 //
+// Every call that names a record takes the record or its id (Ref), and one of
+// another provider's is refused. Every delete is idempotent: what is gone
+// already is deleted.
+//
 // Adding a capability (object storage, firewalls, ...): its
 // interface here, its traits in CapabilityTraits, its interface in
 // CapabilityInterfaces and its methods in CAPABILITY_METHODS; then the
@@ -15,8 +19,8 @@
 
 import { NotSupportedError } from './errors';
 import type {
-    CostEstimate, CreateEndpointOptions, CreateServerOptions, CreateVolumeOptions, DiskImageFormat, Endpoint, EndpointRequestInit, ImportImageOptions, InitializedSSHKeyData,
-    LogOptions, Offer, OfferQuery, PlatformTypes, RegionChoice, Server, ServerImage, ServerListOptions, Volume, WaitOptions,
+    CostEstimate, CreateEndpointOptions, CreateServerOptions, CreateVolumeOptions, DiskImageFormat, Endpoint, EndpointRequestInit, ImportImageOptions, LogOptions, Offer,
+    OfferQuery, PlatformTypes, Ref, RegionChoice, Server, ServerImage, ServerListOptions, SSHKey, Volume, WaitOptions,
 } from './types';
 
 // ── the capabilities ─────────────────────────────────────────────────────
@@ -28,34 +32,33 @@ import type {
  */
 export interface ICompute<T extends PlatformTypes = PlatformTypes> {
     /** The provider's id: what its offers, servers and errors report. */
-    readonly id: string;
+    readonly id: T['id'];
     /** What can be rented, with price and where it can be created now. Cheapest first. */
-    listOffers(query?: OfferQuery): Promise<Offer<T['offer'], T['regionName']>[]>;
+    listOffers(query?: OfferQuery): Promise<Offer<T>[]>;
     /**
      * Asks the provider for a server and returns at once, usually `pending`
      * (waitUntilRunning waits). Throws CapacityError when this offer or region
-     * has no stock right now. An option the provider cannot honor is refused
-     * (NotSupportedError) before anything is rented, never dropped.
+     * has no stock right now: try another. What the provider cannot do is
+     * refused (NotSupportedError) before anything is rented, never dropped.
      */
-    createServer(options: CreateServerOptions<T>): Promise<Server<T['server'], T['regionName']>>;
-    /** null when the provider has no such server. */
-    getServer(id: string): Promise<Server<T['server'], T['regionName']> | null>;
-    /** The account's servers, every one of them (other people's included): pick yours by name. */
-    listServers(options?: ServerListOptions): Promise<Server<T['server'], T['regionName']>[]>;
+    createServer(options: CreateServerOptions<T>): Promise<Server<T>>;
+    /** The server as it is now; null when the provider has no such server. */
+    getServer(server: Ref<Server<T>>): Promise<Server<T> | null>;
+    /** The account's servers, every one of them (other people's included): pick yours by name or tag. */
+    listServers(options?: ServerListOptions): Promise<Server<T>[]>;
     /**
-     * Idempotent: deleting a server that is already gone succeeds. A provider
-     * whose delete waits (Scaleway deletes the server's volumes as they come
-     * free) waits for at most `o.timeoutMs`.
+     * Deletes the server, and returns once the provider says it is gone, what it
+     * held let go of (its volumes can be mounted again); a server that is gone
+     * already is deleted. One that is still there when the wait ends (default 5
+     * min) is a ProviderError with code 'timeout': it may still bill.
      */
-    deleteServer(id: string, o?: WaitOptions): Promise<void>;
-    /** Poll getServer until `done` accepts what it read (a server, or null once it is gone). */
-    waitForServer(id: string, done: (s: Server<T['server'], T['regionName']> | null) => boolean, o?: WaitOptions): Promise<Server<T['server'], T['regionName']> | null>;
-    /** Until the server is running (a VM also needs its public address); throws when it errors or disappears instead. */
-    waitUntilRunning(id: string, o?: WaitOptions & { requireIp?: boolean }): Promise<Server<T['server'], T['regionName']>>;
-    /** Delete, and keep asking until the provider says it is gone: true only when verified. */
-    deleteServerAndWait(id: string, o?: WaitOptions): Promise<boolean>;
+    deleteServer(server: Ref<Server<T>>, o?: WaitOptions): Promise<void>;
+    /** Polls getServer until `done` accepts what it read (a server, or null once it is gone). */
+    waitForServer(server: Ref<Server<T>>, done: (s: Server<T> | null) => boolean, o?: WaitOptions): Promise<Server<T> | null>;
+    /** Until the server is running and says where it is reached (its address, its SSH endpoint, its ports); throws when it errors or disappears instead. */
+    waitUntilRunning(server: Ref<Server<T>>, o?: WaitOptions): Promise<Server<T>>;
     /** What the server's current run has cost so far, from its rate and billing start; null when the provider reports neither. */
-    getServerCost(id: string, at?: number): Promise<CostEstimate | null>;
+    getServerCost(server: Ref<Server<T>>, at?: number): Promise<CostEstimate | null>;
 }
 
 /**
@@ -67,23 +70,23 @@ export interface ICompute<T extends PlatformTypes = PlatformTypes> {
  * before the platform is asked for anything; one given as `undefined` is the
  * default. A server the provider does not have is a NotFoundError.
  */
-export interface IPower {
+export interface IPower<T extends PlatformTypes = PlatformTypes> {
     /**
      * Stops the server and returns once it is stopped (at once when it already
      * is). Throws when it is gone, or errors or is deleted instead of stopping.
      */
-    stopServer(id: string, o?: WaitOptions): Promise<void>;
+    stopServer(server: Ref<Server<T>>, o?: WaitOptions): Promise<void>;
     /**
      * Starts a stopped server and returns once it is running (at once, and
      * with nothing asked of the platform, when it already is); a VM's public
      * address is waitUntilRunning's to wait for. Throws CapacityError when
      * there is no stock for it to come back to: it is then left stopped.
      */
-    startServer(id: string, o?: WaitOptions): Promise<void>;
+    startServer(server: Ref<Server<T>>, o?: WaitOptions): Promise<void>;
 }
 
 /** Reboot a server. */
-export interface IRestart {
+export interface IRestart<T extends PlatformTypes = PlatformTypes> {
     /**
      * Reboots a server that runs, and returns once it runs again, for at most
      * `o.timeoutMs` (wait options as IPower's). It is back once it was seen
@@ -96,25 +99,25 @@ export interface IRestart {
      * its log). A server that is stopped is refused (start it); one that is
      * gone, errors, stops or is deleted instead of coming back is thrown.
      */
-    restartServer(id: string, o?: WaitOptions): Promise<void>;
+    restartServer(server: Ref<Server<T>>, o?: WaitOptions): Promise<void>;
 }
 
 /** A container server's recent output. */
-export interface ILogs {
-    getServerLogs(id: string, o?: LogOptions): Promise<string>;
+export interface ILogs<T extends PlatformTypes = PlatformTypes> {
+    getServerLogs(server: Ref<Server<T>>, o?: LogOptions): Promise<string>;
 }
 
-/** SSH keys registered with the account, to authorize on servers (CreateServerOptions.sshKeyIds). */
-export interface ISSHKeys {
-    listSSHKeys(): Promise<InitializedSSHKeyData[]>;
+/** SSH keys registered with the account, to authorize on servers (CreateServerOptions.sshKeys). */
+export interface ISSHKeys<T extends PlatformTypes = PlatformTypes> {
+    listSSHKeys(): Promise<SSHKey<T>[]>;
     /**
      * Register a public key with the account, or return the account's existing
      * registration of the same key (matched by fingerprint, whatever its name):
      * safe to call on every run.
      */
-    addSSHKey(publicKey: string, keyName: string): Promise<InitializedSSHKeyData>;
-    /** true when the key was deleted, false when the account did not hold it (already gone). */
-    deleteSSHKey(id: string | number): Promise<boolean>;
+    addSSHKey(publicKey: string, name: string): Promise<SSHKey<T>>;
+    /** Takes the key off the account; a server it was authorized on goes on taking it, but for `capabilities.sshKeys.scope` 'account'. */
+    deleteSSHKey(key: Ref<SSHKey<T>>): Promise<void>;
 }
 
 /** Images of a server's disk, to boot new servers from (CreateServerOptions.image). */
@@ -124,18 +127,18 @@ export interface IImages<T extends PlatformTypes = PlatformTypes> {
      * the account may hold images that are not yours to boot or delete, so pick
      * yours by name.
      */
-    listImages(): Promise<ServerImage<T['image'], T['regionName']>[]>;
-    /** null when the provider has no such image. */
-    getImage(id: string): Promise<ServerImage<T['image'], T['regionName']> | null>;
+    listImages(): Promise<ServerImage<T>[]>;
+    /** The image as it is now; null when the provider has no such image. */
+    getImage(image: Ref<ServerImage<T>>): Promise<ServerImage<T> | null>;
     /**
      * Capture a server's disk as a bootable image, and wait until it is
      * available (minutes for tens of GB). The server keeps its state: stop it
      * first when the image must be consistent. With `capabilities.images.scope`
      * 'region' the image boots only in the server's region (until IImageCopy adds more).
      */
-    createImage(serverId: string, o: { name: string } & WaitOptions): Promise<ServerImage<T['image'], T['regionName']>>;
-    /** Idempotent: deleting an image that is already gone succeeds. */
-    deleteImage(id: string): Promise<void>;
+    createImage(server: Ref<Server<T>>, o: { name: string } & WaitOptions): Promise<ServerImage<T>>;
+    /** Deletes the image, and what it is stored in: it no longer bills. */
+    deleteImage(image: Ref<ServerImage<T>>): Promise<void>;
 }
 
 /**
@@ -150,7 +153,7 @@ export interface IImageImport<T extends PlatformTypes = PlatformTypes> {
      * wait 1 h). A file the platform cannot read is an error, and so is a wait
      * that runs out: either way the import is deleted, and nothing is left billing.
      */
-    importImage(options: ImportImageOptions<T>): Promise<ServerImage<T['image'], T['regionName']>>;
+    importImage(options: ImportImageOptions<T>): Promise<ServerImage<T>>;
 }
 
 /**
@@ -160,28 +163,28 @@ export interface IImageImport<T extends PlatformTypes = PlatformTypes> {
  */
 export interface IServerless<T extends PlatformTypes = PlatformTypes> {
     /** What a worker can run on, priced per hour while it runs (the serverless price), cheapest first; in stock unless the query says otherwise. */
-    listEndpointOffers(query?: OfferQuery): Promise<Offer<T['endpointOffer'], T['regionName']>[]>;
+    listEndpointOffers(query?: OfferQuery): Promise<Offer<T, T['endpointOffer']>[]>;
     /** The account's endpoints. */
-    listEndpoints(): Promise<Endpoint<T['endpoint'], T['regionName']>[]>;
-    /** null when the account has no such endpoint. */
-    getEndpoint(id: string): Promise<Endpoint<T['endpoint'], T['regionName']> | null>;
+    listEndpoints(): Promise<Endpoint<T>[]>;
+    /** The endpoint as it is now; null when the account has no such endpoint. */
+    getEndpoint(endpoint: Ref<Endpoint<T>>): Promise<Endpoint<T> | null>;
     /** The endpoint, once it takes requests ('ready'): a request starts a worker where none runs. */
-    createEndpoint(options: CreateEndpointOptions<T>): Promise<Endpoint<T['endpoint'], T['regionName']>>;
-    /** Deletes it and stops its workers, and waits until it is gone where the platform deletes it in the background; one gone already is no error. */
-    deleteEndpoint(id: string, o?: WaitOptions): Promise<void>;
+    createEndpoint(options: CreateEndpointOptions<T>): Promise<Endpoint<T>>;
+    /** Deletes it and stops its workers, and waits until it is gone where the platform deletes it in the background. */
+    deleteEndpoint(endpoint: Ref<Endpoint<T>>, o?: WaitOptions): Promise<void>;
     /**
      * A request to `path` under its URL, with the auth it takes (sent to the
      * platform's own host only: a redirect is not followed, its answer is
      * returned). A cold start is waited out: while no worker answers yet, the
      * request is sent again, until `timeoutMs` (default 5 min).
      */
-    requestEndpoint(endpoint: Endpoint | string, path: string, init?: EndpointRequestInit): Promise<Response>;
+    requestEndpoint(endpoint: Ref<Endpoint<T>>, path: string, init?: EndpointRequestInit): Promise<Response>;
 }
 
 /** Make a region-bound image bootable in more regions. */
 export interface IImageCopy<T extends PlatformTypes = PlatformTypes> {
     /** Copies the image to every region it is not in yet (each a RegionChoice: the platform's own name, or a library region it has), and waits until it is in all of them. */
-    copyImage(id: string, regions: Array<RegionChoice<T>>, o?: WaitOptions): Promise<ServerImage<T['image'], T['regionName']>>;
+    copyImage(image: Ref<ServerImage<T>>, regions: Array<RegionChoice<T>>, o?: WaitOptions): Promise<ServerImage<T>>;
 }
 
 /**
@@ -195,82 +198,66 @@ export interface IVolumes<T extends PlatformTypes = PlatformTypes> {
      * The account's volumes, every one of them: the account may hold volumes
      * that are not yours to mount or delete, so pick yours by name.
      */
-    listVolumes(): Promise<Volume<T['volume'], T['regionName']>[]>;
-    /** null when the provider has no such volume. */
-    getVolume(id: string): Promise<Volume<T['volume'], T['regionName']> | null>;
+    listVolumes(): Promise<Volume<T>[]>;
+    /** The volume as it is now; null when the provider has no such volume. */
+    getVolume(volume: Ref<Volume<T>>): Promise<Volume<T> | null>;
     /** An empty volume in `region`, once it can be mounted. It bills until deleteVolume, mounted or not. */
-    createVolume(options: CreateVolumeOptions<T>): Promise<Volume<T['volume'], T['regionName']>>;
+    createVolume(options: CreateVolumeOptions<T>): Promise<Volume<T>>;
     /**
      * Deletes the volume and its data, and waits until it is gone where the
-     * platform deletes it in the background (a shared filesystem: `o`).
-     * Idempotent: deleting a volume that is already gone succeeds. One a server
-     * still holds is refused: delete the server first.
+     * platform deletes it in the background. One a server still holds is
+     * refused: delete the server first.
      */
-    deleteVolume(id: string, o?: WaitOptions): Promise<void>;
+    deleteVolume(volume: Ref<Volume<T>>, o?: WaitOptions): Promise<void>;
 }
 
-/**
- * Attach a volume (IVolumes) to a server that runs, and detach it again,
- * without recreating the server. What the server's OS sees is as at create:
- * `capabilities.volumes.<kind>.mount` says whether it mounts the volume itself.
- */
-export interface IVolumeAttach {
+/** Attach a volume (IVolumes) to a server that runs, and detach it again, without recreating the server. */
+export interface IVolumeAttach<T extends PlatformTypes = PlatformTypes> {
     /**
      * Attaches the volume, which must be in the server's region and, where it
      * is a block device, held by no other server; waits until it is attached.
-     * Attaching a volume the server holds already succeeds. Like a volume it
-     * was created with, it outlives the server: deleteServer leaves it.
+     * Attaching a volume the server holds already succeeds. It is the server's
+     * disk from then on, and the server's to mount: only a volume named at the
+     * create (`mounts`) is mounted for it. It outlives the server all the same.
      */
-    attachVolume(volumeId: string, serverId: string, o?: WaitOptions): Promise<void>;
+    attachVolume(volume: Ref<Volume<T>>, server: Ref<Server<T>>, o?: WaitOptions): Promise<void>;
     /** Detaches it, and waits until it is free. Idempotent: a volume the server does not hold is left as it is. */
-    detachVolume(volumeId: string, serverId: string, o?: WaitOptions): Promise<void>;
+    detachVolume(volume: Ref<Volume<T>>, server: Ref<Server<T>>, o?: WaitOptions): Promise<void>;
 }
 
 // ── how each capability behaves on a platform ────────────────────────────
 
 export type ComputeTraits = {
-    /** A VM boots an OS image (set up over SSH, cloud-init); a container runs a registry image on the host's driver. */
+    /** What a server is: a VM boots an OS image; a container runs a registry image on the host's driver, and has no init system, firewall or kernel of its own. */
     kind: 'vm' | 'container',
     /** It rents machines with GPUs. */
     gpu: boolean,
     /** It rents machines without GPUs (a VPS). */
     cpu: boolean,
-    /** createServer takes userData (cloud-init). */
-    userData: boolean,
-    /** listOffers reflects what can be created right now. */
-    liveAvailability: boolean,
 };
 
 export type PowerTraits = {
     /** What a stopped server bills: its disk only, or as if running. */
     stoppedBilling: 'storage' | 'full',
+    /** What a stop does to the server's own disk: it is there at the next start, or the server starts from its image again (RunPod), its volumes alone kept. */
+    disk: 'kept' | 'wiped',
 };
 
 export type SSHKeyTraits = {
     /**
-     * Which keys log in to a server created with CreateServerOptions.sshKeyIds.
-     * The keys named always do, on every platform; what differs, and cannot be
-     * made the same, is whether any other does:
-     * - 'chosen': exactly the keys named, and no other.
-     * - 'account': every key of the account besides, whatever is named
-     *   (Scaleway applies a Project's keys to all its servers): naming keys
-     *   there only checks that the account holds them.
+     * What a registered key opens. The keys createServer names (`sshKeys`)
+     * always log in, on every platform; what differs, and cannot be made the
+     * same, is what else a key does:
+     * - 'server': nothing. A server takes the keys it was created with and no
+     *   other, and deleting one from the account changes nothing on it.
+     * - 'account': every server of the account (Scaleway: of the Project), which
+     *   reads the account's keys at each boot. Naming keys at a create only
+     *   checks that the account holds them, and one deleted from the account is
+     *   gone from its servers at their next boot, the login with it: so
+     *   ServerProvisioner keeps the key it registered there, for the caller to
+     *   delete once the server is.
      */
-    atCreate: 'chosen' | 'account',
-    /**
-     * The provider applies the account's registered keys to a server at every
-     * boot, not only when it is created (Scaleway: a Project's keys, read at each
-     * boot): a key deleted from the account is gone from the server at its next
-     * reboot, stop/start or power-on, and the login is lost. So the key a
-     * provisioner registered must stay registered while its server is used
-     * (ServerProvisioner keeps it unless told to clean it up), and the caller
-     * deletes it, with deleteSSHKey(providerSshKeyId), once it has deleted the
-     * server. The side effect: the key is authorized on every server of the
-     * account's Project that boots meanwhile, not only on its own. false: keys
-     * are applied at creation only (DigitalOcean, Lambda), and deleting one
-     * afterwards does not affect running servers.
-     */
-    appliedAtBoot: boolean,
+    scope: 'server' | 'account',
 };
 
 export type ImageTraits = {
@@ -296,15 +283,8 @@ export type ImageImportTraits = {
     maxGb: number,
 };
 
-/** How one kind of volume behaves on a platform. */
+/** The sizes of one kind of volume on a platform. */
 export type VolumeKindTraits = {
-    /**
-     * How a server sees it: mounted at the mount's `path` ('path', default the
-     * volume's `mountPath`); mounted by the platform at its own path, the
-     * volume's `mountPath` ('auto'); or as a disk the server formats and mounts
-     * itself ('device').
-     */
-    mount: 'path' | 'auto' | 'device',
     /** 'fixed': sized when it is made (CreateVolumeOptions.sizeGb, within minGb-maxGb); 'elastic': it grows as it fills. */
     size: 'fixed' | 'elastic',
     /** The smallest it is made, where it is sized (GB). */
@@ -345,21 +325,21 @@ export type CapabilityDescriptor = { readonly [K in CapabilityName]?: Readonly<C
 /** The interface each capability name stands for, on a platform's types. */
 export interface CapabilityInterfaces<T extends PlatformTypes = PlatformTypes> {
     compute: ICompute<T>;
-    power: IPower;
-    restart: IRestart;
-    logs: ILogs;
-    sshKeys: ISSHKeys;
+    power: IPower<T>;
+    restart: IRestart<T>;
+    logs: ILogs<T>;
+    sshKeys: ISSHKeys<T>;
     images: IImages<T>;
     imageCopy: IImageCopy<T>;
     imageImport: IImageImport<T>;
     volumes: IVolumes<T>;
-    volumeAttach: IVolumeAttach;
+    volumeAttach: IVolumeAttach<T>;
     serverless: IServerless<T>;
 }
 
 /** The methods each capability adds: a provider declaring it has them all, one not declaring it has none. */
 export const CAPABILITY_METHODS = Object.freeze({
-    compute: ['listOffers', 'createServer', 'getServer', 'listServers', 'deleteServer', 'waitForServer', 'waitUntilRunning', 'deleteServerAndWait', 'getServerCost'],
+    compute: ['listOffers', 'createServer', 'getServer', 'listServers', 'deleteServer', 'waitForServer', 'waitUntilRunning', 'getServerCost'],
     power: ['stopServer', 'startServer'],
     restart: ['restartServer'],
     logs: ['getServerLogs'],
@@ -378,7 +358,7 @@ type UnionToIntersection<U> = (U extends unknown ? (x: U) => void : never) exten
  * Every interface a descriptor declares, as one type: what a provider class
  * `implements`, so that declaring a capability without its methods does not compile.
  *
- *     const CAPABILITIES = { compute: {...}, power: {...} } as const satisfies CapabilityDescriptor;
+ *     const CAPABILITIES = { compute: {...}, sshKeys: {...}, power: {...} } as const satisfies CapabilityDescriptor;
  *     class Acme extends BaseProvider<AcmeTypes> implements ProviderCapabilities<AcmeTypes, typeof CAPABILITIES> { ... }
  */
 export type ProviderCapabilities<T extends PlatformTypes, D extends CapabilityDescriptor> =

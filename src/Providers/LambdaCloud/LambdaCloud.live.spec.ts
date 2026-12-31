@@ -2,7 +2,7 @@
 // GPU instance (billed while it exists; Lambda has no stop), takes it through
 // the lifecycle in src/testing/lifecycle.ts and deletes it, verified. Runs only
 // when asked, with the key in .env.test:
-//   ASAP_VPS_LIVE=lambda npm run test:live
+//   npm run test:live -- lambda LambdaCloud
 
 import { describeGpuLifecycle, liveLifecycle } from '../../testing/lifecycle';
 

@@ -3,28 +3,21 @@
 // status words and its billing. Pure functions of the raw records, typed by LambdaTypes.
 
 import { COUNTRY_TYPES, MACHINE_TYPES } from '../../constants';
-import type { EnumTranslations } from '../../Core/BaseProvider';
+import type { EnumsOf } from '../../Core/BaseProvider';
 import { canonicalGpu, gpuName, placed, regionTable, sshKeyFingerprint } from '../../Core/utils';
 import { LAMBDA_REGIONS } from './places';
-import type { Billing, InitializedSSHKeyData, Offer, RefusableOption, Server, ServerStatus, Volume } from '../../types';
-import type { LambdaFilesystem, LambdaInstance, LambdaInstanceStatus, LambdaInstanceTypes, LambdaRegionName, LambdaSSHKeyData } from './types';
+import type { Billing, Offer, Server, ServerStatus, SSHKey, Volume } from '../../types';
+import type { LambdaFilesystem, LambdaInstance, LambdaInstanceStatus, LambdaInstanceTypes, LambdaRegionName, LambdaSSHKeyData, LambdaTypes } from './types';
 
-export const LAMBDA_ID = 'lambda';
+export const LAMBDA_ID = 'lambda' as const;
 /** Whom Lambda's images log in as: a sudoer, not root. */
 export const LAMBDA_SSH_USER = 'ubuntu';
-
-/**
- * The createServer options Lambda cannot honor: a container's (env, command,
- * ports, a registry login, a disk of its own) and a disk size (fixed by the
- * instance type). Left out of its CreateServerOptions, refused at run time.
- */
-export const LAMBDA_REFUSED = ['env', 'command', 'ports', 'registryAuth', 'volume', 'diskGb'] as const satisfies readonly RefusableOption[];
 
 /**
  * The library's enums by Lambda's names, its image families (the newest image
  * of each is booted): plain Ubuntu, and with `cuda` Lambda Stack, its image
  * with the NVIDIA driver, CUDA and the frameworks. It has none of Ubuntu
- * 20.04 (GET /api/v1/images, 2026-10-11). The regions are its regions'
+ * 20.04 or 26.04 (GET /api/v1/images, 2026-10-11). The regions are its regions'
  * (LAMBDA_REGIONS): each by its own, and a city, state or country by its first
  * region there (US_WASHINGTON_DC: us-east-2).
  */
@@ -38,7 +31,7 @@ export const LAMBDA_ENUMS = Object.freeze({
         [MACHINE_TYPES.UBUNTU_24]: 'lambda-stack-24-04',
         [MACHINE_TYPES.UBUNTU_22]: 'lambda-stack-22-04',
     },
-} as const satisfies EnumTranslations);
+} as const satisfies EnumsOf<LambdaTypes>);
 
 /** Countries as Lambda's region descriptions name them ('Virginia, USA', 'India'), by their ISO code. */
 const COUNTRY_NAMES = Object.freeze({
@@ -75,7 +68,7 @@ export const INSTANCE_STATUS: Readonly<Record<LambdaInstanceStatus, ServerStatus
 export const LAMBDA_BILLING: Billing = Object.freeze({ incrementSeconds: 60, minimumSeconds: 0 });
 
 /** An instance type (with the regions that have capacity for it now) as an offer. */
-export function toOffer(t: LambdaInstanceTypes[string]): Offer<LambdaInstanceTypes[string], LambdaRegionName> {
+export function toOffer(t: LambdaInstanceTypes[string]): Offer<LambdaTypes> {
     const it = t.instance_type;
     const canon = canonicalGpu(it.gpu_description) ?? canonicalGpu(it.name);
     const vram = /(\d+)\s*GB/i.exec(it.gpu_description)?.[1];
@@ -97,7 +90,7 @@ export function toOffer(t: LambdaInstanceTypes[string]): Offer<LambdaInstanceTyp
     };
 }
 
-export function toServer(i: LambdaInstance): Server<LambdaInstance, LambdaRegionName> {
+export function toServer(i: LambdaInstance): Server<LambdaTypes> {
     const it = i.instance_type as LambdaInstance['instance_type'] | undefined;
     return {
         provider: LAMBDA_ID,
@@ -119,12 +112,13 @@ export function toServer(i: LambdaInstance): Server<LambdaInstance, LambdaRegion
         billingStartedAt: i.first_healthy ? Date.parse(i.first_healthy) || undefined : undefined,
         billing: LAMBDA_BILLING,
         ...(i.file_system_mounts?.length ? { mounts: i.file_system_mounts.map((m) => ({ volumeId: m.file_system_id, path: m.mount_point })) } : {}),
+        tags: (i.tags ?? []).map(({ key, value }) => (value ? `${key}=${value}` : key)),
         raw: i,
     };
 }
 
 /** A filesystem as a volume: it grows as it fills (no size), and one in use (mounted) cannot be deleted. */
-export function toVolume(f: LambdaFilesystem): Volume<LambdaFilesystem, LambdaRegionName> {
+export function toVolume(f: LambdaFilesystem): Volume<LambdaTypes> {
     return {
         provider: LAMBDA_ID,
         id: f.id,
@@ -139,12 +133,12 @@ export function toVolume(f: LambdaFilesystem): Volume<LambdaFilesystem, LambdaRe
     };
 }
 
-export function toSSHKey(k: LambdaSSHKeyData): InitializedSSHKeyData {
+export function toSSHKey(k: LambdaSSHKeyData): SSHKey<LambdaTypes> {
     let fingerprint = '';
     try {
         fingerprint = sshKeyFingerprint(k.public_key);
     } catch {
         // A key this parser does not read keeps no fingerprint.
     }
-    return { id: k.id, name: k.name, publicKey: k.public_key, fingerprint };
+    return { provider: LAMBDA_ID, id: k.id, name: k.name, publicKey: k.public_key, fingerprint };
 }

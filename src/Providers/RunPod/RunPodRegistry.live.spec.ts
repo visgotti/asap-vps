@@ -6,7 +6,7 @@
 // second pod), running, and deleted. Costs a few cents (CPU pods). Runs only
 // when asked, with the RunPod key and the Scaleway key and Project in .env.test
 // (or ~/.config/asap-vps/credentials.env):
-//   ASAP_VPS_LIVE=runpod npx jest --config jest.live.config.js RunPodRegistry.live
+//   npm run test:live -- runpod RunPodRegistry
 // The pods, RunPod's stored login and the registry (key, policy, application,
 // namespace) are named after the run and deleted at the end, verified; the
 // watchdog (src/testing/live.ts) deletes the pods if the run dies.
@@ -17,7 +17,7 @@ import { liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, st
 import { makePrivateRegistry, PrivateRegistry, sweepPrivateRegistries } from '../../testing/privateRegistry';
 import type { Server } from '../../types';
 import { RunPod } from './RunPod';
-import type { RunPodPod, RunPodRegistry } from './types';
+import type { RunPodRegistry, RunPodTypes } from './types';
 
 const requested = liveRequested('runpod');
 const { freeOnly } = liveOptions();
@@ -25,7 +25,7 @@ const paid = freeOnly ? it.skip : it;
 const WAIT = { intervalMs: 5000, timeoutMs: 15 * 60_000 };
 
 (requested ? describe : describe.skip)(`RunPod registryAuth: a pod from a private image, against the live APIs${
-    requested ? '' : ' (set ASAP_VPS_LIVE=runpod to run it: it rents real CPU pods and makes a registry)'}`, () => {
+    requested ? '' : ' (npm run test:live -- runpod runs it: it rents real CPU pods and makes a registry)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     let p: RunPod;
@@ -38,10 +38,10 @@ const WAIT = { intervalMs: 5000, timeoutMs: 15 * 60_000 };
         .filter((r) => registry && r.name.startsWith(`asap-vps:${registry.pullAuth.username}@${registry.pullAuth.server}:`));
 
     /** A CPU pod of the cheapest flavor in stock that RunPod has a machine for. */
-    const cpuPod = async (name: string, command: string[]): Promise<Server<RunPodPod>> => {
+    const cpuPod = async (name: string, command: string[]): Promise<Server<RunPodTypes>> => {
         for (const offer of (await p.listOffers({ kind: 'cpu' })).slice(0, 6)) {
             try {
-                return await p.createServer({ name, offer, image: registry!.image, registryAuth: registry!.pullAuth, command });
+                return await p.createServer({ name, offer, container: { image: registry!.image, registryAuth: registry!.pullAuth, command } });
             } catch (e) {
                 if (!(e instanceof CapacityError)) throw e;
             }
@@ -102,7 +102,7 @@ const WAIT = { intervalMs: 5000, timeoutMs: 15 * 60_000 };
         const second = await cpuPod(`${runName}-b`, ['sh', '-c', 'sleep 3600']);
         expect(second.raw.registry).toBe(stored.id);
         expect(await storedLogins()).toHaveLength(1);
-        expect(await p.deleteServerAndWait(first.id, WAIT)).toBe(true);
-        expect(await p.deleteServerAndWait(second.id, WAIT)).toBe(true);
+        await p.deleteServer(first.id, WAIT);
+        await p.deleteServer(second.id, WAIT);
     }, 30 * 60_000);
 });

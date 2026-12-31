@@ -8,59 +8,37 @@
 // booted from carried, and only root (or sudo) is uid 0.
 
 import { createPublicKey } from 'crypto';
-import type { NodeSSH } from 'node-ssh';
 import { requireCapability, supports } from '../capabilities';
-import { SSHService } from '../Core/SSHService';
 import { sshKeyFingerprint, toOpenSSHPublicKey } from '../Core/utils';
 import type { FakeApi } from '../testing/fakes/util';
 import { describeGpuLifecycle, fakeLifecycle, USER_DATA_FILE } from '../testing/lifecycle';
 import { RUN_PREFIX } from '../testing/live';
+import { Answer, Dialed, fakeSSH } from '../testing/ssh';
 import { CONTRACT_SUBJECTS } from '../testing/subjects';
-import type { SSHConnectOptions } from '../types';
 
 /** The fake behind the lifecycle's provider (the last one made with the right key). */
 let current: FakeApi | undefined;
 
-function mockShell(o: SSHConnectOptions): NodeSSH {
-    /** The server at the address, as of now: asked at each command, so a reboot shows. */
-    const machine = () => current?.machine?.(o.host, o.port);
-    const answer = (cmd: string): { stdout: string, code: number } => {
-        if (cmd.includes('os-release')) return { stdout: 'NAME="Ubuntu"\nVERSION_ID="22.04"', code: 0 };
-        if (cmd.includes('nvidia-smi')) return { stdout: 'GPU 0: NVIDIA RTX 4000 Ada Generation (UUID: GPU-0f1e2d3c)', code: 0 };
-        if (cmd.includes(USER_DATA_FILE)) {
-            const file = machine()?.files[USER_DATA_FILE];
-            return file !== undefined ? { stdout: file, code: 0 } : { stdout: '', code: 1 };
-        }
-        if (cmd.includes('id -u')) return { stdout: o.username === 'root' || cmd.startsWith('sudo -n ') ? '0' : '1000', code: 0 };
-        if (cmd.includes('boot_id')) {
-            const m = machine();
-            return m ? { stdout: m.bootId, code: 0 } : { stdout: '', code: 255 };
-        }
-        return { stdout: '', code: 0 };
-    };
-    return {
-        execCommand: jest.fn(async (cmd: string) => {
-            const a = answer(cmd);
-            return { stdout: a.stdout, stderr: a.code ? `${cmd}: failed` : '', code: a.code };
-        }),
-        dispose: jest.fn(),
-    } as unknown as NodeSSH;
+/** A command, as the server at the address answers it now (a reboot shows); one that asks for what it has not fails, without a word. */
+function answer(cmd: string, to: Dialed): Answer {
+    const machine = current?.machine?.(to.host, to.port);
+    if (cmd.includes('nvidia-smi')) return { stdout: 'GPU 0: NVIDIA RTX 4000 Ada Generation (UUID: GPU-0f1e2d3c)' };
+    if (cmd.includes(USER_DATA_FILE)) return { stdout: machine?.files[USER_DATA_FILE], code: machine?.files[USER_DATA_FILE] === undefined ? 1 : 0 };
+    if (cmd.includes('id -u')) return { stdout: to.username === 'root' || cmd.startsWith('sudo -n ') ? '0' : '1000' };
+    if (cmd.includes('boot_id')) return { stdout: machine?.bootId, code: machine ? 0 : 255 };
+    return {};
 }
 
 /** A login, as sshd answers it: no server at the address refuses the connection; a key the server does not authorize is refused. */
-function connect(o: SSHConnectOptions): NodeSSH {
-    if (current?.machine) {
-        const m = current.machine(o.host, o.port);
-        if (!m) throw new Error(`connect ECONNREFUSED ${o.host}:${o.port ?? 22}`);
-        const key = o.privateKey ? sshKeyFingerprint(toOpenSSHPublicKey(createPublicKey(o.privateKey))) : undefined;
-        if (!key || !m.keys.some((k) => sshKeyFingerprint(k) === key)) throw new Error('All configured authentication methods failed');
-    }
-    return mockShell(o);
+function login(to: Dialed): void {
+    if (!current?.machine) return;
+    const machine = current.machine(to.host, to.port);
+    if (!machine) throw new Error(`connect ECONNREFUSED ${to.host}:${to.port}`);
+    const key = sshKeyFingerprint(toOpenSSHPublicKey(createPublicKey(to.privateKey)));
+    if (!machine.keys.some((k) => sshKeyFingerprint(k) === key)) throw new Error('All configured authentication methods failed');
 }
 
-beforeAll(() => {
-    jest.spyOn(SSHService, 'connect').mockImplementation((async (o: SSHConnectOptions) => connect(o)) as never);
-});
+beforeAll(() => void fakeSSH({ login, answer }));
 /** Each lifecycle's provider, as its run left it: the last one it made (the one before is only asked what it can do). */
 const ran = new Map<string, ReturnType<(typeof CONTRACT_SUBJECTS)[number]['make']>['provider']>();
 
@@ -98,7 +76,7 @@ describe('the image copy\'s fallback region, asked for where no other region has
             const { provider } = subject.make();
             const p = requireCapability(requireCapability(requireCapability(provider, 'imageCopy'), 'images'), 'power');
             const [offer] = await p.listOffers({ kind: 'cpu' });
-            const s = await p.createServer({ name: 'copy-fallback', offer, ...(await subject.extra(provider)) });
+            const s = await p.createServer({ name: 'copy-fallback', offer });
             await p.waitUntilRunning(s.id, fast);
             await p.stopServer(s.id);
             const image = await p.createImage(s.id, { name: 'copy-fallback', ...fast });

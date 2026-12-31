@@ -14,14 +14,14 @@
 // ssh.proxy / ssh.direct (direct only with 22/tcp); stored registry logins
 // (/v2/registries: write-only credentials, a pod's `registry` must name one);
 // network volumes (/v2/network-volumes) that a pod mounts in their data center
-// (`mounts.network`, at most one, never with `mounts.persistent`). Errors are
+// (`mounts.network`, at most four, never with `mounts.persistent`). Errors are
 // application/problem+json {title, status, detail, errors?}: a body with a field
 // the schema lacks, or a value breaking its type or pattern, is a 422 whose
 // reasons are in errors[]; a create that cannot be placed is a 400 with only a
 // human-readable detail.
 
 import { RUNPOD_DATA_CENTERS } from '../../Providers/RunPod/places';
-import { echoed, fakeBootId, FakeApi, json, readRequest, scriptKeys, startsSshd } from './util';
+import { echoed, fakeBootId, FakeApi, json, readRequest, scriptKeys, startsSshd, userDataFiles } from './util';
 
 /** What the fake records of a GPU type in one data center: its stock in each context (absent: none there), its hosts' CUDA. */
 type GpuStock = {
@@ -158,7 +158,7 @@ export function fakeRunPod(o: {
         { source: 'system', line: 'start container' },
         ...(String(pod.cmd ?? '').includes('nvidia-smi') && pod.gpu
             ? Array.from({ length: pod.gpu.count ?? 1 }, (_, i) => ({ source: 'container' as const, line: `GPU ${i}: ${pod.gpu.id} (UUID: GPU-0f1e2d3${i})` })) : []),
-        ...echoed(pod.cmd, pod.env).map((line) => ({ source: 'container' as const, line })),
+        ...echoed(pod.cmd, pod.env, userDataFiles(pod.entrypoint)).map((line) => ({ source: 'container' as const, line })),
     ];
     /** The data centers the catalog knows: where a network volume can be made. */
     // RunPod's data centers (its reference data), and any one the GPU stock names besides.
@@ -209,6 +209,22 @@ export function fakeRunPod(o: {
         };
     };
 
+    /** What RunPod says to the network volumes a pod in data center `dc` names: at most four, each there, each at a path; undefined when it takes them. */
+    const refusedMounts = (mounts: any, dc: string): Response | undefined => {
+        const network = mounts?.network;
+        if (network === undefined) return undefined;
+        if (!Array.isArray(network) || network.length > 4) return invalid(['$.mounts.network: maxItems 4']);
+        if (network.some((m: any) => !m?.volumeId || !m?.path)) return invalid(['$.mounts.network[0]: missing property \'volumeId\' or \'path\'']);
+        if (network.length && mounts.persistent) return problem(400, 'mounts.persistent and mounts.network are mutually exclusive');
+        for (const { volumeId } of network) {
+            const v = state.volumes.get(volumeId);
+            if (!v) return problem(400, `network volume ${volumeId} not found`);
+            // A network volume is mounted only by a pod in its own data center.
+            if (v.dataCenter !== dc) return problem(400, `network volume ${v.id} is in ${v.dataCenter}, not ${dc}: the pod must be in the volume's data center`);
+        }
+        return undefined;
+    };
+
     /** A CPU pod: a flavor at a power-of-two vCPU count in its range, in a data center with stock of it; container disk and network volumes only. */
     const createCpuPod = (body: any): Response => {
         if (!body.name) return invalid(['$: missing property \'name\'']);
@@ -221,10 +237,8 @@ export function fakeRunPod(o: {
         const inStock = Object.entries(c.stock).filter(([, [availability, ...counts]]) => availability !== 'NONE' && counts.includes(n)).map(([id]) => id);
         const dc = (body.dataCenterIds?.length ? body.dataCenterIds : inStock).find((id: string) => inStock.includes(id));
         if (!dc) return problem(400, 'There are no longer any instances available with the requested specifications. Please refresh and try again.');
-        const network = body.mounts?.network?.[0];
-        const mounted = network ? state.volumes.get(network.volumeId) : undefined;
-        if (network && !mounted) return problem(400, `network volume ${network.volumeId} not found`);
-        if (mounted && mounted.dataCenter !== dc) return problem(400, `network volume ${mounted.id} is in ${mounted.dataCenter}, not ${dc}: the pod must be in the volume's data center`);
+        const refusal = refusedMounts(body.mounts, dc);
+        if (refusal) return refusal;
         const id = `pod_${state.nextId++}`;
         const rate = c.price.securePerVcpu * n;
         const pod: any = { id, name: body.name, status: 'PROVISIONING', image: body.image, env: body.env ?? {}, ports: body.ports ?? [], cmd: body.cmd,
@@ -403,12 +417,6 @@ export function fakeRunPod(o: {
             if (body.cpu) return createCpuPod(body);
             if (!body?.name || !body.gpu?.id) return invalid(['$: missing property \'name\' or \'gpu\'']);
             if (!body.image) return problem(400, 'image is required unless templateId is set');
-            const network = body.mounts?.network;
-            if (network !== undefined && (!Array.isArray(network) || network.length > 1)) return invalid(['$.mounts.network: maxItems 1']);
-            if (network?.some((m: any) => !m?.volumeId || !m?.path)) return invalid(['$.mounts.network[0]: missing property \'volumeId\' or \'path\'']);
-            if (network?.length && body.mounts?.persistent) return problem(400, 'mounts.persistent and mounts.network are mutually exclusive');
-            const mounted = network?.length ? state.volumes.get(network[0].volumeId) : undefined;
-            if (network?.length && !mounted) return problem(400, `network volume ${network[0].volumeId} not found`);
             if (body.registry !== undefined && !state.registries.has(body.registry)) return problem(400, `container registry auth ${body.registry} not found`);
             const g = state.gpus.find((x) => x.id === body.gpu.id);
             if (!g) return problem(400, `invalid GPU type id "${body.gpu.id}"`);
@@ -420,8 +428,8 @@ export function fakeRunPod(o: {
             const inStock = g.dataCenters.filter((d) => ![undefined, 'NONE'].includes(stockIn(d, cloud, count)) && (!minCuda || cudaAtLeast(d.cuda, minCuda)));
             const dc = (body.dataCenterIds?.length ? body.dataCenterIds : inStock.map((d) => d.id)).map((id: string) => inStock.find((d) => d.id === id)).find(Boolean);
             if (!dc) return problem(400, 'There are no longer any instances available with the requested specifications. Please refresh and try again.');
-            // A network volume is mounted only by a pod in its own data center.
-            if (mounted && mounted.dataCenter !== dc.id) return problem(400, `network volume ${mounted.id} is in ${mounted.dataCenter}, not ${dc.id}: the pod must be in the volume's data center`);
+            const refusal = refusedMounts(body.mounts, dc.id);
+            if (refusal) return refusal;
             // Once a machine is found, a pod without a container disk is refused, whatever the spec says (observed 2026-10-01).
             if (body.disk === undefined && !body.templateId) return problem(400, 'You must either provide a template id or pod configuration parameters');
             const id = `pod_${state.nextId++}`;
@@ -559,7 +567,7 @@ export function fakeRunPod(o: {
             });
             const start = pod?.entrypoint?.[0] === 'sh' && pod.entrypoint[1] === '-c' ? pod.entrypoint[2] : undefined;
             if (!pod || !startsSshd(start)) return undefined;
-            return { bootId: fakeBootId(pod.id, pod.boots ?? 1), files: {}, keys: scriptKeys(start, 'root') ?? [] };
+            return { bootId: fakeBootId(pod.id, pod.boots ?? 1), files: userDataFiles(start), keys: scriptKeys(start, 'root') ?? [] };
         },
     };
     return api;

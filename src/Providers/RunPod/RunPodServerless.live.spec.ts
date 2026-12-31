@@ -7,7 +7,7 @@
 // endpoint (IDLE, now and then INITIALIZING) for 15 minutes after its last
 // request (probed live 2026-10-06), so deleteEndpoint is what stops it. A
 // worker bills per second while it runs: a few minutes of a CPU worker. Runs only when asked:
-//   ASAP_VPS_LIVE=runpod npx jest --config jest.live.config.js RunPodServerless.live
+//   npm run test:live -- runpod RunPodServerless
 
 import { liveKey } from '../../testing/containerOnVm';
 import { describeServerlessLive } from '../../testing/serverlessLive';

@@ -3,7 +3,7 @@
 // running a small public image, listed as a CPU server and not as a GPU one,
 // priced, and deleted, verified. Runs only when asked, with the key in
 // .env.test (or ~/.config/asap-vps/credentials.env):
-//   ASAP_VPS_LIVE=runpod npx jest --config jest.live.config.js RunPodCpu.live
+//   npm run test:live -- runpod RunPodCpu
 // What the run creates is named after it and deleted at the end; the watchdog
 // (src/testing/live.ts) deletes it if the run dies.
 
@@ -12,7 +12,7 @@ import { AuthError, CapacityError } from '../../errors';
 import { liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, startWatchdog, sweepLeftovers, teardown } from '../../testing/live';
 import type { Server } from '../../types';
 import { RunPod } from './RunPod';
-import type { RunPodPod } from './types';
+import type { RunPodTypes } from './types';
 
 const requested = liveRequested('runpod');
 const { freeOnly } = liveOptions();
@@ -20,13 +20,13 @@ const paid = freeOnly ? it.skip : it;
 const WAIT = { intervalMs: 5000, timeoutMs: 15 * 60_000 };
 
 (requested ? describe : describe.skip)(`RunPod CPU pods: the cheapest CPU flavor, rented and deleted, against the live API${
-    requested ? '' : ' (set ASAP_VPS_LIVE=runpod to run it: it rents a real CPU pod)'}`, () => {
+    requested ? '' : ' (npm run test:live -- runpod runs it: it rents a real CPU pod)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     let p: RunPod;
     let watchdog: { doneFile: string } | undefined;
     let refused = false;
-    let pod: Server<RunPodPod>;
+    let pod: Server<RunPodTypes>;
 
     beforeAll(async () => {
         loadCredentials();
@@ -71,7 +71,7 @@ const WAIT = { intervalMs: 5000, timeoutMs: 15 * 60_000 };
         if (!offers.length) throw new Error('no CPU flavor is in stock right now');
         for (const offer of offers.slice(0, 5)) {
             try {
-                pod = await p.createServer({ name: runName, offer, image: 'busybox:1.36', command: ['sh', '-c', `echo asap-vps-cpu=${runName}; sleep 3600`] });
+                pod = await p.createServer({ name: runName, offer, container: { image: 'busybox:1.36', command: ['sh', '-c', `echo asap-vps-cpu=${runName}; sleep 3600`] } });
                 break;
             } catch (e) {
                 if (!(e instanceof CapacityError)) throw e;
@@ -90,7 +90,7 @@ const WAIT = { intervalMs: 5000, timeoutMs: 15 * 60_000 };
         expect(logs).toContain(`asap-vps-cpu=${runName}`);
         expect((await p.listServers({ kind: 'cpu' })).map((s) => s.id)).toContain(pod.id);
         expect((await p.listServers({ kind: 'gpu' })).map((s) => s.id)).not.toContain(pod.id);
-        expect(await p.deleteServerAndWait(pod.id, WAIT)).toBe(true);
+        await p.deleteServer(pod.id, WAIT);
         expect(await p.getServer(pod.id)).toBeNull();
     }, 20 * 60_000);
 });

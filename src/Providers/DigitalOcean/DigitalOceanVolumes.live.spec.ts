@@ -1,28 +1,27 @@
 // DigitalOcean's Block Storage volumes against the live API, on the cheapest
 // plain droplet (one at a time: the account's droplet limit is near full): a
 // volume made with createVolume (formatted ext4; $0.10/GiB-month: 1 GiB is
-// a fraction of a cent an hour), mounted by DigitalOcean at /mnt/<name> (each
-// dash an underscore: its mountPath) on a droplet created with it (CreateServerOptions.mounts), a file written to it;
+// a fraction of a cent an hour), mounted at /mnt/<name> (each dash an underscore:
+// its mountPath) on a droplet created with it (CreateServerOptions.mounts), a file written to it;
 // detached from the droplet and attached again while it runs (volumeAttach),
 // the file still there; kept when the droplet is deleted, and mounted by a
-// second droplet, which reads the file. Runs only when asked, with the key in
+// second droplet at a path asked for, where it reads the file. Runs only when asked, with the key in
 // .env.test (or ~/.config/asap-vps/credentials.env):
-//   ASAP_VPS_LIVE=digitalocean-cpu npx jest --config jest.live.config.js DigitalOceanVolumes.live
+//   npm run test:live -- digitalocean-cpu DigitalOceanVolumes
 // What the run creates is named after it and deleted at the end (the volume
 // after the droplets, so none holds it); the watchdog (src/testing/live.ts)
 // deletes it if the run dies.
 
 import { writeFileSync } from 'fs';
 import { ProvisionResult, ServerProvisioner } from '../../Core/ServerProvisioner';
-import { RunCommandStep } from '../../Core/steps';
 import { AuthError } from '../../errors';
 import {
-    deleteRunKeys, deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, sshRun, startWatchdog, sweepLeftovers, teardown,
+    deleteRunKeys, deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runAll, runMatcher, sshRun, startWatchdog, sweepLeftovers, teardown,
     trackSSHKeys, trackVolumes,
 } from '../../testing/live';
-import type { Offer, Server, Volume } from '../../types';
+import type { Offer, Volume } from '../../types';
 import { DigitalOcean } from './DigitalOcean';
-import type { DigitalOceanDropletData, DigitalOceanRegionName, DigitalOceanSizeData, DigitalOceanVolumeData } from './types';
+import type { DigitalOceanRegionName, DigitalOceanTypes, DigitalOceanVolumeData } from './types';
 
 const requested = liveRequested('digitalocean-cpu');
 const { freeOnly, maxPricePerHour } = liveOptions();
@@ -31,7 +30,7 @@ const WAIT = { intervalMs: 5000, timeoutMs: 15 * 60_000 };
 const SSH_RETRY = { maxRetries: 30, retryTimeout: 10_000 };
 
 (requested ? describe : describe.skip)(`DigitalOcean volumes: a Block Storage volume mounted, detached and attached again, kept, and mounted by another droplet, against the live API${
-    requested ? '' : ' (set ASAP_VPS_LIVE=digitalocean-cpu to run it: it creates a real volume and droplets)'}`, () => {
+    requested ? '' : ' (npm run test:live -- digitalocean-cpu runs it: it creates a real volume and droplets)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     let p: DigitalOcean;
@@ -39,25 +38,27 @@ const SSH_RETRY = { maxRetries: 30, retryTimeout: 10_000 };
     let refused = false;
     let volumeIds = new Set<string>();
     let keyIds = new Set<string>();
-    let offer: Offer<DigitalOceanSizeData, DigitalOceanRegionName>;
+    let offer: Offer<DigitalOceanTypes>;
     let region: DigitalOceanRegionName;
-    let vol: Volume<DigitalOceanVolumeData, DigitalOceanRegionName>;
-    let first: ProvisionResult<Server<DigitalOceanDropletData, DigitalOceanRegionName>>;
-    /** Where DigitalOcean mounts the volume (its mountPath). */
-    const at = () => vol.mountPath!;
+    let vol: Volume<DigitalOceanTypes, DigitalOceanVolumeData>;
+    let first: ProvisionResult<DigitalOceanTypes>;
+    /** Where a droplet mounts the volume unless its mount says otherwise. */
+    const at = () => vol.mountPath;
+    /** Where the second droplet is asked to mount it. */
+    const ELSEWHERE = '/data/models';
     /**
-     * Until cloud-init is done and the volume is mounted (DigitalOcean mounts it on the first boot):
-     * its filesystem type, or a failure on stderr (a RunCommandStep fails a command that writes there).
+     * Until cloud-init is done and the volume is mounted at `path`: its
+     * filesystem type, or a failure that says what is there instead.
      */
-    const mounted = () => `cloud-init status --wait >/dev/null 2>&1 || true; for i in $(seq 1 60); do findmnt -n ${at()} >/dev/null && break; sleep 2; done; `
-        + `findmnt -n -o FSTYPE ${at()} || { echo "nothing is mounted at ${at()}: $(ls /mnt)" >&2; exit 1; }`;
-    const provision = (name: string, commands: string[]) => new ServerProvisioner(p).provision({
-        serverOptions: { name, offer, region, mounts: [{ volume: vol }] },
+    const mounted = (path: string) => `cloud-init status --wait >/dev/null 2>&1 || true; for i in $(seq 1 60); do findmnt -n ${path} >/dev/null && break; sleep 2; done; `
+        + `findmnt -n -o FSTYPE ${path} || { echo "nothing is mounted at ${path}: $(tail -5 /var/log/cloud-init-output.log)" >&2; exit 1; }`;
+    const provision = (name: string, commands: string[], path?: string) => new ServerProvisioner(p).provision({
+        serverOptions: { name, offer, region, mounts: [{ volume: vol, ...(path ? { path } : {}) }] },
         sshKeyName: name,
         wait: WAIT,
         sshRetry: SSH_RETRY,
-    }, (pipeline) => void pipeline.addStep(new RunCommandStep(commands, 'volume'))) as Promise<ProvisionResult<Server<DigitalOceanDropletData, DigitalOceanRegionName>>>;
-    const output = (r: ProvisionResult) => r.setupResults.map((x) => `${x.output ?? ''}${x.message ?? ''}`).join('\n');
+    }, (pipeline) => void pipeline.addStep('volume', runAll(commands)));
+    const output = (r: ProvisionResult) => r.setupResults.map((x) => x.output ?? '').join('\n');
 
     beforeAll(async () => {
         loadCredentials();
@@ -108,8 +109,8 @@ const SSH_RETRY = { maxRetries: 30, retryTimeout: 10_000 };
     }, 5 * 60_000);
 
     paid('a droplet created with it has it mounted at its mountPath (ext4), and writes to it', async () => {
-        first = await provision(`${runName}-a`, [mounted(), `echo asap-vps-wrote=${runName} > ${at()}/marker && cat ${at()}/marker`]);
-        expect(first.server.mounts).toEqual([{ volumeId: vol.id }]);
+        first = await provision(`${runName}-a`, [mounted(at()), `echo asap-vps-wrote=${runName} > ${at()}/marker && cat ${at()}/marker`]);
+        expect(first.server.mounts).toEqual([{ volumeId: vol.id, path: at() }]);
         expect(output(first)).toContain('ext4');
         expect(output(first)).toContain(`asap-vps-wrote=${runName}`);
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'attached', serverIds: [first.server.id] });
@@ -124,19 +125,20 @@ const SSH_RETRY = { maxRetries: 30, retryTimeout: 10_000 };
         await p.attachVolume(vol.id, first.server.id, WAIT);
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'attached', serverIds: [first.server.id] });
         // Attached to a droplet that runs, its device shows up by name; mounted by hand unless the
-        // droplet's own udev rule (written at the create) has mounted it again already.
+        // droplet has mounted it again by itself (what its first boot set up for the mount).
         const device = `/dev/disk/by-id/scsi-0DO_Volume_${vol.name}`;
         expect(await sshRun(first.server, key, `for i in $(seq 1 30); do test -e ${device} && break; sleep 2; done; sleep 3; `
             + `findmnt -n ${at()} >/dev/null && echo remounted-by-droplet || mount ${device} ${at()}; cat ${at()}/marker`))
             .toContain(`asap-vps-wrote=${runName}`);
     }, 20 * 60_000);
 
-    paid('the droplet goes; the volume stays, and a second droplet created with it reads the file', async () => {
-        expect(await p.deleteServerAndWait(first.server.id, WAIT)).toBe(true);
+    paid('the droplet goes; the volume stays, and a second droplet created with it mounts it at the path asked for, and reads the file', async () => {
+        await p.deleteServer(first.server.id, WAIT);
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'available', serverIds: [] });
-        const second = await provision(`${runName}-b`, [mounted(), `cat ${at()}/marker`]);
+        const second = await provision(`${runName}-b`, [mounted(ELSEWHERE), `cat ${ELSEWHERE}/marker`], ELSEWHERE);
+        expect(second.server.mounts).toEqual([{ volumeId: vol.id, path: ELSEWHERE }]);
         expect(output(second)).toContain(`asap-vps-wrote=${runName}`);
-        expect(await p.deleteServerAndWait(second.server.id, WAIT)).toBe(true);
+        await p.deleteServer(second.server.id, WAIT);
         await p.deleteVolume(vol.id);
         expect(await p.getVolume(vol.id)).toBeNull();
         await expect(p.deleteVolume(vol.id)).resolves.toBeUndefined();

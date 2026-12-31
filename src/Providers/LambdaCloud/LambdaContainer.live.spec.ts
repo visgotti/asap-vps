@@ -4,7 +4,7 @@
 // through, the image pulled with a pull-only login, run, rebooted, deleted).
 // Some 20 minutes of the GPU. Runs only when asked, with the Lambda key and the
 // Scaleway key and Project (the registry's account) in .env.test:
-//   ASAP_VPS_LIVE=lambda ASAP_VPS_LIVE_MAX_PRICE=1.5 npx jest --config jest.live.config.js LambdaContainer.live
+//   npm run test:live -- lambda LambdaContainer --max-price 1.5
 
 import { describeContainerOnVm, liveKey } from '../../testing/containerOnVm';
 import { liveOptions } from '../../testing/live';

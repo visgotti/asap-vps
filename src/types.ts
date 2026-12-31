@@ -1,27 +1,18 @@
-import { COMPUTE_KINDS, COUNTRY_TYPES, CUDA_TYPES, GPU_VENDORS, MACHINE_TYPES, PLATFORM, PlatformFamily, REGION_TYPES } from "./constants";
-import type { NodeSSH } from 'node-ssh';
+import { COMPUTE_KINDS, COUNTRY_TYPES, CUDA_TYPES, GPU_VENDORS, MACHINE_TYPES, REGION_TYPES } from "./constants";
+import type { RemoteMachine, RunResult } from './Core/RemoteMachine';
 import type { Sleep } from './Core/utils/async';
 import type { GpuName } from './Core/utils/gpus';
 import type { FetchImpl } from './Core/utils/http';
 
 // ── SSH ──────────────────────────────────────────────────────────────────
 
-export type SSHOptions = { username?: string, privateKey?: string, publicKey?: string, password?: string };
-
-export type SSHKeyData = {
+/** A key pair (createSSHKeyPair): its OpenSSH public key line, and its private key in PEM. */
+export type SSHKeyPair = {
     publicKey: string,
     privateKey: string,
 }
 
-export type SSHData<T extends (true | false)> = SSHKeyData & {
-    id?: string | number,
-    isEncrypted?: T,
-    username?: string,
-}
-export type EncryptedSSHData = SSHData<true>
-export type UnencryptedSSHData = SSHData<false>
-
-/** How often SSHService.connect tries before it gives up, and how long it waits between tries (ms). */
+/** How often RemoteMachine.connect tries before it gives up, and how long it waits between tries (ms). */
 export type SSHRetryOptions = { maxRetries: number, retryTimeout: number };
 
 /** Where a server's sshd listens, and as whom to log in: what RemoteMachine.connect reads from a server. A container's is its host's address and the port mapped to its 22. */
@@ -32,74 +23,49 @@ export type SSHEndpoint = {
     username: string,
 }
 
-/** SSHService.connect's options: a server's `ssh` endpoint spreads straight in. */
-export type SSHConnectOptions = {
-    host: string,
-    /** Default 22. */
-    port?: number,
-    /** Default 'root'. */
-    username?: string,
-    privateKey: string,
-    /** Decrypts `privateKey` when it is stored encrypted (SSHService.initKeys with an encryptionKey). */
-    decryptionKey?: string,
-    /** Default 10 tries, 5 s apart. */
-    retry?: SSHRetryOptions,
-}
-
-/**
- * An SSH key registered with a provider's account, its `id` as the provider
- * gives it. `fingerprint` is OpenSSH's `SHA256:...` form; for a key in a format
- * asap-vps does not read, the provider's own fingerprint, or ''.
- */
-export type InitializedSSHKeyData = { id: number | string, publicKey: string, name: string, fingerprint: string }
-
 // ── setup over SSH (SetupPipeline, ServerProvisioner) ────────────────────
 
-/** A server's addresses, as a setup step sees them. */
-export type CreatedServerData = {
-    ip: string,
-    id: number | string,
-    ipv6?: string,
-    privateIp?: string
-};
-
+/** One port of configureFirewall's: opened, unless `allow` is false. */
 export type FirewallRule = {
     port: number,
-    protocol: 'tcp' | 'udp',
+    /** Default 'tcp'. */
+    protocol?: 'tcp' | 'udp',
+    /** false: a port to close that was open (default true). */
     allow?: boolean,
 }
 
-export type SSLCertificateConfig = {
-    certContent: string,
-    keyContent: string,
-    certPath?: string,
-    keyPath?: string,
+/** installCertificate's: the PEM texts, and the files they go in ('/etc/ssl/example.com/cert.pem'). */
+export type TLSCertificate = {
+    /** The certificate, with the chain that comes with it. */
+    cert: string,
+    key: string,
+    certPath: string,
+    keyPath: string,
 }
 
+/**
+ * One step of a SetupPipeline: anything done to the machine. It fails by
+ * throwing, as every method of the machine does when a command does not exit
+ * 0. What it returns is its result's `output`: a text, or a command's result,
+ * of which it is what the command wrote (`(m) => m.sudo('nvidia-smi -L')`).
+ */
+export type SetupStep = (machine: RemoteMachine) => Promise<string | RunResult | void>;
+
+/** What a step came to. */
 export type SetupStepResult = {
     step: string,
     success: boolean,
-    message?: string,
+    /** What the step returned. */
     output?: string,
-}
-
-export interface ISetupStep {
-    readonly name: string;
-    execute(ssh: NodeSSH, context: SetupContext): Promise<SetupStepResult>;
-}
-
-export type SetupContext = {
-    platform: PLATFORM,
-    platformFamily: PlatformFamily,
-    ip: string,
-    serverData?: CreatedServerData,
-    [key: string]: unknown,
+    /** Why it failed: for a command that did not exit 0 a RemoteCommandError, with all it wrote. */
+    error?: Error,
 }
 
 export type SetupPipelineOptions = {
+    /** Skip the steps after one that failed (default true). */
     stopOnFailure?: boolean,
+    onStepStart?: (step: string) => void,
     onStepComplete?: (result: SetupStepResult) => void,
-    onStepStart?: (stepName: string) => void,
 }
 
 // ── providers ────────────────────────────────────────────────────────────
@@ -115,81 +81,68 @@ export type ProviderParams = {
     sleep?: Sleep,
 }
 
-/** @deprecated The name ProviderParams had before providers were capability-based. */
-export type InitializerParams = ProviderParams;
-
 /**
- * One platform's own records, as its API sends and takes them: what the
- * normalized records of its provider carry as `raw`, what its create options'
- * `providerOptions` adds to, and which of the library's options it takes. Each
- * provider names its platform's (DigitalOceanTypes, RunPodTypes, ...), so
- * `server.raw` is a droplet on DigitalOcean and a pod on RunPod, with no cast,
- * and an editor offers each provider's createServer only the options it
- * honors; code that works across providers uses the default, where every
- * record is `unknown` and every option is offered.
+ * One platform, as types: its own records, the part it has of what the
+ * library names, and the options that are its alone. Each provider has one
+ * (DigitalOceanTypes, RunPodTypes, ...), and every record and option type
+ * below takes it, so on DigitalOcean `server.raw` is a droplet, `region`
+ * offers its datacenters and `image` its Ubuntus, with no cast. Code written
+ * for any provider leaves it out: every record's `raw` is then `unknown`,
+ * every name of the library's is offered, and a provider refuses at run time
+ * (NotSupportedError) one it does not have.
  */
 export interface PlatformTypes {
-    /** A server as the platform reports it (a droplet, a pod, an instance). */
+    /** Its provider's `id`, which its records carry as `provider`. */
+    id: string;
+
+    // Its records, as its API sends them: what the library's carry as `raw`; `never` for what it does not have.
+    /** A server (a droplet, a pod, an instance). */
     server: unknown;
     /** What one offer is made from (a size, a GPU type, a marketplace ask). */
     offer: unknown;
-    /** An image of the account's own; `never` where the platform has none. */
+    /** An image of the account's own. */
     image: unknown;
-    /** A volume of the account's own (a network volume, a filesystem, a block volume); `never` where the platform has none. */
+    /** A volume of the account's own (a network volume, a filesystem, a block volume). */
     volume: unknown;
-    /** The body of the platform's create request: what `providerOptions` adds fields to. */
-    createBody: object;
-    /** The body of its volume create: what CreateVolumeOptions.providerOptions adds fields to. */
-    volumeBody: object;
-    /** The body of its image import (IImageImport): what ImportImageOptions.providerOptions adds fields to; `never` where it has none. */
-    imageImportBody: object;
-    /** A serverless endpoint as the platform reports it (IServerless); `never` where it has none. */
+    /** A serverless endpoint. */
     endpoint: unknown;
-    /** What one serverless offer is made from (a GPU pool's type, a CPU flavor, a container size). */
+    /** What one serverless offer is made from (a GPU type of a pool, a CPU flavor, a container size). */
     endpointOffer: unknown;
-    /** The body of its endpoint create: what CreateEndpointOptions.providerOptions adds fields to. */
-    endpointBody: object;
-    /**
-     * The createServer options it cannot honor (RefusableOption names): left out
-     * of its CreateServerOptions, and refused at run time when passed anyway.
-     * The default refuses none.
-     */
-    refused: unknown;
-    /** What its createVolume takes for a size: VolumeSize where a volume is sized when it is made, `{}` where it grows as it fills. */
-    volumeSize: Partial<VolumeSize>;
-    /** What its createVolume takes to pick a kind: VolumeKind where it makes block devices and shared filesystems both, `{}` where it makes one kind. */
-    volumeKind: Partial<VolumeKind>;
-    /** What a mount takes besides the volume: MountPath where the platform mounts at a path of your choosing, `{}` where it picks the place. */
-    mount: MountPath;
-    /**
-     * Its pick of the library's regions: the REGION_TYPES members it has a
-     * place for, which are the ones its translation table (EnumTranslations.regions)
-     * turns into its own names, and the only ones its `region` options take:
-     * a member it has not is a compile error. `never` where it has none. The
-     * default is every member: code typed for any provider (ICompute) takes
-     * them all, and a provider refuses at run time (NotSupportedError) one it
-     * does not have.
-     */
+
+    // Its pick of what the library names: a member it does not have is a compile error in its options.
+    /** The REGION_TYPES members it has a place for (EnumTranslations.regions), which its `region` options take; `never` where it has none. */
     region: REGION_TYPES;
     /**
-     * Its own names for its places: what its records say (an offer's
-     * `regions`, a server's `region`), and what its `region` options take
-     * besides its pick of the library's. A list where its places are known
-     * (Scaleway's zones), else a pattern of them (DigitalOcean's `tor1`,
-     * RunPod's `US-TX-3`): never one a name of the library's matches, so a
-     * library region it has not cannot pass for one of its own (the suite
-     * holds every provider to that). Any string by default.
+     * Its own names for its places: what its records say (an offer's `regions`,
+     * a server's `region`), and what its `region` options take besides. A list
+     * where its places are known (Scaleway's zones), else a pattern of them
+     * (Vast's `machine:18060`): never one a name of the library's matches.
      */
     regionName: string;
-    /**
-     * Its pick of the library's countries: the COUNTRY_TYPES members it has
-     * places in, as its reference data has them (its places.ts). Every one by
-     * default, and on a marketplace (Vast), whose machines can be anywhere. It
-     * says where a platform is; a query's `countries` is a question, and takes
-     * any country on every platform.
-     */
+    /** The COUNTRY_TYPES members it has places in. A query's `countries` is a question, and takes any country on every platform. */
     country: COUNTRY_TYPES;
+    /** The MACHINE_TYPES members a server of its boots (EnumTranslations.machines). */
+    machine: MACHINE_TYPES;
+    /** The ones it has with CUDA (`image: { os, cuda }`): its GPU images. */
+    cudaMachine: MACHINE_TYPES;
+
+    // What is its alone.
+    /** The createServer options it cannot do without (Lambda's launch takes an SSH key); `never` where a name and an offer are enough. */
+    needs: unknown;
+    /** The body of its server create, which createServer's `providerOptions` adds fields to. */
+    serverBody: object;
+    /** The body of its image import, which importImage's adds to. */
+    importBody: object;
+    /** What its createVolume takes besides a name and a region: the size it makes them in, the kinds it makes, fields of its own request. */
+    volumeOptions: VolumeOptions;
+    /** What its createEndpoint takes besides what every platform's does: an idle time, fields of its own request. */
+    endpointOptions: EndpointOptions;
+    /** The fields of a ContainerSpec its endpoints cannot honor (Scaleway's: a registry login, a CUDA version). */
+    endpointLacks: unknown;
 }
+
+/** A record, or its `id`: every call that names one takes either. A record of another provider's is refused. */
+export type Ref<R extends { id: string }> = R | string;
 
 /** A member of one of the library's enums, or the string it stands for: `REGION_TYPES.FRANCE_PARIS` or `'france_paris'`. */
 type Named<E extends string> = E | `${E}`;
@@ -212,7 +165,6 @@ type OwnRegionName<T extends PlatformTypes> = string extends T['regionName'] ? A
 
 /** Any string, which an editor still offers the library's names beside (plain `string` would swallow them; this must stay its own alias). */
 type AnyString = string & {};
-
 
 // ── compute: offers, servers, images ─────────────────────────────────────
 // The shapes every compute provider (ICompute) maps its platform's API onto,
@@ -260,15 +212,16 @@ export type CostEstimate = {
 
 /**
  * Something you can rent: a machine type (its GPUs, if any), its price, and
- * where it can be created now. `TRegion`: the platform's own names for its
- * places (PlatformTypes.regionName), which its `region` options take back.
+ * where it can be created now. createServer takes it, or its `id`. A serverless
+ * offer (IServerless) is what each worker runs on, and `raw` what that is made from.
  */
-export type Offer<TRaw = unknown, TRegion extends string = string> = {
+export type Offer<T extends PlatformTypes = PlatformTypes, TRaw = T['offer']> = {
     /** The provider's `id`. */
-    provider: string,
+    provider: T['id'],
     /**
-     * The provider's key for it: a size slug, GPU type id, marketplace ask id or
-     * instance type. createServer takes the whole offer (or this id).
+     * The provider's key for it: a size slug, an instance type, a marketplace
+     * ask, a GPU type and how many of it ('2x NVIDIA RTX A5000'). All of what is
+     * rented is in it: its GPU count, an interruptible offer's bid.
      */
     id: string,
     /** Canonical GPU model name (Core/utils/gpus.ts): 'L4', 'RTX 4000 Ada', 'H100'; '' for a machine without GPUs. */
@@ -283,13 +236,19 @@ export type Offer<TRaw = unknown, TRegion extends string = string> = {
     pricePerHour: number,
     /** How a server of this offer is billed by time. */
     billing?: Billing,
-    /** Where it can be created right now, by the provider's own names for its places (what `region` takes); [] = no stock anywhere. */
-    regions: TRegion[],
+    /**
+     * Where it can be created right now, by the provider's own names for its
+     * places, the first being where createServer puts it unless told; [] = no
+     * stock anywhere. What every `region` option takes, a volume's too: one made
+     * in `regions[0]` is where the offer's server can mount it.
+     */
+    regions: T['regionName'][],
     /** `regions`, each with the country it is in where the provider says: what OfferQuery.countries narrows by, the same on every provider. */
-    locations?: Array<Location<TRegion>>,
+    locations?: Array<Location<T['regionName']>>,
     interruptible?: boolean,
     vcpus?: number,
     memoryGb?: number,
+    /** The disk that comes with it; undefined where a disk is sized by the create (CreateServerOptions.diskGb). */
     diskGb?: number,
     /**
      * The newest CUDA version, as 'major.minor', that the host's driver runs,
@@ -319,6 +278,10 @@ export type OfferQuery = {
     /** Exactly this many GPUs. */
     gpuCount?: number,
     maxPricePerHour?: number,
+    /** At least this many vCPUs. An offer that does not say how many it has (a RunPod GPU type) is left out. */
+    minVcpus?: number,
+    /** At least this much memory, in GB. An offer that does not say is left out. */
+    minMemoryGb?: number,
     /**
      * Only offers with stock in one of these countries, their `regions`
      * narrowed to the ones there: the same on every provider, whatever it
@@ -376,10 +339,9 @@ export type ServerPort = {
     protocol: PortProtocol | (string & {}),
 };
 
-/** A server; its addresses are named as in CreatedServerData, its place by the platform's own name for it (`TRegion`). */
-export type Server<TRaw = unknown, TRegion extends string = string> = {
+export type Server<T extends PlatformTypes = PlatformTypes> = {
     /** The provider's `id`. */
-    provider: string,
+    provider: T['id'],
     id: string,
     name: string,
     status: ServerStatus,
@@ -389,7 +351,8 @@ export type Server<TRaw = unknown, TRegion extends string = string> = {
     /** Canonical GPU model name; undefined for a server without GPUs. */
     gpu?: string,
     gpuCount?: number,
-    region?: TRegion,
+    /** Where it is, by the platform's own name: a volume made there is one it could have mounted. */
+    region?: T['regionName'],
     /** The country `region` is in, where the provider says: one ISO 3166-1 gives a code (COUNTRY_TYPES). */
     country?: Named<COUNTRY_TYPES>,
     ip?: string,
@@ -412,145 +375,128 @@ export type Server<TRaw = unknown, TRegion extends string = string> = {
     billingStartedAt?: number,
     /** How its time is billed. */
     billing?: Billing,
-    /** Its sshd, once it has one: `SSHService.connect({ ...server.ssh, privateKey })`. */
+    /** Its sshd, once it has one: RemoteMachine.connect(server, { privateKey }) logs in there. */
     ssh?: SSHEndpoint,
     /** The volumes mounted on it (CreateServerOptions.mounts), where the platform reports them. */
     mounts?: ServerMount[],
+    /** The tags it was created with (CreateServerOptions.tags). */
+    tags: string[],
     /** Epoch ms. */
     createdAt?: number,
     /** The platform's own record. */
-    raw: TRaw,
+    raw: T['server'],
 };
 
 /** A volume a server has mounted: its id, and where the server sees it when the platform says. */
 export type ServerMount = { volumeId: string, path?: string };
 
-/** What every platform's createServer takes: what to rent, where, and what it boots. */
-export type CreateServerBase<T extends PlatformTypes = PlatformTypes> = {
-    name: string,
+/**
+ * What a server may be given besides its name and what to rent: the same on
+ * every provider, and meaning the same there, whether the platform does it or
+ * the library (each option says where the difference shows). What a provider
+ * cannot do for the server asked for is refused before anything is rented.
+ */
+export type ServerChoices<T extends PlatformTypes = PlatformTypes> = {
     /**
-     * What to rent: an offer from this provider's listOffers(), whose region, GPU
-     * count and (interruptible) bid come with it; or an offer's `id`.
-     */
-    offer: Offer<any> | string,
-    /**
-     * A region / data center from the offer's `regions`, or a REGION_TYPES
-     * member the provider maps onto one of its own (RegionChoice). Default: the
-     * offer's first region with stock (an id string carries none: VM providers
-     * then need this).
+     * Where: one of the offer's `regions`, or a REGION_TYPES member the provider
+     * has (RegionChoice). Default: where its volumes and its image are, else the
+     * offer's first region with stock.
      */
     region?: RegionChoice<T>,
     /**
-     * GPUs per server. Default: the offer's own count. Only a provider whose offers
-     * let the count vary (RunPod) takes another; elsewhere it must equal the offer's.
+     * What it boots: a MACHINE_TYPES member (that Ubuntu), `{ os, cuda }` (that
+     * Ubuntu, for a machine that runs CUDA software: ImageSpec), an image of the
+     * account's (listImages), or `{ id }`, the platform's own name for one (a
+     * slug, a label; on a container platform a registry reference). Default: on
+     * a VM the provider's GPU image for a GPU and Ubuntu 24.04 otherwise, in a
+     * container Ubuntu 24.04, kept up.
      */
-    gpuCount?: number,
+    image?: ImageChoice<T>,
     /**
-     * What it boots, by the library's names, the same on every provider: a
-     * MACHINE_TYPES member (that Ubuntu), or `{ os, cuda }` (that Ubuntu, for
-     * a machine that runs CUDA software: ImageSpec). Or by a name of the
-     * platform's own. VM: an OS image slug or id, or an image of the account's
-     * (listImages); default: the provider's image for the offer, its GPU image
-     * for a GPU, plain Ubuntu otherwise. Container: a registry reference.
-     */
-    image?: ImageChoice,
-    /**
-     * Container: place the server only on a host whose driver runs at least
-     * this CUDA version ('major.minor'); default: the version its image is
-     * asked for by (`image: { os, cuda }`). An offer that stands for many
-     * machines (RunPod's GPU types) is placed by it; an offer that is one
-     * machine (Vast) is checked before it is rented (CapacityError when below).
-     * A VM runs its image's driver: nothing to place by, so VM providers ignore it.
-     */
-    minCudaVersion?: string,
-};
-
-/**
- * The createServer options some platforms cannot honor. A platform's own
- * CreateServerOptions leave out the ones it refuses (PlatformTypes.refused),
- * so an editor never offers them, and its createServer refuses them at run time.
- */
-export type CreateServerExtras<T extends PlatformTypes = PlatformTypes> = {
-    /**
-     * Keys registered with the provider (listSSHKeys / addSSHKey) that log in to
-     * the server, by id (or name, fingerprint or public key); one the account
-     * does not hold is refused. The same on every provider: each key named logs
-     * in at the endpoint the running server reports (`ssh`), as RemoteMachine
-     * does. On a VM the platform installs them; in a container the library
-     * starts an SSH server ahead of its command, which an image of the caller's
-     * own must therefore name (`command`). Where the account's other keys log in
-     * besides, `capabilities.sshKeys.atCreate` says so ('account').
-     */
-    sshKeyIds?: Array<string | number>,
-    /** VM: cloud-init user data, plain text. */
-    userData?: string,
-    /** Container: environment variables. */
-    env?: Record<string, string>,
-    /**
-     * Container: the command (Docker CMD); the image's ENTRYPOINT is kept. With
-     * `sshKeyIds` on a container platform it is the whole command line: the SSH
-     * server's start takes the entrypoint's place and then runs the command.
-     */
-    command?: string[],
-    /** Container: ports to expose, as '<port>/<tcp|udp|http>' (a bare port is tcp; 'http' is a proxied port on RunPod, plain TCP elsewhere), 1-65535. */
-    ports?: string[],
-    /** Container: the login for the private registry `image` is pulled from. */
-    registryAuth?: RegistryAuth,
-    /**
-     * A container to run, on any provider: a container platform runs it as the
-     * server (as `image`, `env`, `command`, `ports` and `registryAuth` do, which
-     * it stands for: one or the other); a VM runs it with Docker, from cloud-init
-     * at its first boot, as `asap-vps` (`docker logs asap-vps`), on its OS image
-     * (`image`), its GPUs passed through.
+     * A container to run: the server itself on a container platform (then there
+     * is no `image` under it to choose), and on a VM one that Docker runs, from
+     * the first boot on, as `asap-vps` (`docker logs asap-vps`), its GPUs passed
+     * through.
      */
     container?: ContainerSpec,
+    /**
+     * The keys that log in to it, at the endpoint it reports once it runs
+     * (`server.ssh`: RemoteMachine.connect): keys of the account, each as
+     * listSSHKeys gives it, or by its id, name, fingerprint or public key. One
+     * the account does not hold is refused (addSSHKey adds one). A container is
+     * given an SSH server by the library, started before its command, which a
+     * container of your own image must therefore name. Where the account's
+     * other keys log in besides, `capabilities.sshKeys.scope` says 'account'.
+     */
+    sshKeys?: Array<Ref<SSHKey<T>>>,
+    /**
+     * A script run once, as root, at the server's first start: with a `#!` line,
+     * by what that names. On a VM cloud-init runs it, which reads its other
+     * formats too (`#cloud-config`); in a container, which has no cloud-init,
+     * the library does, before the container's command (which a container of
+     * your own image must therefore name), and again wherever a stop wiped the
+     * disk it did its work on (`capabilities.power.disk` 'wiped').
+     */
+    userData?: string,
+    /** The disk it has at the least, in GB: made that size where the platform sizes a server's disk, and what the offer must have where its disk is fixed (`offer.diskGb`; CapacityError when it is less). */
     diskGb?: number,
-    /** Container: a disk of its own that survives stopping the server (and goes with it). */
-    volume?: { sizeGb: number, path: string },
     /**
      * Volumes of the account (IVolumes) to mount: each must be in the server's
      * region, and one a block device holds (a volume whose `shared` is false)
      * must not be mounted elsewhere. They outlive the server: deleteServer leaves them.
      */
     mounts?: Array<VolumeMount<T>>,
+    /** Words to find it by (`server.tags`), each as the platform takes one: letters, digits, `-`, `_` and `:` are taken everywhere but on Lambda, which has no `_` and wants a letter first (its `key=value` is taken there alone). */
     tags?: string[],
 };
 
-/** The name of an option some platform cannot honor: what a platform's PlatformTypes.refused lists. */
-export type RefusableOption = keyof CreateServerExtras;
-
-/** The options `T` refuses, as RefusableOption names (none for the default PlatformTypes). */
-type Refused<T extends PlatformTypes> = Extract<T['refused'], RefusableOption>;
+/** The choices `T` cannot do without (PlatformTypes.needs); none for the default. */
+type Needed<T extends PlatformTypes> = Extract<T['needs'], keyof ServerChoices>;
 
 /**
- * What createServer takes on a platform: what every platform takes, the options
- * this one honors (one it refuses is not in its type), and fields of its own
- * create request (`providerOptions`).
+ * What createServer takes: a name, what to rent, the choices every provider
+ * takes, and fields of the platform's own create request.
  */
-export type CreateServerOptions<T extends PlatformTypes = PlatformTypes> = CreateServerBase<T> & Omit<CreateServerExtras<T>, Refused<T>> & {
+export type CreateServerOptions<T extends PlatformTypes = PlatformTypes> = {
+    name: string,
+    /** What to rent: an offer of this provider's listOffers, or its `id`. */
+    offer: Ref<Offer<T>>,
     /**
      * Fields merged into the platform's create request, as its API names them:
      * typed by the platform's request body (autocompleted per provider), and open
-     * to fields its type does not list yet.
+     * to fields its type does not list yet. What only this provider has goes here.
      */
-    providerOptions?: Partial<T['createBody']> & Record<string, unknown>,
-};
+    providerOptions?: Partial<T['serverBody']> & Record<string, unknown>,
+} & ServerChoices<T> & Required<Pick<ServerChoices<T>, Needed<T>>>;
 
 /**
- * A container to run on a server (CreateServerOptions.container): natively on
- * a container platform (RunPod, Vast), through cloud-init and Docker on a VM
- * (DigitalOcean, Scaleway, Lambda), which boots its OS image (`image`) first.
+ * A container to run on a server (CreateServerOptions.container), or as the
+ * workers of an endpoint (CreateEndpointOptions.container).
  */
 export type ContainerSpec = {
     /** The image: a registry reference, or one Docker Hub has by the library's names (a MACHINE_TYPES member: `ubuntu`; `{ os, cuda }`: `nvidia/cuda`). */
-    image: ImageChoice,
+    image: AnyString | Named<MACHINE_TYPES> | ImageSpec,
     env?: Record<string, string>,
-    /** The command (Docker CMD); the image's ENTRYPOINT is kept. */
+    /**
+     * The command (Docker CMD); the image's ENTRYPOINT is kept, unless the
+     * library starts something first (`sshKeys`, `userData`) on a container
+     * platform: that takes the entrypoint's place and then runs the command,
+     * which is therefore the whole command line there.
+     */
     command?: string[],
-    /** Ports to publish, as '<port>/<tcp|udp|http>' (a bare port is tcp; on a VM, each on the host's own, 'http' as tcp), 1-65535. */
+    /** Ports to publish, as '<port>/<tcp|udp|http>' (a bare port is tcp; 'http' is a proxied port on RunPod, plain TCP elsewhere), 1-65535. */
     ports?: string[],
     /** The login for the image's private registry. */
     registryAuth?: RegistryAuth,
+    /**
+     * The least CUDA version ('major.minor') the driver it runs on must have:
+     * default, the version its image is asked for by (`{ os, cuda }`). On a
+     * container platform it is placed only on a host whose driver runs it. A VM
+     * runs its image's driver, which is as new as the provider keeps it: there is
+     * nothing to place by, and it is not checked. A machine without an NVIDIA GPU
+     * has no such driver: a container that needs one is refused there.
+     */
+    minCudaVersion?: string,
 };
 
 /**
@@ -569,25 +515,25 @@ export type ContainerSpec = {
  * provider's (DigitalOcean's the CUDA toolkit, Lambda's CUDA and the
  * frameworks, Scaleway's Docker with NVIDIA's runtime, CUDA coming in the
  * containers it runs), and so is its driver: the version asked for picks
- * nothing there, and is not checked.
+ * nothing there, and is not checked. Scaleway's GPU types boot nothing but its
+ * GPU images: the Ubuntu asked for there is that one, with `cuda` or without.
  *
  * What no image exists for is refused (NotSupportedError), never sent as it
  * is: a CUDA version NVIDIA does not publish for that Ubuntu, an Ubuntu a
- * provider has no image of, a provider's GPU image on a machine it does not
- * boot. A spec that is not well formed (a typo) is a ProviderError.
+ * provider has no image of. So is `cuda` on a machine without an NVIDIA GPU. A
+ * spec that is not well formed (a typo) is a ProviderError.
  */
-export type ImageSpec = {
-    os: MACHINE_TYPES | `${MACHINE_TYPES}`,
-    cuda?: CUDA_TYPES | `${CUDA_TYPES}`,
-};
+export type ImageSpec<T extends PlatformTypes = PlatformTypes> =
+    | { os: Named<T['machine']>, cuda?: undefined }
+    | { os: Named<T['cudaMachine']>, cuda: Named<CUDA_TYPES> };
 
-/** What an `image` may be: a MACHINE_TYPES member, an ImageSpec, or the platform's own name for one (a slug, an id, a registry reference). */
-export type ImageChoice = string | MACHINE_TYPES | ImageSpec;
+/** What a server's `image` may be: the library's name for one, an image of the account's, or the platform's own name for one. */
+export type ImageChoice<T extends PlatformTypes = PlatformTypes> = Named<T['machine']> | ImageSpec<T> | ServerImage<T> | { id: string };
 
 /** A container as it runs: its image as a registry reference (resolveContainer). */
 export type ResolvedContainer = Omit<ContainerSpec, 'image'> & { image: string };
 
-/** The login for a private container registry, as `docker login` takes it (CreateServerOptions.registryAuth). */
+/** The login for a private container registry, as `docker login` takes it (ContainerSpec.registryAuth). */
 export type RegistryAuth = {
     username: string,
     /** A password or an access token; a token that can only pull is enough. */
@@ -596,36 +542,32 @@ export type RegistryAuth = {
     server?: string,
 };
 
-/** A volume of the account (IVolumes) to mount on a server being created, with what the platform takes besides it. */
+/** A volume of the account (IVolumes) to mount on a server being created. */
 export type VolumeMount<T extends PlatformTypes = PlatformTypes> = {
     /** A volume from listVolumes or createVolume, or its id. */
-    volume: Volume<any> | string,
-} & T['mount'];
-
-/** Where a server sees a volume, on a platform that mounts one at a path of your choosing (`capabilities.volumes.<kind>.mount` 'path'). */
-export type MountPath = {
-    /** An absolute path in the server (default: the platform's own place for it, as the volume's `mountPath` says). */
+    volume: Ref<Volume<T>>,
+    /** Where the server sees it: an absolute path (default: the volume's own `mountPath`). */
     path?: string,
 };
 
 export type ImageStatus = 'pending' | 'available' | 'error' | 'unknown';
 
-/** A bootable image of this account's own: pass its `id` as CreateServerOptions.image. */
-export type ServerImage<TRaw = unknown, TRegion extends string = string> = {
+/** A bootable image of this account's own: createServer boots it as its `image`. */
+export type ServerImage<T extends PlatformTypes = PlatformTypes> = {
     /** The provider's `id`. */
-    provider: string,
+    provider: T['id'],
     id: string,
     name: string,
     status: ImageStatus,
     /** The platform's own status word(s). */
     providerStatus: string,
     /** Where createServer can boot it; [] = anywhere (a global image). */
-    regions: TRegion[],
+    regions: T['regionName'][],
     sizeGb?: number,
     /** Epoch ms. */
     createdAt?: number,
     /** The platform's own record. */
-    raw: TRaw,
+    raw: T['image'],
 };
 
 /** A disk image file's format, as an image import reads it. */
@@ -642,8 +584,22 @@ export type ImportImageOptions<T extends PlatformTypes = PlatformTypes> = {
     /** Where it boots: one region (IImageCopy adds more where the platform has it). */
     region: RegionChoice<T>,
     /** Fields merged into the platform's import request, as its API names them (DigitalOcean: distribution, description, tags). */
-    providerOptions?: Partial<T['imageImportBody']> & Record<string, unknown>,
+    providerOptions?: Partial<T['importBody']> & Record<string, unknown>,
 } & WaitOptions;
+
+// ── SSH keys ─────────────────────────────────────────────────────────────
+
+/** An SSH key registered with a provider's account: what createServer's `sshKeys` names. */
+export type SSHKey<T extends PlatformTypes = PlatformTypes> = {
+    /** The provider's `id`. */
+    provider: T['id'],
+    id: string,
+    name: string,
+    /** Its OpenSSH public key line. */
+    publicKey: string,
+    /** OpenSSH's `SHA256:...`; for a key in a format asap-vps does not read, the provider's own fingerprint, or ''. */
+    fingerprint: string,
+};
 
 // ── serverless ───────────────────────────────────────────────────────────
 
@@ -656,9 +612,9 @@ export type EndpointStatus = 'deploying' | 'ready' | 'deleting' | 'error' | 'unk
  * it is idle) to `maxWorkers`, each billed while it runs. The image serves
  * plain HTTP on `port`: no platform SDK in it.
  */
-export type Endpoint<TRaw = unknown, TRegion extends string = string> = {
+export type Endpoint<T extends PlatformTypes = PlatformTypes> = {
     /** The provider's `id`. */
-    provider: string,
+    provider: T['id'],
     id: string,
     name: string,
     /** Where requests go, `${url}<path>`: requestEndpoint adds the auth it takes. */
@@ -672,7 +628,7 @@ export type Endpoint<TRaw = unknown, TRegion extends string = string> = {
     /** What each worker runs on: an offer of listEndpointOffers. */
     offerId?: string,
     /** Where its workers run, where the platform pins them. */
-    region?: TRegion,
+    region?: T['regionName'],
     minWorkers: number,
     maxWorkers: number,
     /** Seconds an idle worker is kept before it is stopped, where the platform says. */
@@ -682,38 +638,37 @@ export type Endpoint<TRaw = unknown, TRegion extends string = string> = {
     /** Epoch ms. */
     createdAt?: number,
     /** The platform's own record. */
-    raw: TRaw,
+    raw: T['endpoint'],
 };
+
+/** The fields of an endpoint's container `T` cannot honor (PlatformTypes.endpointLacks); none for the default. */
+type EndpointLacks<T extends PlatformTypes> = Extract<T['endpointLacks'], keyof ContainerSpec>;
 
 /** What createEndpoint takes. */
 export type CreateEndpointOptions<T extends PlatformTypes = PlatformTypes> = {
     name: string,
-    /** The image and how it runs: env, command, a registry login where the platform takes one. It serves HTTP on `port`. */
-    container: Omit<ContainerSpec, 'ports'>,
+    /** The image and how it runs, as on a server. It serves HTTP on `port`. */
+    container: Omit<ContainerSpec, 'ports' | EndpointLacks<T>>,
     /** The port it serves HTTP on: given to it as PORT. Default 80. */
     port?: number,
-    /** What each worker runs on: an offer of listEndpointOffers, or its id. Default: the cheapest in stock. */
-    offer?: Offer<T['endpointOffer']> | string,
+    /** What each worker runs on: an offer of listEndpointOffers, or its id. Default: the cheapest in stock, with an NVIDIA GPU where the container needs CUDA. */
+    offer?: Ref<Offer<T, T['endpointOffer']>>,
     /** Where its workers run (a region, a data center), where the platform pins them. */
     region?: RegionChoice<T>,
     /** Workers kept running when idle: default 0, none, and nothing billed. */
     minWorkers?: number,
     /** The most workers at once: default 1. */
     maxWorkers?: number,
+} & T['endpointOptions'] & WaitOptions;
+
+/** What createEndpoint takes where the platform has it (PlatformTypes.endpointOptions). */
+export type EndpointOptions = {
     /** Seconds an idle worker is kept before it is stopped (the platform's default when absent). */
     idleTimeoutSeconds?: number,
-    /**
-     * GPU workers only on hosts whose driver runs at least this CUDA version
-     * ('major.minor'), as CreateServerOptions.minCudaVersion places a server;
-     * default: the version the image is asked for by (`{ os, cuda }`). A
-     * platform whose workers have no GPU refuses it.
-     */
-    minCudaVersion?: string,
     /** Fields merged into the platform's own create request, as its API names them. */
-    providerOptions?: Partial<T['endpointBody']> & Record<string, unknown>,
-} & WaitOptions;
+    providerOptions?: Record<string, unknown>,
+};
 
-/** What requestEndpoint takes besides fetch's own: how long to wait out a cold start. */
 /** What requestEndpoint sends, and how long it waits out a cold start. A redirect is never followed (its answer is returned), so `redirect` is not one of them. */
 export type EndpointRequestInit = Omit<RequestInit, 'redirect'> & WaitOptions;
 
@@ -728,13 +683,13 @@ export type VolumeStatus = 'pending' | 'available' | 'attached' | 'deleting' | '
  * and data stay between servers. A server mounts it when it is created
  * (CreateServerOptions.mounts).
  */
-export type Volume<TRaw = unknown, TRegion extends string = string> = {
+export type Volume<T extends PlatformTypes = PlatformTypes, TRaw = T['volume']> = {
     /** The provider's `id`. */
-    provider: string,
+    provider: T['id'],
     id: string,
     name: string,
-    /** Where it is: only a server in this region (zone, data center) can mount it. */
-    region: TRegion,
+    /** Where it is: only a server in this region (zone, data center, machine) can mount it. */
+    region: T['regionName'],
     /** A filesystem many servers mount at once (true), or a block device one server holds at a time. */
     shared: boolean,
     /** GB; undefined where it grows as it fills (Lambda's filesystems). */
@@ -744,8 +699,8 @@ export type Volume<TRaw = unknown, TRegion extends string = string> = {
     providerStatus: string,
     /** The servers it is attached to, where the platform says. */
     serverIds?: string[],
-    /** Where a server sees it unless its mount says otherwise, where the platform decides that (Lambda: /lambda/nfs/<name>; DigitalOcean: /mnt/<name>). */
-    mountPath?: string,
+    /** Where a server sees it unless its mount says otherwise ('/mnt/<name>', '/workspace'). */
+    mountPath: string,
     /** Epoch ms. */
     createdAt?: number,
     /** The platform's own record. */
@@ -753,29 +708,32 @@ export type Volume<TRaw = unknown, TRegion extends string = string> = {
 };
 
 /**
- * What createVolume takes: a name, where, a size where the platform sizes
- * volumes, fields of the platform's own request, and how long to wait for the
- * volume where the platform makes it in the background (Scaleway).
+ * What createVolume takes: a name, where, what the platform lets a volume be
+ * (VolumeOptions, as far as it has them), and how long to wait for it where
+ * the platform makes it in the background.
  */
 export type CreateVolumeOptions<T extends PlatformTypes = PlatformTypes> = {
     name: string,
-    /** Where the servers that mount it will be: a region of an offer's `regions`, or a REGION_TYPES member the provider maps onto one of its own. */
+    /** Where the servers that mount it will be: a region of an offer's `regions`, or a REGION_TYPES member the provider has. */
     region: RegionChoice<T>,
+} & T['volumeOptions'] & WaitOptions;
+
+/** What a volume may be, where the platform has it (PlatformTypes.volumeOptions; `capabilities.volumes` has each kind's sizes). */
+export type VolumeOptions = {
+    /** Whole GB, within the platform's own bounds (`capabilities.volumes.<kind>` minGb and maxGb). A filesystem that grows as it fills (Lambda's) holds any size: it takes this, and needs none. */
+    sizeGb?: number,
+    /**
+     * true: a filesystem many servers mount at once; false: a block device one
+     * server holds at a time. A kind the platform does not make is refused.
+     * Default: the one it makes; a block device where it makes both.
+     */
+    shared?: boolean,
     /** Fields merged into the platform's volume create request, as its API names them. */
-    providerOptions?: Partial<T['volumeBody']> & Record<string, unknown>,
-} & T['volumeSize'] & T['volumeKind'] & WaitOptions;
-
-/** On a platform that makes both kinds (`capabilities.volumes` has `block` and `shared`): which createVolume makes. */
-export type VolumeKind = {
-    /** A filesystem many servers mount at once; default false, a block device. */
-    shared: boolean,
+    providerOptions?: Record<string, unknown>,
 };
 
-/** A volume's size, on a platform that sizes a volume when it is made (`capabilities.volumes.<kind>.size` 'fixed'). */
-export type VolumeSize = {
-    /** Whole GB, within the platform's own bounds (RunPod 10-4096, DigitalOcean 1-16384). */
-    sizeGb: number,
-};
+/** VolumeOptions' size, on a platform that sizes a volume when it is made. */
+export type VolumeSize = Required<Pick<VolumeOptions, 'sizeGb'>>;
 
 export type WaitOptions = {
     /** Default 15 min. */

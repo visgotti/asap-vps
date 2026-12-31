@@ -4,21 +4,11 @@
 // query Vast's own search can filter. Pure functions of the raw records, typed by VastTypes.
 
 import type { COUNTRY_TYPES } from '../../constants';
-import { asCountry, canonicalGpu, cudaVersion, gpuName, gpuVendor, located, parseSSHPublicKey, sshKeyFingerprint } from '../../Core/utils';
-import type {
-    Billing, InitializedSSHKeyData, Offer, OfferQuery, RefusableOption, Server, ServerImage, ServerMount, ServerStatus, SSHEndpoint, Volume, VolumeStatus,
-} from '../../types';
-import type { VastImage, VastInstance, VastOffer, VastRegionName, VastSnapshotRepository, VastSSHKeyData, VastVolume } from './types';
+import { asCountry, canonicalGpu, cudaVersion, gpuName, gpuVendor, located, parseSSHPublicKey, sshKeyFingerprint, tagsOfEnv } from '../../Core/utils';
+import type { Billing, Offer, OfferQuery, Server, ServerImage, ServerMount, ServerStatus, SSHEndpoint, SSHKey, Volume, VolumeStatus } from '../../types';
+import type { VastInstance, VastOffer, VastRegionName, VastSnapshotRepository, VastSSHKeyData, VastTypes, VastVolume } from './types';
 
-export const VAST_ID = 'vast';
-
-/**
- * The createServer options Vast cannot honor: tags (an instance has none), and
- * a disk of its own that goes with it (`volume`: a Vast volume outlives its
- * instance; mount one with `mounts`). Left out of its CreateServerOptions,
- * refused at run time.
- */
-export const VAST_REFUSED = ['tags', 'volume'] as const satisfies readonly RefusableOption[];
+export const VAST_ID = 'vast' as const;
 
 /** A machine as a region (`machine:<id>`): where a volume is, and the place of an offer finer than its geolocation. */
 export const MACHINE_REGION = 'machine:';
@@ -58,7 +48,7 @@ export const VAST_BILLING: Billing = Object.freeze({ incrementSeconds: 1, minimu
 export const RELAUNCH_GRACE_MS = 10 * 60_000;
 
 /** An ask as an offer; an interruptible one's id carries the bid to send (`<ask>:bid:<price>`). */
-export function toOffer(a: VastOffer, interruptible: boolean): Offer<VastOffer, VastRegionName> {
+export function toOffer(a: VastOffer, interruptible: boolean): Offer<VastTypes> {
     const raw = String(a.gpu_name ?? '').replace(/_/g, ' ');
     const canon = canonicalGpu(raw);
     // Vast reports USABLE memory: within 10% below the model's size is that model's size.
@@ -77,8 +67,8 @@ export function toOffer(a: VastOffer, interruptible: boolean): Offer<VastOffer, 
         // As the search prices it, with 8 GB of disk; a bid offer, its minimum bid alone. The disk rented bills on top (raw.storage_cost).
         pricePerHour: bid ?? Number(a.dph_total),
         billing: VAST_BILLING,
-        // Where it is, and the machine it is (where a volume of it is: `machine:<id>`).
-        ...located<VastRegionName>(a.rentable === false ? [] : [String(a.geolocation ?? 'unknown') as VastRegionName, ...(a.machine_id !== undefined ? [machineRegion(a.machine_id)] : [])], () => countryOf(a.geolocation)),
+        // The machine it is (where a volume its server mounts must be: `machine:<id>`), and where that machine is.
+        ...located<VastRegionName>(a.rentable === false ? [] : [...(a.machine_id !== undefined ? [machineRegion(a.machine_id)] : []), String(a.geolocation ?? 'unknown') as VastRegionName], () => countryOf(a.geolocation)),
         interruptible,
         vcpus: a.cpu_cores_effective,
         memoryGb: a.cpu_ram ? Math.round(a.cpu_ram / 1024) : undefined,
@@ -108,7 +98,7 @@ export function instanceStatus(i: VastInstance, relaunchedAt = 0, now = Date.now
 
 /**
  * Where an instance's sshd is: the public port its own port 22 is mapped to
- * (what a container started with sshKeyIds listens on); else the proxy host
+ * (what a container started with sshKeys listens on); else the proxy host
  * and port Vast assigns, which is where an instance in Vast's own `ssh` launch
  * mode is reached.
  */
@@ -127,14 +117,18 @@ function sshOf(i: VastInstance, ip: string | undefined, ports: Array<{ privatePo
  * rental asks for them. A flag of another shape names none.
  */
 export function askedPorts(i: VastInstance): Array<{ privatePort: number, protocol: string }> {
-    const env: Array<[string, unknown]> = Array.isArray(i.extra_env) ? i.extra_env : Object.entries(i.extra_env ?? {});
-    return env.flatMap(([flag]) => {
+    return envOf(i).flatMap(([flag]) => {
         const m = /^-p\s+(?:\d+:)?(\d+)(?:\/(tcp|udp))?$/.exec(String(flag).trim());
         return m ? [{ privatePort: Number(m[1]), protocol: m[2] ?? 'tcp' }] : [];
     });
 }
 
-export function toServer(i: VastInstance, relaunchedAt?: number): Server<VastInstance, VastRegionName> {
+/** An instance's environment, docker flags among it, as pairs (Vast answers it as pairs, or as an object). */
+function envOf(i: VastInstance): Array<[string, unknown]> {
+    return Array.isArray(i.extra_env) ? i.extra_env : Object.entries(i.extra_env ?? {});
+}
+
+export function toServer(i: VastInstance, relaunchedAt?: number): Server<VastTypes> {
     const status = instanceStatus(i, relaunchedAt);
     const ip = i.public_ipaddr ? String(i.public_ipaddr).trim() : undefined;
     const ports = Object.entries(i.ports ?? {}).flatMap(([key, maps]) => {
@@ -151,11 +145,13 @@ export function toServer(i: VastInstance, relaunchedAt?: number): Server<VastIns
         providerStatus: `${i.actual_status ?? 'none'}/${i.cur_state ?? '?'}${i.status_msg ? `: ${String(i.status_msg).slice(0, 120)}` : ''}`,
         gpu: i.gpu_name ? canonicalGpu(i.gpu_name.replace(/_/g, ' '))?.name ?? i.gpu_name : undefined,
         gpuCount: i.num_gpus ?? undefined,
-        region: (i.geolocation ?? undefined) as VastRegionName | undefined,
+        // Its machine, as its offer's first region says it: where a volume it could have mounted is.
+        region: typeof i.machine_id === 'number' ? machineRegion(i.machine_id) : (i.geolocation ?? undefined) as VastRegionName | undefined,
         ...(countryOf(i.geolocation) ? { country: countryOf(i.geolocation) } : {}),
         ip,
         ...(ports.length ? { ports } : {}),
         ...(mounts.length ? { mounts } : {}),
+        tags: tagsOfEnv(Object.fromEntries(envOf(i))),
         ...(sshOf(i, ip, ports) ? { ssh: sshOf(i, ip, ports) } : {}),
         pricePerHour: i.dph_total ?? undefined,
         // Billed while it runs; a stopped instance bills only its disk. Vast reports the rental's start, not the
@@ -173,9 +169,8 @@ export function toServer(i: VastInstance, relaunchedAt?: number): Server<VastIns
  * (`-v <name>:<path>`).
  */
 export function instanceMounts(i: VastInstance): ServerMount[] {
-    const env: Array<[string, unknown]> = Array.isArray(i.extra_env) ? i.extra_env : Object.entries(i.extra_env ?? {});
     const paths = new Map<string, string>();
-    for (const [flag] of env) {
+    for (const [flag] of envOf(i)) {
         const m = /^-v\s+(\S+?):(\/\S*)$/.exec(String(flag));
         if (m) paths.set(m[1], m[2]);
     }
@@ -187,7 +182,7 @@ export function instanceMounts(i: VastInstance): ServerMount[] {
 }
 
 /** A volume as a volume: its region its machine; attached while an instance mounts it. */
-export function toVolume(v: VastVolume): Volume<VastVolume, VastRegionName> {
+export function toVolume(v: VastVolume): Volume<VastTypes> {
     const serverIds = (v.instances ?? []).map((x) => (typeof x === 'object' ? x?.id : x)).filter((x): x is number => typeof x === 'number').map(String);
     return {
         provider: VAST_ID,
@@ -212,7 +207,7 @@ export const SNAPSHOT_TAG = /^instance_(\d+)_at_/;
 export const IMAGE_TAG = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 
 /** A snapshot, a tag of the snapshot repository, as an image (with its manifest's digest and size, where it was read). It boots anywhere. */
-export function toImage(r: VastSnapshotRepository, tag: string, manifest?: { digest: string, json: { layers?: Array<{ size?: number }> } }): ServerImage<VastImage, VastRegionName> {
+export function toImage(r: VastSnapshotRepository, tag: string, manifest?: { digest: string, json: { layers?: Array<{ size?: number }> } }): ServerImage<VastTypes> {
     const reference = `${r.server}/${r.repository}:${tag}`;
     const size = manifest ? (manifest.json.layers ?? []).reduce((sum, l) => sum + Number(l.size ?? 0), 0) : undefined;
     return {
@@ -228,8 +223,8 @@ export function toImage(r: VastSnapshotRepository, tag: string, manifest?: { dig
     };
 }
 
-/** Vast's numeric id, as Vast gives it; Vast keys have no name, so it rides as the key's comment. */
-export function toSSHKey(k: VastSSHKeyData): InitializedSSHKeyData {
+/** Vast keys have no name: it rides as the key's comment. */
+export function toSSHKey(k: VastSSHKeyData): SSHKey<VastTypes> {
     const line = String(k.key ?? k.public_key ?? '');
     let name = '';
     let fingerprint = '';
@@ -239,7 +234,7 @@ export function toSSHKey(k: VastSSHKeyData): InitializedSSHKeyData {
     } catch {
         // A key this parser does not read keeps no fingerprint.
     }
-    return { id: k.id, name, publicKey: line, fingerprint };
+    return { provider: VAST_ID, id: String(k.id), name, publicKey: line, fingerprint };
 }
 
 /**

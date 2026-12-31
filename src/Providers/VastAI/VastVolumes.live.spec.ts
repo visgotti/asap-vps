@@ -8,7 +8,7 @@
 // can be dead, and the machine can be rented by someone else between the two
 // instances (the run then says so). Runs only when asked, with the key in
 // .env.test (or ~/.config/asap-vps/credentials.env):
-//   ASAP_VPS_LIVE=vast npx jest --config jest.live.config.js VastVolumes.live
+//   npm run test:live -- vast VastVolumes
 // What the run creates is named after it (the volume with underscores: Vast
 // takes no hyphens there) and deleted at the end; the watchdog
 // (src/testing/live.ts) deletes it if the run dies.
@@ -19,7 +19,7 @@ import {
     deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, startWatchdog, sweepLeftovers, teardown, TEST_IMAGE, TEST_IMAGE_CUDA, trackVolumes,
 } from '../../testing/live';
 import type { Offer, Server, Volume } from '../../types';
-import type { VastInstance, VastOffer, VastRegionName, VastVolume } from './types';
+import type { VastTypes } from './types';
 import { VastAI } from './VastAI';
 
 const requested = liveRequested('vast');
@@ -29,7 +29,7 @@ const WAIT = { intervalMs: 10_000, timeoutMs: 15 * 60_000 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 (requested ? describe : describe.skip)(`Vast volumes: a volume on one machine, mounted by two instances in turn, against the live API${
-    requested ? '' : ' (set ASAP_VPS_LIVE=vast to run it: it rents a real volume and GPU machine)'}`, () => {
+    requested ? '' : ' (npm run test:live -- vast runs it: it rents a real volume and GPU machine)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     /** Vast names a volume with letters, digits and underscores only. */
@@ -39,7 +39,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     let watchdog: { doneFile: string } | undefined;
     let refused = false;
     let volumeIds = new Set<string>();
-    let volume: Volume<VastVolume, VastRegionName> | undefined;
+    let volume: Volume<VastTypes> | undefined;
     const need = () => {
         if (!volume) throw new Error('no volume (an earlier step failed)');
         return volume;
@@ -83,24 +83,23 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     paid('createVolume makes a volume on a GPU offer\'s machine; an instance rented there mounts it at /data and writes to it; deleted, it lets go of it', async () => {
         const offers = (await p.listOffers({ maxPricePerHour, minCudaVersion: TEST_IMAGE_CUDA })).slice(0, 8);
         if (!offers.length) throw new Error(`no GPU at or under $${maxPricePerHour}/h runs CUDA ${TEST_IMAGE_CUDA} right now`);
-        let first: Server<VastInstance, VastRegionName> | undefined;
+        let first: Server<VastTypes> | undefined;
         // A machine with no room for a volume, a taken offer, a dead host: the next offer's machine.
         for (const offer of offers) {
             const region = offer.regions.find((r) => r.startsWith('machine:'))!;
-            let vol: Volume<VastVolume, VastRegionName> | undefined;
-            let made: Server<VastInstance, VastRegionName> | undefined;
+            let vol: Volume<VastTypes> | undefined;
+            let made: Server<VastTypes> | undefined;
             try {
                 vol = await p.createVolume({ name: volumeName, region, sizeGb: 2 });
                 made = await p.createServer({
-                    name: `${runName}-a`, offer, image: TEST_IMAGE, minCudaVersion: TEST_IMAGE_CUDA, mounts: [{ volume: vol, path: '/data' }],
-                    command: ['bash', '-c', `echo "${MARK}" > /data/mark && echo "wrote=$(cat /data/mark)"; sleep 3600`],
+                    name: `${runName}-a`, offer, container: { image: TEST_IMAGE, minCudaVersion: TEST_IMAGE_CUDA, command: ['bash', '-c', `echo "${MARK}" > /data/mark && echo "wrote=$(cat /data/mark)"; sleep 3600`] }, mounts: [{ volume: vol, path: '/data' }],
                 });
                 first = await p.waitUntilRunning(made.id, WAIT);
                 volume = vol;
                 break;
             } catch (e) {
                 if (!(e instanceof CapacityError) && !(made && e instanceof ProviderError)) throw e;
-                if (made) expect(await p.deleteServerAndWait(made.id, WAIT)).toBe(true);
+                if (made) await p.deleteServer(made.id, WAIT);
                 if (vol) await p.deleteVolume(vol.id);
             }
         }
@@ -114,26 +113,25 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
         expect(await logShows(first.id, `wrote=${MARK}`)).toContain(`wrote=${MARK}`);
         // An attached volume is not deleted.
         await expect(p.deleteVolume(volume.id)).rejects.toThrow(/attached to instance/);
-        expect(await p.deleteServerAndWait(first.id, WAIT)).toBe(true);
+        await p.deleteServer(first.id, WAIT);
         expect(await p.getVolume(volume.id)).toMatchObject({ status: 'available', serverIds: [] });
     }, 45 * 60_000);
 
     paid('a second instance rented on the same machine mounts it, and reads the file the first wrote', async () => {
         const vol = need();
-        let offers: Offer<VastOffer, VastRegionName>[] = [];
+        let offers: Offer<VastTypes>[] = [];
         for (let i = 0; i < 30 && !offers.length; i++) {
             if (i) await sleep(10_000);
             offers = await p.offersOn(vol.region);
         }
         if (!offers.length) throw new Error(`${vol.region} offers nothing now (someone else rented it meanwhile): its volume waits for it`);
         const b = await p.createServer({
-            name: `${runName}-b`, offer: offers[0], image: TEST_IMAGE, mounts: [{ volume: vol.id }],
-            command: ['bash', '-c', 'echo "read=$(cat /data/mark)"; sleep 3600'],
+            name: `${runName}-b`, offer: offers[0], container: { image: TEST_IMAGE, command: ['bash', '-c', 'echo "read=$(cat /data/mark)"; sleep 3600'] }, mounts: [{ volume: vol.id }],
         });
         const second = await p.waitUntilRunning(b.id, WAIT);
         expect(second.mounts).toEqual([{ volumeId: vol.id, path: '/data' }]);
         expect(await logShows(second.id, `read=${MARK}`)).toContain(`read=${MARK}`);
-        expect(await p.deleteServerAndWait(second.id, WAIT)).toBe(true);
+        await p.deleteServer(second.id, WAIT);
     }, 45 * 60_000);
 
     paid('deleteVolume: gone, no longer listed; deleting it again is no error', async () => {

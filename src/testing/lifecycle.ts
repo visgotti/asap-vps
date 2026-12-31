@@ -8,21 +8,19 @@
 // real API with the keys in .env.test (src/Providers/<Platform>/*.live.spec.ts).
 
 import { writeFileSync } from 'fs';
-import { CAPABILITY_METHODS, CapabilityName, requireCapability, supports } from '../capabilities';
-import { asRoot, ProvisionTarget, ServerProvisioner } from '../Core/ServerProvisioner';
-import { SSHService } from '../Core/SSHService';
-import { RunCommandStep } from '../Core/steps';
+import { CAPABILITY_METHODS, CapabilityName, IPower, ISSHKeys, requireCapability, supports } from '../capabilities';
+import { REGION_TYPES } from '../constants';
+import { ProvisionTarget, ServerProvisioner } from '../Core/ServerProvisioner';
 import { canonicalGpu, compareCudaVersions, sshKeyFingerprint } from '../Core/utils';
 import { AuthError, CapacityError, NotSupportedError, ProviderError, QuotaError } from '../errors';
 import { DigitalOceanApi } from '../Providers/DigitalOcean/api';
 import { providerInfo } from '../Providers/registry';
 import type {
-    CostEstimate, CreateServerOptions, ImageStatus, InitializedSSHKeyData, Offer, OfferQuery, Server, ServerStatus, SetupStepResult, SSHKeyData, SSHRetryOptions,
-    WaitOptions,
+    CostEstimate, CreateServerOptions, ImageStatus, Offer, OfferQuery, Server, ServerStatus, SetupStepResult, SSHKey, SSHKeyPair, SSHRetryOptions, WaitOptions,
 } from '../types';
 import { testPublicKey } from './fakes/util';
 import {
-    ComputeSubject, deleteRunImages, deleteRunKeys, endRun, liveOptions, liveRequested, loadCredentials, newRunName, providerFromEnv, runMatcher, startWatchdog, sweepLeftovers,
+    ComputeSubject, deleteRunImages, deleteRunKeys, endRun, liveOptions, liveRequested, loadCredentials, newRunName, providerFromEnv, runAll, runMatcher, sshRun, startWatchdog, sweepLeftovers,
     teardown, TEST_IMAGE, TEST_IMAGE_CUDA, trackSSHKeys, trackVolumes, deleteRunVolumes,
 } from './live';
 
@@ -75,7 +73,7 @@ export type LifecycleTarget = {
     log(m: string): void,
 };
 
-/** What a VM's cloud-init writes, and where: the shell reads it back, and an image of the disk carries it. */
+/** What the server's userData writes, and where: a VM's shell reads it back, a container's command prints it, and an image of the disk carries it. */
 export const USER_DATA_FILE = '/var/tmp/asap-vps-user-data';
 const USER_DATA_MARK = 'asap-vps-user-data-ok';
 const USER_DATA = `#!/bin/bash\necho ${USER_DATA_MARK} > ${USER_DATA_FILE}\n`;
@@ -93,22 +91,25 @@ const IMAGE_STATUSES: ImageStatus[] = ['pending', 'available', 'error', 'unknown
 
 /**
  * What a container is started with: it prints its GPU (on a host with one), an
- * environment variable, and a boot mark (a fresh UUID each time it runs, so a
- * restart shows a new one), then idles.
+ * environment variable, what the server's userData wrote before it, and a boot
+ * mark (a fresh UUID each time it runs, so a restart shows a new one), then idles.
  */
-function containerOptions(runName: string, cpu: boolean): Partial<CreateServerOptions> {
+function containerOptions(runName: string, cpu: boolean): Pick<CreateServerOptions, 'container' | 'userData'> {
     return {
-        image: TEST_IMAGE,
-        command: ['bash', '-c', `${cpu ? '' : 'nvidia-smi -L; '}echo "asap-vps-env=$ASAP_VPS_CHECK"; BOOT=$(cat /proc/sys/kernel/random/uuid); echo "asap-vps-boot=$BOOT"; sleep 3600`],
-        env: { ASAP_VPS_CHECK: runName },
-        // A host without GPUs has no GPU driver, so no CUDA version to ask of it.
-        ...(cpu ? {} : { minCudaVersion: TEST_IMAGE_CUDA }),
+        container: {
+            image: TEST_IMAGE,
+            command: ['bash', '-c', `${cpu ? '' : 'nvidia-smi -L; '}echo "asap-vps-env=$ASAP_VPS_CHECK"; cat ${USER_DATA_FILE}; BOOT=$(cat /proc/sys/kernel/random/uuid); echo "asap-vps-boot=$BOOT"; sleep 3600`],
+            env: { ASAP_VPS_CHECK: runName },
+            // A host without GPUs has no GPU driver, so no CUDA version to ask of it.
+            ...(cpu ? {} : { minCudaVersion: TEST_IMAGE_CUDA }),
+        },
+        userData: USER_DATA,
     };
 }
 
-/** What that container's log shows: the GPU it got (if it rented one), the environment it was given, and the boot mark of a run. */
+/** What that container's log shows: the GPU it got (if it rented one), the environment it was given, its user data's mark, and the boot mark of a run. */
 function containerLog(runName: string, cpu: boolean): RegExp[] {
-    return [...(cpu ? [] : [/^GPU \d+: /m]), new RegExp(`^asap-vps-env=${runName}$`, 'm'), /^asap-vps-boot=[0-9a-f-]{36}$/m];
+    return [...(cpu ? [] : [/^GPU \d+: /m]), new RegExp(`^asap-vps-env=${runName}$`, 'm'), new RegExp(`^${USER_DATA_MARK}$`, 'm'), /^asap-vps-boot=[0-9a-f-]{36}$/m];
 }
 
 /** The boot marks a container's log shows: one per run of its command. */
@@ -150,7 +151,7 @@ const copyRegionOf = (id: string, prof: { copyRegions?: string[] }) => (from: st
     return to;
 };
 
-/** A provider's fake: every step in milliseconds, nothing rented. The shell (VMs) is the caller's mock of SSHService.connect. */
+/** A provider's fake: every step in milliseconds, nothing rented. The shell (VMs) is the caller's stand-in for the machine's sshd (fakeSSH). */
 export function fakeLifecycle(id: string, make: (apiKey?: string) => ComputeSubject, o: { cpu?: boolean } = {}): LifecycleTarget {
     const fast = { intervalMs: 0, timeoutMs: 5000 };
     const prof = profile(id);
@@ -188,14 +189,14 @@ export function liveLifecycle(id: string, opts: { cpu?: boolean } = {}): Lifecyc
     const o = liveOptions();
     if (requested) {
         loadCredentials();
-        if (!process.env[info.keyEnv]?.trim()) throw new Error(`ASAP_VPS_LIVE asks for ${id}, but ${info.keyEnv} is not set (.env.test or ~/.config/asap-vps/credentials.env)`);
+        if (!process.env[info.env.apiKey]?.trim()) throw new Error(`ASAP_VPS_LIVE asks for ${id}, but ${info.env.apiKey} is not set (.env.test or ~/.config/asap-vps/credentials.env)`);
     }
     const container = info.capabilities.compute?.kind === 'container';
     return {
         id,
         mode: 'live',
-        keyEnv: info.keyEnv,
-        ...(requested ? {} : { skip: `set ASAP_VPS_LIVE=${opts.cpu ? `${id}-cpu` : id} to run it: it rents a real ${opts.cpu ? 'CPU server' : 'GPU'}` }),
+        keyEnv: info.env.apiKey,
+        ...(requested ? {} : { skip: `npm run test:live -- ${opts.cpu ? `${id}-cpu` : id} runs it: it rents a real ${opts.cpu ? 'CPU server' : 'GPU'}` }),
         make: (apiKey) => (apiKey ? info.create(apiKey) : providerFromEnv(id)),
         unknownServerId: prof.unknownServerId,
         unknownImageId: prof.unknownImageId,
@@ -231,7 +232,7 @@ type State = {
     offer?: Offer,
     server?: Server,
     /** VM: the key pair its shell takes. */
-    keys?: SSHKeyData,
+    keys?: SSHKeyPair,
     setup?: SetupStepResult[],
     bootId?: string,
     /** Epoch ms before the server was asked for: no run it bills starts earlier. */
@@ -268,18 +269,7 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
         let watchdog: { doneFile: string } | undefined;
 
         /** One command on the server, as root, through the key it was created with. */
-        const shell = async (server: Server, command: string, retry = t.sshRetry): Promise<string> => {
-            const endpoint = need(server.ssh, `server ${server.id} reports no ssh endpoint`);
-            const keys = need(s.keys, 'no key pair');
-            const ssh = await SSHService.connect({ ...endpoint, privateKey: keys.privateKey, retry });
-            try {
-                const r = await asRoot(ssh, endpoint.username).execCommand(command);
-                if (r.code !== 0) throw new Error(`${command}: exit ${r.code}: ${r.stderr}`);
-                return r.stdout.trim();
-            } finally {
-                ssh.dispose();
-            }
-        };
+        const shell = async (server: Server, command: string, retry = t.sshRetry): Promise<string> => sshRun(server, need(s.keys, 'no key pair').privateKey, command, retry);
 
         /** A VM booted again: its boot id changes (its status alone may read running before the reboot begins). */
         const newBoot = async (server: Server): Promise<string> => {
@@ -328,7 +318,7 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
         };
 
         /** The account's SSH keys, read until `ok` accepts them: a list may lag its writes by seconds (DigitalOcean), a fake's never does. */
-        const keysUntil = async (kp: { listSSHKeys(): Promise<InitializedSSHKeyData[]> }, ok: (keys: InitializedSSHKeyData[]) => boolean, what: string) => {
+        const keysUntil = async (kp: ISSHKeys, ok: (keys: SSHKey[]) => boolean, what: string) => {
             const end = Date.now() + (t.mode === 'live' ? LIST_LAG_MS : 0);
             for (;;) {
                 const keys = await kp.listSSHKeys();
@@ -343,7 +333,7 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
          * startServer throws CapacityError and leaves it stopped, as documented: that is checked (stopped, and billing
          * only its disk), and the start tried again, START_TRIES times in all. A start is never assumed.
          */
-        const startChecked = async (pp: ComputeSubject & { startServer(id: string, o?: WaitOptions): Promise<void> }, id: string, run?: CostEstimate): Promise<number> => {
+        const startChecked = async (pp: ComputeSubject & IPower, id: string, run?: CostEstimate): Promise<number> => {
             for (let attempt = 1; ; attempt++) {
                 const at = Date.now();
                 try {
@@ -475,10 +465,10 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
             const [gpus, cpus] = [await p.listServers({ kind: 'gpu' }), await p.listServers({ kind: 'cpu' })];
             expect(gpus.filter((x) => !hasGpu(x)).map((x) => x.id)).toEqual([]);
             expect(cpus.filter(hasGpu).map((x) => x.id)).toEqual([]);
-            const ids = (xs: Server[]) => new Set(xs.map((x) => String(x.id)));
+            const ids = (xs: Server[]) => new Set(xs.map((x) => x.id));
             const [g, c, still] = [ids(gpus), ids(cpus), ids(await p.listServers())];
-            for (const x of servers.filter((y) => still.has(String(y.id)))) {
-                expect([x.id, g.has(String(x.id)), c.has(String(x.id))]).toEqual([x.id, hasGpu(x), !hasGpu(x)]);
+            for (const x of servers.filter((y) => still.has(y.id))) {
+                expect([x.id, g.has(x.id), c.has(x.id)]).toEqual([x.id, hasGpu(x), !hasGpu(x)]);
             }
             if (supports(p, 'images')) {
                 for (const i of await p.listImages()) {
@@ -491,39 +481,44 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
         if (caps.sshKeys) {
             it('SSH keys: add (the same key again is the same registration), list, delete; the account\'s other keys untouched', async () => {
                 const p = requireCapability(provider(), 'sshKeys');
-                const has = (id: string | number) => (keys: InitializedSSHKeyData[]) => keys.some((k) => String(k.id) === String(id));
+                const has = (id: string) => (keys: SSHKey[]) => keys.some((k) => k.id === id);
                 // A second key of the run's, so the account has another key to leave untouched even when it had none.
                 const other = await p.addSSHKey(testPublicKey(`${runName}-other`), `${runName}-other`);
-                const before = (await keysUntil(p, has(other.id), `${other.id} listed`)).map((k) => String(k.id));
+                const before = (await keysUntil(p, has(other.id), `${other.id} listed`)).map((k) => k.id);
                 const pub = testPublicKey(runName);
                 const key = await p.addSSHKey(pub, runName);
-                expect(key).toMatchObject({ name: runName, fingerprint: sshKeyFingerprint(pub) });
+                expect(key).toMatchObject({ provider: p.id, name: runName, fingerprint: sshKeyFingerprint(pub) });
                 expect(key.publicKey.split(' ').slice(0, 2)).toEqual(pub.split(' ').slice(0, 2));
                 expect((await p.addSSHKey(pub, `${runName}-again`)).id).toBe(key.id);
                 const listed = has(key.id);
                 const during = await keysUntil(p, listed, `${key.id} listed`);
                 expect(during.filter((k) => k.fingerprint === key.fingerprint).map((k) => k.id)).toEqual([key.id]);
-                expect(during.map((k) => String(k.id))).toEqual(expect.arrayContaining(before));
-                expect(await p.deleteSSHKey(key.id)).toBe(true);
+                expect(during.map((k) => k.id)).toEqual(expect.arrayContaining(before));
+                await p.deleteSSHKey(key);
                 // Gone from the list, and none of the account's other keys with it (others may add theirs meanwhile).
                 const after = await keysUntil(p, (keys) => !listed(keys), `${key.id} gone`);
-                expect(after.map((k) => String(k.id))).toEqual(expect.arrayContaining(before));
-                expect(await p.deleteSSHKey(key.id)).toBe(false);
-                expect(await p.deleteSSHKey(other.id)).toBe(true);
+                expect(after.map((k) => k.id)).toEqual(expect.arrayContaining(before));
+                // Again, by its id: gone already is deleted.
+                await expect(p.deleteSSHKey(key.id)).resolves.toBeUndefined();
+                await p.deleteSSHKey(other);
             }, t.timeouts.free);
         }
 
-        it('capabilities say up front what exists: a declared one has every method, any other none; an option it cannot honor is refused before anything is rented', async () => {
-            const unsupported = async (call: () => Promise<unknown>) => expect(call()).rejects.toBeInstanceOf(NotSupportedError);
+        it('capabilities say up front what exists: a declared one has every method, any other none; what it cannot honor is refused before anything is rented', async () => {
+            const unsupported = async (o: Partial<CreateServerOptions>) => expect(p.createServer({ name: runName, offer: 'none', ...o })).rejects.toBeInstanceOf(NotSupportedError);
             const methods = p as unknown as Record<string, unknown>;
             for (const c of Object.keys(CAPABILITY_METHODS) as CapabilityName[]) {
                 for (const m of CAPABILITY_METHODS[c]) expect([c, m, typeof methods[m]]).toEqual([c, m, supports(p, c) ? 'function' : 'undefined']);
             }
-            // Refused by the provider itself, before any request: nothing can be rented by these.
-            if (!caps.compute?.userData) await unsupported(() => p.createServer({ name: runName, offer: 'none', userData: USER_DATA }));
-            if (vm) await unsupported(() => p.createServer({ name: runName, offer: 'none', env: { A: 'b' } }));
-            // A container that keys are to log in to starts an SSH server before its command: an image of the caller's own with none to hand over to is refused.
-            else if (supports(p, 'sshKeys')) await unsupported(() => p.createServer({ name: runName, offer: 'none', image: TEST_IMAGE, sshKeyIds: ['none'] }));
+            // Refused by the provider itself, before any request: nothing can be rented by these. A region of the library's it has none of:
+            await unsupported({ region: t.id === 'scaleway' ? REGION_TYPES.US_NEW_YORK : REGION_TYPES.ITALY_MILAN });
+            if (!vm) {
+                // What the library starts in a container it starts before the command: an image of the caller's own with none to hand over to is refused.
+                await unsupported({ container: { image: TEST_IMAGE }, sshKeys: ['none'] });
+                await unsupported({ container: { image: TEST_IMAGE }, userData: USER_DATA });
+                // A container has no cloud-init to read cloud-config.
+                await unsupported({ userData: '#cloud-config\nruncmd: [true]' });
+            }
         }, t.timeouts.free);
 
         // ── paid: one server, then the delete ──
@@ -546,9 +541,9 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
                             wait: t.wait,
                             sshRetry: t.sshRetry,
                         }, (pipeline) => void pipeline
-                            .addStep(new RunCommandStep([t.cpu ? 'true' : 'nvidia-smi -L'], 'gpu'))
-                            .addStep(new RunCommandStep([`(cloud-init status --wait || true) > /dev/null 2>&1; cat ${USER_DATA_FILE}`], 'user-data'))
-                            .addStep(new RunCommandStep(['id -u', BOOT_ID], 'root')));
+                            .addStep('gpu', (m) => m.sudo(t.cpu ? 'true' : 'nvidia-smi -L'))
+                            .addStep('user-data', (m) => m.sudo(`(cloud-init status --wait || true) > /dev/null 2>&1; cat ${USER_DATA_FILE}`))
+                            .addStep('root', runAll(['id -u', BOOT_ID])));
                         s.server = r.server;
                         s.keys = r.sshKeyData;
                         s.setup = r.setupResults;
@@ -566,11 +561,8 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
                     s.server = undefined;
                     // Nothing runs against a server that did not come up: it goes now, verified, and every later test says an earlier step failed.
                     if (made) {
-                        const gone = await p.deleteServerAndWait(made.id, t.wait).catch((x) => {
-                            t.log(`  delete of ${made?.id} failed: ${(x as Error).message}`);
-                            return false;
-                        });
-                        t.log(`${t.id}: ${made.id} did not come up (${(e as Error).message}): ${gone ? 'deleted, verified' : 'NOT verified deleted (the teardown tries again)'}`);
+                        const left = await p.deleteServer(made, t.wait).then(() => undefined, (x: Error) => x.message);
+                        t.log(`${t.id}: ${made.id} did not come up (${(e as Error).message}): ${left === undefined ? 'deleted, verified' : `NOT verified deleted (${left}; the teardown tries again)`}`);
                     }
                     if (e instanceof CapacityError) {
                         t.log(`${t.id}: no stock for ${offer.id} after all (${(e as Error).message}): trying the next offer`);
@@ -717,7 +709,7 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
                     expect(regions).toEqual(expect.arrayContaining([region, to]));
                 }
                 // One GPU server at a time (an account may have room for only one): the first goes before the image boots.
-                expect(await p.deleteServerAndWait(server.id, t.wait)).toBe(true);
+                await p.deleteServer(server, t.wait);
                 s.server = undefined;
                 const key = await p.addSSHKey(keys.publicKey, runName);
                 // Stock comes and goes while an image is made: boot it on whatever is in stock now where the image is.
@@ -726,7 +718,7 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
                 for (const c of candidates.slice(0, 6)) {
                     try {
                         t.log(`${t.id}: booting ${name} on ${c.offer.id} in ${c.region}`);
-                        s.server = await p.createServer({ name: `${runName}-from-image`, offer: c.offer, region: c.region, image: image.id, sshKeyIds: [key.id] });
+                        s.server = await p.createServer({ name: `${runName}-from-image`, offer: c.offer, region: c.region, image, sshKeys: [key] });
                         break;
                     } catch (e) {
                         if (!(e instanceof CapacityError)) throw e;
@@ -743,9 +735,9 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
             }, t.timeouts.images);
         }
 
-        paid('deleteServerAndWait: verified gone; a second delete succeeds; it is no longer listed', async () => {
+        paid('deleteServer: verified gone; a second delete succeeds; it is no longer listed', async () => {
             const server = need(s.server, 'no server');
-            expect(await p.deleteServerAndWait(server.id, t.wait)).toBe(true);
+            await p.deleteServer(server, t.wait);
             const gone = await p.getServer(server.id);
             expect(gone === null || gone.status === 'terminated').toBe(true);
             expect(await p.getServerCost(server.id)).toBeNull();

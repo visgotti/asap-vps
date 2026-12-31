@@ -20,6 +20,17 @@ describe('filterOffers', () => {
         expect(filterOffers(offers, { gpus: ['L4'], gpuCount: 2 }).map((o) => o.id)).toEqual(['e']);
         expect(filterOffers(offers, { maxPricePerHour: 2 }).map((o) => o.id)).toEqual(['d', 'a']);
     });
+
+    it('minVcpus and minMemoryGb keep the machines with that much or more; an offer that does not say how much it has is left out', () => {
+        const offers = [offer('small', { vcpus: 2, memoryGb: 4 }), offer('wide', { vcpus: 16, memoryGb: 16, pricePerHour: 2 }), offer('deep', { vcpus: 8, memoryGb: 64, pricePerHour: 3 }), offer('unsaid')];
+        expect(filterOffers(offers, { minVcpus: 8 }).map((o) => o.id)).toEqual(['wide', 'deep']);
+        expect(filterOffers(offers, { minMemoryGb: 16 }).map((o) => o.id)).toEqual(['wide', 'deep']);
+        expect(filterOffers(offers, { minVcpus: 8, minMemoryGb: 17 }).map((o) => o.id)).toEqual(['deep']);
+        expect(filterOffers(offers, { minVcpus: 0.5 }).map((o) => o.id)).toEqual(['small', 'wide', 'deep']);
+        expect(filterOffers(offers).map((o) => o.id)).toEqual(['small', 'unsaid', 'wide', 'deep']);
+        // Machines without GPUs answer it too: it is no question about GPUs.
+        expect(filterOffers([offer('cpu', { gpu: '', vendor: null, gpuCount: 0, vramGb: 0, vcpus: 8 })], { minVcpus: 8 }).map((o) => o.id)).toEqual(['cpu']);
+    });
 });
 
 describe('filterOffers by country: the same on every provider, whatever it calls its places', () => {

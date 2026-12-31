@@ -33,7 +33,7 @@ describe('estimateCost', () => {
 });
 
 describe('estimateServerCost', () => {
-    const server = (o: Partial<Server>): Server => ({ provider: 'p', id: 's', name: 'n', status: 'running', providerStatus: 'x', raw: {}, ...o });
+    const server = (o: Partial<Server>): Server => ({ provider: 'p', id: 's', name: 'n', status: 'running', providerStatus: 'x', tags: [], raw: {}, ...o });
 
     it('the current run: from when its billing started, at its rate, counted its provider\'s way', () => {
         const s = server({ pricePerHour: 2.4, billingStartedAt: T0, billing: { incrementSeconds: 60, minimumSeconds: 0 } });

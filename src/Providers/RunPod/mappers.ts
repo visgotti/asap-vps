@@ -5,15 +5,16 @@
 
 import type { EnumTranslations } from '../../Core/BaseProvider';
 import type { COUNTRY_TYPES } from '../../constants';
-import { asCountry, canonicalGpu, compareCudaVersions, cudaVersion, gpuName, located, parseSSHPublicKey, regionTable, sshKeyFingerprint } from '../../Core/utils';
-import type { Billing, Endpoint, InitializedSSHKeyData, Offer, RefusableOption, Server, ServerStatus, Volume } from '../../types';
+import {
+    asCountry, canonicalGpu, compareCudaVersions, cudaVersion, gpuName, located, parseSSHPublicKey, regionTable, sshKeyFingerprint, tagsOfEnv,
+} from '../../Core/utils';
+import type { Billing, Endpoint, Offer, Server, ServerStatus, SSHKey, Volume } from '../../types';
 import { RUNPOD_DATA_CENTERS } from './places';
-import type { RunPodCloud, RunPodCpuOffer, RunPodCpuType, RunPodEndpoint, RunPodGpuType, RunPodNetworkVolume, RunPodPod, RunPodPodStatus, RunPodRegionName } from './types';
+import type {
+    RunPodCloud, RunPodCpuOffer, RunPodCpuType, RunPodEndpoint, RunPodGpuType, RunPodNetworkVolume, RunPodPod, RunPodPodStatus, RunPodRegionName, RunPodTypes,
+} from './types';
 
-export const RUNPOD_ID = 'runpod';
-
-/** The createServer options RunPod cannot honor (a pod has no cloud-init and no tags): left out of its CreateServerOptions, refused at run time. */
-export const RUNPOD_REFUSED = ['userData', 'tags'] as const satisfies readonly RefusableOption[];
+export const RUNPOD_ID = 'runpod' as const;
 
 /** Where a pod mounts a network volume unless a mount says otherwise: where RunPod's own pods do. */
 export const RUNPOD_MOUNT_PATH = '/workspace';
@@ -66,18 +67,29 @@ export function runPodGpuName(id: string): string {
     return mig ? `${gpuName(mig[1])} MIG ${mig[2]}` : gpuName(id);
 }
 
+/** An offer's id, of a GPU type and how many of it: the type's own for one, `2x NVIDIA RTX A5000` for more, so that an id rents what its offer does. */
+export function gpuOfferId(type: string, count: number): string {
+    return count === 1 ? type : `${count}x ${type}`;
+}
+
+/** A GPU offer's id read back (no GPU type's own begins with a count). */
+export function parseGpuOfferId(id: string): { type: string, count: number } {
+    const m = /^(\d+)x (.+)$/.exec(id);
+    return m ? { type: m[2], count: Number(m[1]) } : { type: id, count: 1 };
+}
+
 /**
  * A GPU type as an offer of `count` GPUs on `cloud`; null when that cloud does
  * not sell it (the catalog's own flag: a price alone is not), or has no price for it.
  */
-export function toOffer(g: RunPodGpuType, count: number, cloud: RunPodCloud): Offer<RunPodGpuType, RunPodRegionName> | null {
+export function toOffer(g: RunPodGpuType, count: number, cloud: RunPodCloud): Offer<RunPodTypes, RunPodGpuType> | null {
     if (!(cloud === 'COMMUNITY' ? g.community : g.secure)) return null;
     const price = cloud === 'COMMUNITY' ? g.price?.community : g.price?.secure;
     if (!(Number(price) > 0)) return null;
     const cuda = newestCuda((g.cudaVersions ?? []).filter((c) => c.available).map((c) => c.version));
     return {
         provider: RUNPOD_ID,
-        id: g.id,
+        id: gpuOfferId(g.id, count),
         gpu: runPodGpuName(g.id),
         vendor: g.manufacturer === 'AMD' ? 'amd' : 'nvidia',
         gpuCount: count,
@@ -114,7 +126,7 @@ export function vcpuCounts(cpu: Pick<RunPodCpuType, 'vcpu'>): number[] {
  * priced per vCPU on the secure cloud; null when it has no price. Its regions
  * are the data centers with stock of it at that count.
  */
-export function toCpuOffer(cpu: RunPodCpuType, vcpuCount: number): Offer<RunPodCpuOffer, RunPodRegionName> | null {
+export function toCpuOffer(cpu: RunPodCpuType, vcpuCount: number): Offer<RunPodTypes, RunPodCpuOffer> | null {
     if (!(Number(cpu.price?.securePerVcpu) > 0)) return null;
     return {
         provider: RUNPOD_ID,
@@ -132,7 +144,7 @@ export function toCpuOffer(cpu: RunPodCpuType, vcpuCount: number): Offer<RunPodC
     };
 }
 
-export function toServer(p: RunPodPod): Server<RunPodPod, RunPodRegionName> {
+export function toServer(p: RunPodPod): Server<RunPodTypes> {
     const ports = (p.runtime?.ports ?? []).map((x) => ({
         privatePort: x.private,
         ...(x.public != null ? { publicPort: x.public } : {}),
@@ -146,7 +158,7 @@ export function toServer(p: RunPodPod): Server<RunPodPod, RunPodRegionName> {
         name: p.name,
         status: POD_STATUS[p.status] ?? 'unknown',
         providerStatus: p.status,
-        offerId: p.gpu?.id ?? (p.cpu ? cpuOfferId(p.cpu.id, p.cpu.vcpuCount) : undefined),
+        offerId: p.gpu ? gpuOfferId(p.gpu.id, p.gpu.count) : p.cpu ? cpuOfferId(p.cpu.id, p.cpu.vcpuCount) : undefined,
         gpu: p.gpu ? runPodGpuName(p.gpu.id) : undefined,
         gpuCount: p.gpu?.count,
         region: (p.dataCenterId ?? undefined) as RunPodRegionName | undefined,
@@ -158,6 +170,7 @@ export function toServer(p: RunPodPod): Server<RunPodPod, RunPodRegionName> {
         // The direct endpoint (full ssh); RunPod's proxy carries an interactive shell only.
         ...(p.ssh?.direct ? { ssh: { host: p.ssh.direct.host, port: p.ssh.direct.port, username: p.ssh.direct.username } } : {}),
         ...(p.mounts?.network?.length ? { mounts: p.mounts.network.map((m) => ({ volumeId: m.volumeId, path: m.path })) } : {}),
+        tags: tagsOfEnv(p.env),
         // RunPod states the rate only while the pod runs: a stopped pod's cost reads 0 (it bills only its volume then).
         pricePerHour: p.cost ? p.cost : undefined,
         // Billed from the pod's last start, while it is not stopped.
@@ -172,7 +185,7 @@ export function toServer(p: RunPodPod): Server<RunPodPod, RunPodRegionName> {
  * A network volume as a volume. RunPod reports no state for one, nor what
  * mounts it: one that is listed can be mounted, by any number of pods in its data center.
  */
-export function toVolume(v: RunPodNetworkVolume): Volume<RunPodNetworkVolume, RunPodRegionName> {
+export function toVolume(v: RunPodNetworkVolume): Volume<RunPodTypes> {
     return {
         provider: RUNPOD_ID,
         id: v.id,
@@ -188,10 +201,10 @@ export function toVolume(v: RunPodNetworkVolume): Volume<RunPodNetworkVolume, Ru
 }
 
 /** A line of the account's key list as a key: its id is its SHA256 fingerprint. null for a line this parser does not read. */
-export function toSSHKey(line: string): InitializedSSHKeyData | null {
+export function toSSHKey(line: string): SSHKey<RunPodTypes> | null {
     try {
         const fingerprint = sshKeyFingerprint(line);
-        return { id: fingerprint, name: parseSSHPublicKey(line).comment, publicKey: line, fingerprint };
+        return { provider: RUNPOD_ID, id: fingerprint, name: parseSSHPublicKey(line).comment, publicKey: line, fingerprint };
     } catch {
         return null;
     }
@@ -233,7 +246,7 @@ export const RUNPOD_SERVERLESS_HOST = 'api.runpod.ai';
  * the pool's flex price (per second while a worker runs); null for a type in
  * no pool, or with no serverless price. Its regions: the data centers with stock.
  */
-export function toServerlessGpuOffer(g: RunPodGpuType): Offer<RunPodGpuType, RunPodRegionName> | null {
+export function toServerlessGpuOffer(g: RunPodGpuType): Offer<RunPodTypes, RunPodGpuType> | null {
     const price = Number(g.price?.serverless);
     if (!g.pool || !(price > 0)) return null;
     return {
@@ -251,18 +264,22 @@ export function toServerlessGpuOffer(g: RunPodGpuType): Offer<RunPodGpuType, Run
 }
 
 /** A CPU flavor at `vcpuCount` (2 or more) as an endpoint offer, at its serverless price; null when it has none. */
-export function toServerlessCpuOffer(cpu: RunPodCpuType, vcpuCount: number): Offer<RunPodCpuOffer, RunPodRegionName> | null {
+export function toServerlessCpuOffer(cpu: RunPodCpuType, vcpuCount: number): Offer<RunPodTypes, RunPodCpuOffer> | null {
     if (vcpuCount < 2 || !(Number(cpu.price?.serverlessPerVcpu) > 0)) return null;
     const offer = toCpuOffer({ ...cpu, price: { ...cpu.price, securePerVcpu: cpu.price.serverlessPerVcpu } }, vcpuCount);
     return offer && { ...offer, raw: { cpu, vcpuCount } };
 }
 
+/** Where an endpoint the library made says which GPU type its workers are of: RunPod itself says only the pool, and the types of it left out. */
+export const ENDPOINT_OFFER_ENV = 'ASAP_VPS_OFFER';
+
 /** A serverless endpoint as asap-vps reports it. RunPod gives an endpoint no status: one that exists takes requests. */
-export function toEndpoint(e: RunPodEndpoint): Endpoint<RunPodEndpoint, RunPodRegionName> {
+export function toEndpoint(e: RunPodEndpoint): Endpoint<RunPodTypes> {
     const urls = e.requestUrls;
     const base = urls && 'base' in urls ? urls.base : `https://${e.type === 'LOAD_BALANCER' ? `${e.id}.${RUNPOD_SERVERLESS_HOST}` : `${RUNPOD_SERVERLESS_HOST}/v2/${e.id}`}`;
     const port = Number(e.env?.PORT ?? /^(\d+)\/http$/.exec(e.ports?.[0] ?? '')?.[1] ?? 80);
     const cpu = e.cpu?.[0];
+    const offerId = cpu ? cpuOfferId(cpu.id, cpu.vcpuCount) : e.env?.[ENDPOINT_OFFER_ENV];
     return {
         provider: RUNPOD_ID,
         id: e.id,
@@ -272,7 +289,7 @@ export function toEndpoint(e: RunPodEndpoint): Endpoint<RunPodEndpoint, RunPodRe
         providerStatus: e.type ?? 'QUEUE',
         image: e.image ?? '',
         port,
-        ...(cpu ? { offerId: cpuOfferId(cpu.id, cpu.vcpuCount) } : {}),
+        ...(offerId ? { offerId } : {}),
         ...(e.dataCenterIds?.length === 1 ? { region: e.dataCenterIds[0] as RunPodRegionName } : {}),
         minWorkers: e.workers?.min ?? 0,
         maxWorkers: e.workers?.max ?? 0,

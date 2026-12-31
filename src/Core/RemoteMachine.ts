@@ -6,11 +6,13 @@
 // root login and a sudoer's (Lambda's `ubuntu`), read alike. The session
 // itself (`ssh`, node-ssh's) is there for what this has no word for.
 
+import { randomBytes } from 'crypto';
+import { stat } from 'fs/promises';
 import type { NodeSSH } from 'node-ssh';
+import { posix } from 'path';
 import { RemoteCommandError } from '../errors';
 import type { Server, SSHEndpoint, SSHRetryOptions } from '../types';
-import { asRoot, rootCommand } from './ServerProvisioner';
-import { SSHService } from './SSHService';
+import { openSession } from './session';
 import { addUserScript, authorizeKeysScript, checkLoginName, RemoteUser, shellQuote } from './utils';
 
 /** What a login needs besides where to: the private key of a key the machine takes. */
@@ -18,14 +20,12 @@ export type RemoteLogin = {
     privateKey: string,
     /** Whom to log in as (default: the endpoint's own login, `server.ssh.username`: root, or ubuntu on Lambda). */
     username?: string,
-    /** Decrypts `privateKey` when it is stored encrypted (SSHService.initKeys with an encryptionKey). */
-    decryptionKey?: string,
     /**
      * How often to try, and how long apart: a machine that has just come up
      * may not take logins yet. Default for a server (RemoteMachine.FIRST_LOGIN):
      * 36 tries, 5 s apart, three minutes in all, since a container may still be
      * installing its SSH server when it reads as running. For an endpoint given
-     * as it is, SSHService's own (10 tries, 5 s apart).
+     * as it is: 10 tries, 5 s apart.
      */
     retry?: SSHRetryOptions,
 };
@@ -50,20 +50,33 @@ export type RunResult = {
     code: number | null,
 };
 
-/** How a file is written (RemoteMachine.writeFile). */
-export type WriteFileOptions = {
+/** How a file or a directory is made on the machine (writeFile, upload, mkdir). */
+export type RemoteFileOptions = {
     /**
-     * Its mode, as chmod takes it ('600', 'u=rw,go='). With one, the file is
-     * closed to everyone but its writer before the text goes in and gets its
-     * mode after, so the text is never in a file others can read: a mode that
-     * adds to what is there ('g+r') adds to that.
+     * Its mode, as chmod takes it ('600', 'u=rw,go='). With one, it is closed
+     * to everyone but its writer before anything goes in and gets its mode
+     * after, so its contents are never open to others: a mode that adds to
+     * what is there ('g+r') adds to that.
      */
     mode?: string,
     /** Its owner, as chown takes it ('deploy', 'deploy:www-data'): needs root. */
     owner?: string,
-    /** Written as root (default: when `owner` is given, or the login is root). */
+    /** Made as root (default: when `owner` is given, or the login is root). */
     sudo?: boolean,
 };
+
+/** What a machine runs, as its /etc/os-release says. */
+export type RemoteOS = {
+    /** 'ubuntu', 'debian', 'rocky', 'almalinux', 'fedora', 'alpine', ... */
+    id: string,
+    /** '24.04', '12', '9.5'; '' for a system that has none (a rolling release). */
+    version: string,
+    /** Whose packages and tools it has: Debian's (apt, ufw), Red Hat's (dnf or yum, firewalld), or neither. */
+    family: 'debian' | 'rhel' | 'other',
+};
+
+/** Where a machine is: a server of any provider, or its address, with sshd's port (default 22) and the login (default root). */
+export type RemoteTarget = Server<any> | (Pick<SSHEndpoint, 'host'> & Partial<SSHEndpoint>);
 
 export class RemoteMachine {
     /**
@@ -77,10 +90,11 @@ export class RemoteMachine {
 
     /** Where the session is, and whom it is logged in as. */
     readonly endpoint: Readonly<SSHEndpoint>;
+    private release?: Promise<RemoteOS>;
 
     /**
-     * A session someone else opened, as a RemoteMachine: `ssh` is node-ssh's
-     * (SSHService.connect), `endpoint` where it is and whom it is logged in as.
+     * A session someone else opened, as a RemoteMachine: `ssh` is node-ssh's,
+     * `endpoint` where it is and whom it is logged in as.
      */
     constructor(readonly ssh: NodeSSH, endpoint: SSHEndpoint) {
         this.endpoint = Object.freeze({ ...endpoint });
@@ -93,21 +107,16 @@ export class RemoteMachine {
      * `login.username` names another (a user made with addUser, or any login
      * the machine has).
      */
-    static async connect(target: Server<any> | SSHEndpoint, login: RemoteLogin): Promise<RemoteMachine> {
-        const server = 'host' in target ? undefined : target;
-        const endpoint = server ? server.ssh : target as SSHEndpoint;
-        if (!endpoint) {
-            throw new Error(`${server!.provider}: server ${server!.id} reports no ssh endpoint: wait until it runs (waitUntilRunning), and create it with sshKeyIds`);
+    static async connect(target: RemoteTarget, login: RemoteLogin): Promise<RemoteMachine> {
+        const at = 'host' in target ? target : target.ssh;
+        if (!at) {
+            const server = target as Server<any>;
+            throw new Error(`${server.provider}: server ${server.id} reports no ssh endpoint: wait until it runs (waitUntilRunning), and create it with sshKeys`);
         }
-        const username = login.username === undefined ? endpoint.username : checkLoginName(login.username);
-        const to: SSHEndpoint = { host: endpoint.host, port: endpoint.port, username };
+        const to: SSHEndpoint = { host: at.host, port: at.port ?? 22, username: checkLoginName(login.username ?? at.username ?? 'root') };
         // A server may have come up this moment: its first login is given the time its SSH server takes to (FIRST_LOGIN).
-        const retry = login.retry ?? (server ? RemoteMachine.FIRST_LOGIN : undefined);
-        const ssh = await SSHService.connect({
-            ...to, privateKey: login.privateKey,
-            ...(login.decryptionKey !== undefined ? { decryptionKey: login.decryptionKey } : {}), ...(retry ? { retry: { ...retry } } : {}),
-        });
-        return new RemoteMachine(ssh, to);
+        const retry = login.retry ?? ('host' in target ? { maxRetries: 10, retryTimeout: 5000 } : RemoteMachine.FIRST_LOGIN);
+        return new RemoteMachine(await openSession(to, login.privateKey, retry), to);
     }
 
     /** Whom the session is logged in as. */
@@ -120,13 +129,14 @@ export class RemoteMachine {
         return `${this.endpoint.username}@${this.endpoint.host}`;
     }
 
-    /**
-     * The session with everything done as root: its commands and uploads go
-     * through passwordless sudo where the login is not root (asRoot), and as
-     * they are where it is. What a SetupPipeline's steps run on.
-     */
-    get root(): NodeSSH {
-        return asRoot(this.ssh, this.endpoint.username);
+    /** What it runs (its /etc/os-release), read the first time it is asked for. */
+    os(): Promise<RemoteOS> {
+        this.release ??= this.readFile('/etc/os-release').then(parseOSRelease).catch((e) => {
+            // Asked for again, it is read again: the session may have dropped, not the file.
+            this.release = undefined;
+            throw e;
+        });
+        return this.release;
     }
 
     /**
@@ -165,23 +175,40 @@ export class RemoteMachine {
      * and given its owner and its mode last; where either of those fails, it
      * stays closed.
      */
-    async writeFile(path: string, content: string, o: WriteFileOptions = {}): Promise<void> {
+    async writeFile(path: string, content: string, o: RemoteFileOptions = {}): Promise<void> {
         const file = shellQuote(path);
-        // `--` before the mode and the owner: where every chmod and chown takes it (BSD's and busybox's as GNU's).
-        const write = [
-            // A new file is made 600 (the umask), one that is there is brought to it: before the text, not after.
-            ...(o.mode !== undefined ? ['umask 077', `: >> ${file}`, `chmod -- 600 ${file}`] : []),
-            `cat > ${file}`,
-            ...(o.owner !== undefined ? [`chown -- ${shellQuote(o.owner)} ${file}`] : []),
-            ...(o.mode !== undefined ? [`chmod -- ${shellQuote(o.mode)} ${file}`] : []),
-        ].join(' && ');
-        const asRootToo = o.sudo ?? o.owner !== undefined;
-        await (asRootToo ? this.sudo(write, { stdin: content }) : this.run(write, { stdin: content }));
+        await this.make(fill(file, `cat > ${file}`, o), o, content);
     }
 
-    /** Copies a local file to the machine, as the login (over SFTP). */
-    async upload(localPath: string, remotePath: string): Promise<void> {
-        await this.ssh.putFile(localPath, remotePath);
+    /** Makes a directory, and those it is in, where they are not there yet; its mode and owner are the directory's own. */
+    async mkdir(path: string, o: RemoteFileOptions = {}): Promise<void> {
+        const dir = shellQuote(path);
+        await this.make([`mkdir -p -- ${dir}`, ...own(dir, o)], o);
+    }
+
+    /**
+     * Copies a local file, or a directory with all that is in it, to the
+     * machine (over SFTP), making the directory it goes in where that is not
+     * there and replacing the files that are. As the login unless `o` says
+     * otherwise. With a mode, an owner or `sudo` it goes by way of a directory
+     * of the login's, closed to others: what a directory holds gets its mode and
+     * owner too (in a mode, `X` is the `x` a directory needs: 'u=rwX,go=rX').
+     */
+    async upload(localPath: string, remotePath: string, o: RemoteFileOptions = {}): Promise<void> {
+        const directory = (await stat(localPath)).isDirectory();
+        const asIs = o.mode === undefined && o.owner === undefined && (!o.sudo || this.endpoint.username === 'root');
+        if (asIs) return this.send(localPath, remotePath, directory);
+        const staging = `.asap-vps-upload-${randomBytes(8).toString('hex')}`;
+        const [from, to] = [shellQuote(`${staging}/it`), shellQuote(remotePath)];
+        await this.run(`mkdir -m 700 -- ${staging}${directory ? ` ${from}` : ''}`);
+        try {
+            await this.send(localPath, `${staging}/it`, directory);
+            await this.make(directory
+                ? [`mkdir -p -- ${to}`, ...fill(to, `cp -R -- ${from}/. ${to}`, o, { all: true })]
+                : [`mkdir -p -- ${shellQuote(posix.dirname(remotePath))}`, ...fill(to, `cat -- ${from} > ${to}`, o)], o);
+        } finally {
+            await this.run(`rm -rf -- ${staging}`, { check: false }).catch(() => undefined);
+        }
     }
 
     /** Copies a file of the machine to a local path, as the login (over SFTP). */
@@ -234,6 +261,26 @@ export class RemoteMachine {
         return [...[...(o.cwd !== undefined ? [`cd -- ${shellQuote(o.cwd)}`] : []), ...env].map((line) => `${line} || exit`), command].join('\n');
     }
 
+    /** Runs the commands that make a file or a directory, each only if the one before it did its work, as whom `o` says. */
+    private async make(commands: string[], o: RemoteFileOptions, stdin?: string): Promise<void> {
+        const command = commands.join(' && ');
+        const asRoot = o.sudo ?? o.owner !== undefined;
+        await this[asRoot ? 'sudo' : 'run'](command, stdin === undefined ? {} : { stdin });
+    }
+
+    /** Copies a file or a directory over SFTP, as the login; one file of a directory that cannot be copied is an error. */
+    private async send(localPath: string, remotePath: string, directory: boolean): Promise<void> {
+        if (!directory) return this.ssh.putFile(localPath, remotePath);
+        const failed: string[] = [];
+        await this.ssh.putDirectory(localPath, remotePath, {
+            recursive: true,
+            // Everything in it: node-ssh leaves out what begins with a dot unless told.
+            validate: () => true,
+            tick: (_local, remote, error) => void (error && failed.push(`${remote}: ${error.message}`)),
+        });
+        if (failed.length) throw new Error(`${this.login}: ${failed.length} of the files of ${localPath} were not copied: ${failed.slice(0, 3).join('; ')}`);
+    }
+
     private async exec(command: string, script: string, o: RunOptions): Promise<RunResult> {
         const r = await this.ssh.execCommand(script, o.stdin !== undefined ? { stdin: o.stdin } : {});
         return this.checked(command, r, o.check !== false);
@@ -244,4 +291,41 @@ export class RemoteMachine {
         if (check && r.code !== 0) throw new RemoteCommandError(this.login, command, r);
         return { stdout: r.stdout, stderr: r.stderr, code: r.code };
     }
+}
+
+/** The commands that give what is at `path` (a shell word) its owner and mode; `all`: and everything in it. */
+function own(path: string, o: RemoteFileOptions, all = false): string[] {
+    // `--` before the mode and the owner: where every chmod and chown takes it (BSD's and busybox's as GNU's).
+    const flags = all ? '-R --' : '--';
+    return [
+        ...(o.owner !== undefined ? [`chown ${flags} ${shellQuote(o.owner)} ${path}`] : []),
+        ...(o.mode !== undefined ? [`chmod ${flags} ${shellQuote(o.mode)} ${path}`] : []),
+    ];
+}
+
+/** The commands that fill the file (or, with `all`, the directory) at `path` by `command`, then give it its owner and mode: closed to others from before it is filled, where it has a mode. */
+function fill(path: string, command: string, o: RemoteFileOptions, { all = false } = {}): string[] {
+    return [
+        // A new file is made 600 (the umask), one that is there is brought to it: before the text, not after.
+        ...(o.mode === undefined ? [] : all ? ['umask 077', `chmod -- 700 ${path}`] : ['umask 077', `: >> ${path}`, `chmod -- 600 ${path}`]),
+        command,
+        ...own(path, o, all),
+    ];
+}
+
+/** `script` as one command a login that is not root runs it as root with: through passwordless sudo, by bash where the machine has it, and by sh where it has none (an Alpine image). */
+function rootCommand(script: string): string {
+    return `sudo -n sh -c 'exec "$(command -v bash || command -v sh)" -c "$1"' asap-vps ${shellQuote(script)}`;
+}
+
+/** What an os-release file (os-release(5): shell assignments, a value quoted or not) says a machine runs. */
+function parseOSRelease(text: string): RemoteOS {
+    const fields = new Map(text.split('\n').flatMap((line) => {
+        const m = /^([A-Z_]+)=(["']?)(.*)\2\s*$/.exec(line);
+        return m ? [[m[1], m[3]] as const] : [];
+    }));
+    const id = fields.get('ID') ?? 'linux';
+    const kin = [id, ...(fields.get('ID_LIKE') ?? '').split(' ')];
+    const family = kin.some((k) => k === 'debian' || k === 'ubuntu') ? 'debian' : kin.some((k) => k === 'rhel' || k === 'fedora' || k === 'centos') ? 'rhel' : 'other';
+    return { id, version: fields.get('VERSION_ID') ?? '', family };
 }

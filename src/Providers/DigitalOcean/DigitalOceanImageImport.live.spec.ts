@@ -6,20 +6,19 @@
 // the image deleted, verified. The image bills $0.06/GB-month while it exists,
 // the droplet minutes of the cheapest size. Runs only when asked, with the key
 // in .env.test (or ~/.config/asap-vps/credentials.env):
-//   ASAP_VPS_LIVE=digitalocean-cpu npx jest --config jest.live.config.js DigitalOceanImageImport.live
+//   npm run test:live -- digitalocean-cpu DigitalOceanImageImport
 // What the run creates is named after it and deleted at the end; the watchdog
 // (src/testing/live.ts) deletes the droplet, key and image if the run dies.
 
 import { writeFileSync } from 'fs';
 import { ProvisionResult, ServerProvisioner } from '../../Core/ServerProvisioner';
-import { RunCommandStep } from '../../Core/steps';
 import { AuthError } from '../../errors';
 import {
-    deleteRunImages, deleteRunKeys, liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, startWatchdog, sweepLeftovers, teardown, trackSSHKeys,
+    deleteRunImages, deleteRunKeys, liveOptions, liveRequested, loadCredentials, newRunName, runAll, runMatcher, startWatchdog, sweepLeftovers, teardown, trackSSHKeys,
 } from '../../testing/live';
-import type { Offer, Server, ServerImage } from '../../types';
+import type { Offer, ServerImage } from '../../types';
 import { DigitalOcean } from './DigitalOcean';
-import type { DigitalOceanDropletData, DigitalOceanImageData, DigitalOceanRegionName, DigitalOceanSizeData } from './types';
+import type { DigitalOceanTypes } from './types';
 
 const requested = liveRequested('digitalocean-cpu');
 const { freeOnly, maxPricePerHour } = liveOptions();
@@ -28,16 +27,16 @@ const UBUNTU_MINIMAL = 'https://cloud-images.ubuntu.com/minimal/releases/noble/r
 const WAIT = { intervalMs: 5000, timeoutMs: 15 * 60_000 };
 
 (requested ? describe : describe.skip)(`DigitalOcean image import: a cloud image from a URL, booted, against the live API${
-    requested ? '' : ' (set ASAP_VPS_LIVE=digitalocean-cpu to run it: it imports a real image and creates a droplet)'}`, () => {
+    requested ? '' : ' (npm run test:live -- digitalocean-cpu runs it: it imports a real image and creates a droplet)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     let p: DigitalOcean;
     let watchdog: { doneFile: string } | undefined;
     let refused = false;
     let keyIds = new Set<string>();
-    let offer: Offer<DigitalOceanSizeData, DigitalOceanRegionName>;
-    let image: ServerImage<DigitalOceanImageData, DigitalOceanRegionName>;
-    let booted: ProvisionResult<Server<DigitalOceanDropletData, DigitalOceanRegionName>>;
+    let offer: Offer<DigitalOceanTypes>;
+    let image: ServerImage<DigitalOceanTypes>;
+    let booted: ProvisionResult<DigitalOceanTypes>;
 
     beforeAll(async () => {
         loadCredentials();
@@ -87,14 +86,15 @@ const WAIT = { intervalMs: 5000, timeoutMs: 15 * 60_000 };
 
     paid('a droplet boots from it: logged into over SSH, its OS is the image\'s, its cloud-init done', async () => {
         booted = await new ServerProvisioner(p).provision({
-            serverOptions: { name: `${runName}-a`, offer, region: offer.regions[0], image: image.id },
+            serverOptions: { name: `${runName}-a`, offer, region: offer.regions[0], image },
             sshKeyName: runName,
             wait: WAIT,
             sshRetry: { maxRetries: 40, retryTimeout: 10_000 },
-        }, (pipeline) => void pipeline.addStep(new RunCommandStep([
+        }, (pipeline) => void pipeline.addStep('imported', runAll([
             '. /etc/os-release && echo "os=$ID $VERSION_ID"',
-            'cloud-init status --wait >/dev/null 2>&1; cloud-init status',
-        ], 'imported'))) as ProvisionResult<Server<DigitalOceanDropletData, DigitalOceanRegionName>>;
+            // Its exit status is not 0 where it is done but warns of something ("degraded").
+            'cloud-init status --wait >/dev/null 2>&1; cloud-init status || true',
+        ])));
         const out = booted.setupResults.map((r) => r.output ?? '').join('\n');
         expect(out).toContain('os=ubuntu 24.04');
         expect(out).toMatch(/status: done/);
@@ -102,7 +102,7 @@ const WAIT = { intervalMs: 5000, timeoutMs: 15 * 60_000 };
     }, 30 * 60_000);
 
     paid('deleted: the droplet, then the image, each verified gone', async () => {
-        expect(await p.deleteServerAndWait(booted.server.id, WAIT)).toBe(true);
+        await p.deleteServer(booted.server.id, WAIT);
         await p.deleteImage(image.id);
         expect(await p.getImage(image.id)).toBeNull();
         await expect(p.deleteImage(image.id)).resolves.toBeUndefined();
