@@ -3,8 +3,9 @@
 // which types its records and create options by them.
 
 import type { RegionPick } from '../../Core/utils/places';
-import type { MountPath, VolumeSize } from '../../types';
-import type { DIGITALOCEAN_REFUSED } from './mappers';
+import type { MACHINE_TYPES } from '../../constants';
+import type { VolumeSize } from '../../types';
+import type { DIGITALOCEAN_ID } from './mappers';
 import type { DIGITALOCEAN_DATACENTERS } from './places';
 
 /** One of DigitalOcean's datacenters, as its reference data has them (places.ts). */
@@ -64,44 +65,41 @@ export type DigitalOceanVolumeData = {
   region: DigitalOceanRegionData,
   /** The droplet it is attached to, if any (a volume is attached to one at most). */
   droplet_ids: number[] | null,
-  /** Its filesystem, in a create's answer only: a read or a list says "" (seen live 2026-10-06), so createVolume tags it too (FS_TAG). */
+  /** Its filesystem, in a create's answer only: a read or a list says "" (seen live 2026-10-06). */
   filesystem_type?: string,
   filesystem_label?: string,
   created_at: string,
   tags?: string[] | null,
 }
 
-/**
- * DigitalOcean's records, as the DigitalOcean provider's records carry them
- * (`raw`), and the options it takes. Its volumes are Block Storage: sized when
- * made, and mounted by DigitalOcean at /mnt/<name>, dashes as underscores (no path of your choosing).
- */
+/** DigitalOcean as types: its records (`raw`), and what its options offer. */
 export type DigitalOceanTypes = {
+  id: typeof DIGITALOCEAN_ID,
   server: DigitalOceanDropletData,
   offer: DigitalOceanSizeData,
   image: DigitalOceanImageData,
   /** A Block Storage volume, or a Network File Storage share (`shared`). */
   volume: DigitalOceanVolumeData | DigitalOceanNfsShare,
-  createBody: DigitalOceanCreateDropletParams,
-  volumeBody: DigitalOceanCreateVolumeParams | DigitalOceanCreateNfsParams,
-  imageImportBody: DigitalOceanImportImageParams,
   endpoint: never,
   endpointOffer: never,
-  endpointBody: never,
-  refused: (typeof DIGITALOCEAN_REFUSED)[number],
-  volumeSize: VolumeSize,
-  /** Block Storage by default; `shared: true` makes an NFS share: each takes its own request's fields. */
-  volumeKind:
-    | { shared?: false, providerOptions?: Partial<DigitalOceanCreateVolumeParams> & Record<string, unknown> }
-    | { shared: true, providerOptions?: Partial<DigitalOceanCreateNfsParams> & Record<string, unknown> },
-  /** A path for a shared volume (an NFS share); a block volume is mounted at its own mountPath. */
-  mount: MountPath,
-  /** Its pick of the library's regions: its open datacenters' and their cities' (DIGITALOCEAN_ENUMS.regions). */
+  /** Its open datacenters' regions and their cities' (DIGITALOCEAN_ENUMS.regions). */
   region: RegionPick<Datacenter>,
   /** Its datacenters by their slugs. */
   regionName: DigitalOceanRegionName,
-  /** The countries its datacenters are in. */
   country: Datacenter['country'],
+  /** Its Ubuntus (DIGITALOCEAN_ENUMS.machines). */
+  machine: MACHINE_TYPES.UBUNTU_22 | MACHINE_TYPES.UBUNTU_24 | MACHINE_TYPES.UBUNTU_26,
+  /** Its NVIDIA images are Ubuntu 24.04. */
+  cudaMachine: MACHINE_TYPES.UBUNTU_24,
+  needs: never,
+  serverBody: DigitalOceanCreateDropletParams,
+  importBody: DigitalOceanImportImageParams,
+  /** Block Storage unless `shared`, which makes an NFS share: each takes its own request's fields. */
+  volumeOptions: VolumeSize & (
+    | { shared?: false, providerOptions?: Partial<DigitalOceanCreateVolumeParams> & Record<string, unknown> }
+    | { shared: true, providerOptions?: Partial<DigitalOceanCreateNfsParams> & Record<string, unknown> }),
+  endpointOptions: {},
+  endpointLacks: never,
 }
 
 /** The GPUs of a GPU size or droplet. */

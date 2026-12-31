@@ -6,7 +6,7 @@
 // with deleteVolume. Each server is a STARDUST1-S (about EUR 0.0006 an hour).
 // Runs only when asked, with the secret key and the Project in .env.test (or
 // ~/.config/asap-vps/credentials.env), as the other Scaleway live suites do:
-//   ASAP_VPS_LIVE=scaleway-vps npm run test:scw:volumes
+//   npm run test:live -- scaleway-vps ScalewayVolumes
 // What the run creates is named after it and deleted at the end (the volume
 // after the servers, so nothing holds it), the servers are watched by the
 // watchdog (src/testing/live.ts) in case the run dies, and the audit at the end
@@ -17,9 +17,9 @@ import { AuthError, ProviderError } from '../../errors';
 import { deleteRunImages, deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, startWatchdog, sweepLeftovers, teardown, trackVolumes } from '../../testing/live';
 import { AuditedScaleway, describeScalewayAudit } from '../../testing/scalewayAudit';
 import type { Server, Volume } from '../../types';
-import { MOUNT_TAG } from './mappers';
+import { BLOCK_TAG, mountTag } from './mappers';
 import { Scaleway } from './Scaleway';
-import type { ScalewayBlockVolume, ScalewayServer, ScalewayZone } from './types';
+import type { ScalewayBlockVolume, ScalewayTypes, ScalewayZone } from './types';
 
 const requested = liveRequested('scaleway-vps');
 const { freeOnly } = liveOptions();
@@ -31,7 +31,7 @@ const WAIT = { intervalMs: 3000, timeoutMs: 10 * 60_000 };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 (requested ? describe : describe.skip)(`Scaleway volumes: a Block Storage volume mounted on servers, against the live API${
-    requested ? '' : ' (set ASAP_VPS_LIVE=scaleway-vps to run it: it creates a real volume and Instances)'}`, () => {
+    requested ? '' : ' (npm run test:live -- scaleway-vps runs it: it creates a real volume and Instances)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     let host: AuditedScaleway;
@@ -43,13 +43,13 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     /** Every volume the run makes through `host`: deleted by id at the end, after the servers. */
     let volumeIds = new Set<string>();
     let zone: ScalewayZone;
-    let volume: Volume<ScalewayBlockVolume>;
-    let server: Server<ScalewayServer>;
+    let volume: Volume<ScalewayTypes, ScalewayBlockVolume>;
+    let server: Server<ScalewayTypes>;
 
     /** The volume as the API reads it now. */
     const nowOf = async () => (await host.getVolume(volume.id))!;
     /** The `zone/id` of a server's root volume, which the server's deletion must take with it. */
-    const rootOf = (s: Server<ScalewayServer>) => s.raw.volumes['0'].id;
+    const rootOf = (s: Server<ScalewayTypes>) => s.raw.volumes['0'].id;
 
     beforeAll(async () => {
         loadCredentials();
@@ -100,10 +100,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
     paid('createServer mounts it: the server reports the mount and carries the tag the library keeps it by; while it is held, a second mount and deleteVolume are refused', async () => {
         const created = await host.createServer({ name: runName, offer: SIZE, region: zone, mounts: [{ volume }] });
-        expect(created.mounts).toEqual([{ volumeId: volume.id }]);
+        expect(created.mounts).toEqual([{ volumeId: volume.id, path: volume.mountPath }]);
         server = await host.waitUntilRunning(created.id, WAIT);
-        expect(server.mounts).toEqual([{ volumeId: volume.id }]);
-        expect(server.raw.tags).toContain(`${MOUNT_TAG}${volume.id.split('/')[1]}`);
+        expect(server.mounts).toEqual([{ volumeId: volume.id, path: volume.mountPath }]);
+        expect(server.raw.tags).toContain(mountTag(BLOCK_TAG, volume.raw.id, volume.mountPath));
         // The volume is the server's block device now: attached, to it alone.
         expect(await nowOf()).toMatchObject({ status: 'attached', providerStatus: 'in_use', serverIds: [server.id] });
         expect(rootOf(server)).toMatch(UUID);
@@ -132,7 +132,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
         await host.startServer(server.id);
         const running = await host.waitUntilRunning(server.id, WAIT);
         const root = rootOf(running);
-        expect(await host.deleteServerAndWait(server.id, WAIT)).toBe(true);
+        await host.deleteServer(server.id, WAIT);
         expect(await host.getServer(server.id)).toBeNull();
         expect(await nowOf()).toMatchObject({ status: 'available', serverIds: [] });
         expect(await host.api.getBlockVolume(zone, root)).toBeNull();
@@ -144,7 +144,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
         expect(await nowOf()).toMatchObject({ status: 'attached', serverIds: [up.id] });
         const root = rootOf(up);
         await host.stopServer(up.id);
-        expect(await host.deleteServerAndWait(up.id, WAIT)).toBe(true);
+        await host.deleteServer(up.id, WAIT);
         expect(await host.getServer(up.id)).toBeNull();
         expect(await nowOf()).toMatchObject({ status: 'available', serverIds: [] });
         expect(await host.api.getBlockVolume(zone, root)).toBeNull();

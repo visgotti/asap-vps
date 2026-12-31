@@ -12,14 +12,13 @@ import { existsSync, mkdirSync, readFileSync, statSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { extname, join } from 'path';
 import { Capable, ICompute, supports } from '../capabilities';
-import { asRoot } from '../Core/ServerProvisioner';
-import { SSHService } from '../Core/SSHService';
+import { RemoteMachine } from '../Core/RemoteMachine';
 import { AuthError } from '../errors';
-import { AnyProvider, providerInfo, providerParams } from '../Providers/registry';
+import { Provider, providerInfo, providerParams } from '../Providers/registry';
 
 /** Any provider that rents servers: what the live helpers take. */
 export type ComputeSubject = ICompute & Capable;
-import type { Server, SSHRetryOptions } from '../types';
+import type { Server, SetupStep, SSHRetryOptions } from '../types';
 
 /** What every test run names its servers, keys and images with. */
 export const RUN_PREFIX = 'asap-vps-smoke-';
@@ -30,22 +29,23 @@ export const TEST_IMAGE_CUDA = '12.2';
 
 export type Log = (m: string) => void;
 
-/**
- * Run `command` on a server over SSH, as root (through sudo where the login is
- * not root: Lambda's ubuntu), with the run's private key: its stdout, trimmed.
- * An exit other than 0 throws, with stderr.
- */
+/** Run `command` on a server over SSH, as root, with the run's private key: its stdout. An exit other than 0 throws, with what it wrote. */
 export async function sshRun(server: Server, privateKey: string, command: string, retry: SSHRetryOptions = { maxRetries: 30, retryTimeout: 10_000 }): Promise<string> {
-    if (!server.ssh) throw new Error(`server ${server.id} reports no ssh endpoint`);
-    const ssh = await SSHService.connect({ ...server.ssh, privateKey, retry });
+    const machine = await RemoteMachine.connect(server, { privateKey, retry });
     try {
-        const r = await asRoot(ssh, server.ssh.username).execCommand(command);
-        if (r.code !== 0) throw new Error(`${command}: exit ${r.code}: ${r.stderr}`);
-        return r.stdout.trim();
+        return (await machine.sudo(command)).stdout;
     } finally {
-        ssh.dispose();
+        await machine.close();
     }
 }
+
+/** A setup step that runs each command as root, in order, up to the first that fails: its output is what they wrote. */
+export const runAll = (commands: string[]): SetupStep => async (machine) => {
+    const out: string[] = [];
+    for (const command of commands) out.push((await machine.sudo(command)).stdout);
+    return out.join('\n');
+};
+
 type Sleep = (ms: number) => Promise<unknown>;
 const realSleep: Sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -118,11 +118,8 @@ export async function teardown(
         clean = 0;
         for (const [id, n] of targets) {
             log(`deleting ${n} (${id})`);
-            const gone = await p.deleteServerAndWait(id, { intervalMs: o.intervalMs ?? 10_000, timeoutMs: 5 * 60_000 }).catch((e) => {
-                log(`  delete failed: ${(e as Error).message}`);
-                return false;
-            });
-            log(gone ? `  ${n} is gone` : `  ${n} NOT verified gone yet`);
+            await p.deleteServer(id, { intervalMs: o.intervalMs ?? 10_000, timeoutMs: 5 * 60_000 })
+                .then(() => log(`  ${n} is gone`), (e) => log(`  ${n} NOT verified gone yet: ${(e as Error).message}`));
         }
     }
     // What the last round's deletes left, read again: not the list from before them.
@@ -375,7 +372,9 @@ export function watchdogFiles(runName: string): { doneFile: string, logFile: str
 /**
  * Start the run's watchdog (./watchdog.ts), double-forked so its parent is
  * init at once and killing this process tree misses it. Resolves once it says
- * it is armed: nothing may be created before.
+ * it is armed: nothing may be created before. One that cannot start says so at
+ * once; one that says nothing is given two minutes, which a machine busy with
+ * other work can need to load the library.
  */
 export async function startWatchdog(id: string, runName: string, deadline: number): Promise<{ doneFile: string, logFile: string }> {
     mkdirSync(STATE_DIR, { recursive: true });
@@ -383,7 +382,7 @@ export async function startWatchdog(id: string, runName: string, deadline: numbe
     const entry = join(__dirname, `watchdog${extname(__filename)}`);
     spawn('/bin/sh', ['-c', 'nohup "$0" "$@" </dev/null >/dev/null 2>&1 &', process.execPath, '-r', require.resolve('ts-node/register/transpile-only'),
         entry, id, runName, String(process.pid), String(deadline)], { detached: true, stdio: 'ignore', env: process.env }).unref();
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 480; i++) {
         const text = existsSync(files.logFile) ? readFileSync(files.logFile, 'utf8') : '';
         if (text.includes('armed')) return files;
         if (text.includes('watchdog failed')) throw new Error(`the watchdog did not start: ${text.trim().split('\n').pop()}`);
@@ -412,23 +411,24 @@ export function loadCredentials(files = [join(__dirname, '..', '..', '.env.test'
     }
 }
 
-/** The provider, with its key from the environment (PROVIDERS[id].keyEnv) and the other settings it reads from it (paramsEnv: Scaleway's Project). */
-export function providerFromEnv(id: string): AnyProvider {
+/** The provider, from the environment (PROVIDERS[id].env): its key, and the other settings it takes (Scaleway's Project). */
+export function providerFromEnv(id: string): Provider {
     const info = providerInfo(id);
-    const params = providerParams(info, process.env);
-    if (!params) throw new Error(`no ${info.keyEnv} in the environment, the credentials file or .env.test`);
+    const params = providerParams(id);
+    if (!params) throw new Error(`no ${info.env.apiKey} in the environment, the credentials file or .env.test`);
     return info.create(params);
 }
 
 // ── which live suites run ──────────────────────────────────────────────────
 
 /**
- * The live suites run only when asked:
- *   ASAP_VPS_LIVE=runpod,vast,lambda,digitalocean,scaleway,digitalocean-cpu,scaleway-cpu,digitalocean-vps,scaleway-vps (or all)
- *                                 (<provider>-cpu: the provider's lifecycle on its cheapest CPU server, for cents)
- *   ASAP_VPS_LIVE_FREE=1          only what costs nothing: no server, no image
- *   ASAP_VPS_LIVE_MAX_PRICE=1     the most a rented GPU may cost, USD per hour
- *   ASAP_VPS_LIVE_IMAGES=0        skip the image phase of DigitalOcean and Scaleway (tens of minutes)
+ * The live suites run only when asked, by settings that `npm run test:live --
+ * <target...>` (scripts/live.ts) or a workflow (.github/workflows/live.yml) makes:
+ *   ASAP_VPS_LIVE             the targets (LIVE_TARGETS), with commas between, or all
+ *                             (<provider>-cpu: the provider's lifecycle on its cheapest CPU server, for cents)
+ *   ASAP_VPS_LIVE_FREE        1: only what costs nothing: no server, no image
+ *   ASAP_VPS_LIVE_MAX_PRICE   the most a rented GPU may cost, USD per hour (default 1)
+ *   ASAP_VPS_LIVE_IMAGES      0: without the image phase of DigitalOcean and Scaleway (tens of minutes)
  */
 export const LIVE_TARGETS = ['digitalocean', 'runpod', 'vast', 'lambda', 'scaleway', 'digitalocean-cpu', 'scaleway-cpu', 'digitalocean-vps', 'scaleway-vps'];
 

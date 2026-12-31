@@ -4,8 +4,9 @@
 // create options by them.
 
 import type { RegionPick } from '../../Core/utils/places';
-import type { MountPath, ProviderParams, VolumeSize } from '../../types';
-import type { RUNPOD_REFUSED } from './mappers';
+import type { MACHINE_TYPES } from '../../constants';
+import type { EndpointOptions, ProviderParams, VolumeSize } from '../../types';
+import type { RUNPOD_ID } from './mappers';
 import type { RUNPOD_DATA_CENTERS } from './places';
 
 export type RunPodParams = ProviderParams & {
@@ -90,13 +91,15 @@ export type RunPodPod = {
     ports?: string[] | null,
     runtime?: { uptime?: number, ports?: Array<{ private: number, public?: number | null, type?: string, ip?: string | null }> } | null,
     ssh?: { proxy?: RunPodSshEndpoint | null, direct?: RunPodSshEndpoint | null },
-    /** Its disk of its own (`persistent`) or the network volume it mounts (`network`, at most one): never both. */
+    /** What it was started with, the library's own entries among it. */
+    env?: Record<string, string> | null,
+    /** Its disk of its own (`persistent`) or the network volumes it mounts (`network`, at most four): never both. */
     mounts?: RunPodMounts | null,
     /** The stored registry login it pulls its image with. */
     registry?: string | null,
 };
 
-/** A pod's storage: a disk of its own that survives a stop, or a network volume of the account. */
+/** A pod's storage: a disk of its own that survives a stop, or up to four network volumes of the account, each at a path of its own. */
 export type RunPodMounts = {
     persistent?: { size: number, path: string } | null,
     network?: Array<{ volumeId: string, path: string }> | null,
@@ -155,34 +158,32 @@ export type RunPodCreatePodBody = {
     startSsh?: boolean,
 };
 
-/**
- * RunPod's records, as the RunPod provider's records carry them (`raw`), and
- * the options it takes. Pods boot registry images: no images of the account's
- * own. A network volume is sized when it is made, and mounted at a path of your choosing.
- */
+/** RunPod as types: its records (`raw`), and what its options offer. */
 export type RunPodTypes = {
+    id: typeof RUNPOD_ID,
     server: RunPodPod,
     /** A GPU type, or a CPU flavor at a vCPU count. */
     offer: RunPodGpuType | RunPodCpuOffer,
+    /** Pods boot registry images: none is the account's own. */
     image: never,
     volume: RunPodNetworkVolume,
-    createBody: RunPodCreatePodBody,
-    volumeBody: RunPodCreateNetworkVolumeBody,
-    imageImportBody: never,
     endpoint: RunPodEndpoint,
     /** A GPU type of a serverless pool, or a CPU flavor at a vCPU count. */
     endpointOffer: RunPodGpuType | RunPodCpuOffer,
-    endpointBody: RunPodCreateEndpointBody,
-    refused: (typeof RUNPOD_REFUSED)[number],
-    volumeSize: VolumeSize,
-    volumeKind: {},
-    mount: MountPath,
-    /** Its pick of the library's regions: its data centers' and their states', cities' or countries' (RUNPOD_ENUMS.regions). */
+    /** Its data centers' regions and their states', cities' or countries' (RUNPOD_ENUMS.regions). */
     region: RegionPick<DataCenter>,
     /** Its data centers by their ids. */
     regionName: RunPodRegionName,
-    /** The countries its data centers are in. */
     country: DataCenter['country'],
+    /** Every image Docker Hub has by the library's names. */
+    machine: MACHINE_TYPES,
+    cudaMachine: MACHINE_TYPES,
+    needs: never,
+    serverBody: RunPodCreatePodBody,
+    importBody: never,
+    volumeOptions: VolumeSize & { shared?: true, providerOptions?: Partial<RunPodCreateNetworkVolumeBody> & Record<string, unknown> },
+    endpointOptions: Pick<EndpointOptions, 'idleTimeoutSeconds'> & { providerOptions?: Partial<RunPodCreateEndpointBody> & Record<string, unknown> },
+    endpointLacks: never,
 };
 
 // ── serverless (REST v2 /v2/serverless, api.runpod.io/v2/openapi.json, read 2026-10-06) ──

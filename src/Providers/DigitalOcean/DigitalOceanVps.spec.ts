@@ -21,7 +21,7 @@ function made(o: Parameters<typeof fakeDigitalOcean>[0] = {}) {
     return { fake, vps };
 }
 
-const droplet = { name: 'web-1', offer: 's-8vcpu-16gb', region: 'nyc1' as const, image: MACHINE_TYPES.UBUNTU_22 };
+const droplet = { name: 'web-1', offer: 's-8vcpu-16gb', region: 'nyc1', image: MACHINE_TYPES.UBUNTU_22 } as const;
 
 describe('DigitalOcean as a VPS host', () => {
     it('offers its plain sizes (every page) as machines without GPUs, and lists the account keys (SHA256 fingerprints)', async () => {
@@ -39,7 +39,7 @@ describe('DigitalOcean as a VPS host', () => {
         const pub = testPublicKey();
         const first = await vps.addSSHKey(pub, 'ci');
         expect(first).toMatchObject({ name: 'ci', publicKey: pub, fingerprint: sshKeyFingerprint(pub) });
-        expect(typeof first.id).toBe('number');
+        expect(first.id).toMatch(/^\d+$/);
         expect((await vps.addSSHKey(pub, 'ci-again')).id).toBe(first.id);
         expect((await vps.listSSHKeys()).filter((s) => s.id === first.id)).toHaveLength(1);
     });
@@ -48,12 +48,12 @@ describe('DigitalOcean as a VPS host', () => {
         const { fake, vps } = made({ bootReads: 3 });
         const key = await vps.addSSHKey(testPublicKey(), 'deploy');
         const before = fake.liveServers();
-        const created = await vps.createServer({ ...droplet, region: REGION_TYPES.US_NEW_YORK_1, sshKeyIds: [key.id] });
+        const created = await vps.createServer({ ...droplet, region: REGION_TYPES.US_NEW_YORK_1, sshKeys: [key.id] });
         expect(created.status).toBe('pending');
         const running = await vps.waitUntilRunning(created.id, fast);
         expect(running).toMatchObject({ id: created.id, ip: expect.stringMatching(/^203\.0\.113\./), privateIp: '10.10.0.2', gpu: undefined });
         expect(fake.calls.find((c) => c.method === 'POST' && c.path === '/v2/droplets')?.body)
-            .toEqual({ name: 'web-1', region: 'nyc1', size: 's-8vcpu-16gb', image: 'ubuntu-22-04-x64', ssh_keys: [key.id] });
+            .toEqual({ name: 'web-1', region: 'nyc1', size: 's-8vcpu-16gb', image: 'ubuntu-22-04-x64', ssh_keys: [Number(key.id)] });
         expect(fake.liveServers()).toBe(before + 1);
         await vps.deleteServer(created.id);
         await expect(vps.deleteServer(created.id)).resolves.toBeUndefined();
@@ -80,13 +80,13 @@ describe('DigitalOcean as a VPS host', () => {
         const pub = testPublicKey();
         const key = await vps.addSSHKey(pub, 'by-ref');
         const md5 = sshKeyFingerprint(pub, 'md5');
-        for (const ref of [String(key.id), 'by-ref', pub, key.fingerprint, md5]) {
-            const s = await vps.createServer({ ...droplet, sshKeyIds: [ref] });
+        for (const ref of [key, key.id, 'by-ref', pub, key.fingerprint, md5]) {
+            const s = await vps.createServer({ ...droplet, sshKeys: [ref] });
             await vps.deleteServer(s.id);
         }
         const creates = fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/droplets');
-        // What DigitalOcean takes itself (an id, its MD5 fingerprint) goes as it is; the others are looked up as the key's id.
-        expect(creates.map((c) => c.body.ssh_keys)).toEqual([[key.id], [key.id], [key.id], [key.id], [md5]]);
+        // What DigitalOcean takes itself (an id, a number to it; its MD5 fingerprint) goes as it is; the others are looked up as the key's id.
+        expect(creates.map((c) => c.body.ssh_keys)).toEqual([...Array(5).fill([Number(key.id)]), [md5]]);
     });
 
     it('sends a key id it was given without reading the key list, which lags a key added just before (seen live)', async () => {
@@ -101,24 +101,21 @@ describe('DigitalOcean as a VPS host', () => {
         }) as typeof fetch;
         const lagged = new DigitalOcean({ apiKey: 'do-test', fetchImpl: lagging, sleep: noSleep });
         const reads = fake.calls.length;
-        const s = await lagged.createServer({ ...droplet, sshKeyIds: [key.id] });
-        expect(fake.calls.slice(reads).filter((c) => c.method === 'POST' && c.path === '/v2/droplets').map((c) => c.body.ssh_keys)).toEqual([[key.id]]);
-        await lagged.deleteServer(s.id);
-        // Its id as a string (all digits) is sent unread too, as the number DigitalOcean takes.
-        await lagged.deleteServer((await lagged.createServer({ ...droplet, sshKeyIds: [String(key.id)] })).id);
-        expect(fake.calls.slice(reads).filter((c) => c.method === 'POST' && c.path === '/v2/droplets').map((c) => c.body.ssh_keys)).toEqual([[key.id], [key.id]]);
+        // As its record, or its id alone.
+        for (const ref of [key, key.id]) await lagged.deleteServer(await lagged.createServer({ ...droplet, sshKeys: [ref] }));
+        expect(fake.calls.slice(reads).filter((c) => c.method === 'POST' && c.path === '/v2/droplets').map((c) => c.body.ssh_keys)).toEqual([[Number(key.id)], [Number(key.id)]]);
         // A name has to be looked up: a list that does not show it yet refuses it, before anything is created.
-        await expect(lagged.createServer({ ...droplet, sshKeyIds: ['just-added'] })).rejects.toBeInstanceOf(NotFoundError);
+        await expect(lagged.createServer({ ...droplet, sshKeys: ['just-added'] })).rejects.toBeInstanceOf(NotFoundError);
     });
 
     it('a key added moments ago: the create, refused while DigitalOcean does not know it yet (422, nothing made), is asked again until it does', async () => {
         const { fake, vps } = made({ keyLag: 4 });
         const key = await vps.addSSHKey(testPublicKey(), 'just-added');
         const before = fake.liveServers();
-        const s = await vps.createServer({ ...droplet, sshKeyIds: [key.id] });
+        const s = await vps.createServer({ ...droplet, sshKeys: [key.id] });
         const creates = fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/droplets');
         expect(creates.length).toBeGreaterThan(1);
-        expect(creates.every((c) => JSON.stringify(c.body.ssh_keys) === JSON.stringify([key.id]))).toBe(true);
+        expect(creates.map((c) => c.body.ssh_keys)).toEqual(creates.map(() => [Number(key.id)]));
         expect(fake.liveServers()).toBe(before + 1);
         await vps.deleteServer(s.id);
     });
@@ -127,12 +124,12 @@ describe('DigitalOcean as a VPS host', () => {
         const { fake, vps } = made();
         const creates = () => fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/droplets').length;
         const before = fake.liveServers();
-        await expect(vps.createServer({ ...droplet, sshKeyIds: [999_999] })).rejects.toThrow(/999999 are invalid key identifiers/);
+        await expect(vps.createServer({ ...droplet, sshKeys: ['999999'] })).rejects.toThrow(/999999 are invalid key identifiers/);
         expect(creates()).toBe(1 + DigitalOcean.KEY_LAG_MS / 10_000);
         expect(fake.liveServers()).toBe(before);
         const key = await vps.addSSHKey(testPublicKey(), 'known');
         const n = creates();
-        await expect(vps.createServer({ ...droplet, region: 'sfo3', sshKeyIds: [key.id] })).rejects.toBeInstanceOf(CapacityError);
+        await expect(vps.createServer({ ...droplet, region: 'sfo3', sshKeys: [key.id] })).rejects.toBeInstanceOf(CapacityError);
         expect(creates()).toBe(n + 1);
         expect(fake.liveServers()).toBe(before);
     });
@@ -143,12 +140,12 @@ describe('DigitalOcean as a VPS host', () => {
         const dated = await vps.addSSHKey(pub, '2024-laptop');
         const numbered = await vps.addSSHKey(testPublicKey(), 'laptop-2');
         const posts = () => fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/droplets');
-        await vps.deleteServer((await vps.createServer({ ...droplet, sshKeyIds: ['2024-laptop', 'laptop-2'] })).id);
-        expect(posts().map((c) => c.body.ssh_keys)).toEqual([[dated.id, numbered.id]]);
+        await vps.deleteServer((await vps.createServer({ ...droplet, sshKeys: ['2024-laptop', 'laptop-2'] })).id);
+        expect(posts().map((c) => c.body.ssh_keys)).toEqual([[Number(dated.id), Number(numbered.id)]]);
         // ssh-keygen's MD5 form, and a longer colon-separated hex one (a SHA-1, as some consoles show): not DigitalOcean's own form.
         const md5 = sshKeyFingerprint(pub, 'md5');
         for (const ref of [`MD5:${md5}`, `${md5}:0a:1b:2c:3d`]) {
-            await expect(vps.createServer({ ...droplet, sshKeyIds: [ref] })).rejects.toThrow(`digitalocean: no SSH key "${ref}" on the account (addSSHKey adds one)`);
+            await expect(vps.createServer({ ...droplet, sshKeys: [ref] })).rejects.toThrow(`digitalocean: no SSH key "${ref}" on the account (addSSHKey adds one)`);
         }
         expect(posts()).toHaveLength(1);
     });
@@ -157,9 +154,9 @@ describe('DigitalOcean as a VPS host', () => {
         const { fake, vps } = made();
         const key = await vps.addSSHKey(testPublicKey(), 'known');
         const posts = () => fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/droplets').length;
-        await expect(vps.createServer({ ...droplet, sshKeyIds: [key.id], image: '424242' })).rejects.toThrow(/422 The image is not available in the requested region\./);
+        await expect(vps.createServer({ ...droplet, sshKeys: [key.id], image: { id: '424242' } })).rejects.toThrow(/422 The image is not available in the requested region\./);
         expect(posts()).toBe(1);
-        // Only keys this provider resolved (sshKeyIds) may be ones added moments ago.
+        // Only keys this provider resolved (sshKeys) may be ones added moments ago.
         await expect(vps.createServer({ ...droplet, providerOptions: { ssh_keys: [999_999] } })).rejects.toThrow(/422 999999 are invalid key identifiers for Droplet creation\./);
         expect(posts()).toBe(2);
     });
@@ -188,7 +185,7 @@ describe('DigitalOcean as a VPS host', () => {
             now.mockReturnValue(t0 + DigitalOcean.KEY_LAG_MS - 1);
             expect((await vps.addSSHKey(pub, 'b')).id).toBe(first.id);
             now.mockReturnValue(t0 + DigitalOcean.KEY_LAG_MS);
-            expect((await vps.addSSHKey(pub, 'c')).id).toBe(7002);
+            expect((await vps.addSSHKey(pub, 'c')).id).toBe('7002');
             expect(posts).toBe(2);
         } finally {
             now.mockRestore();
@@ -198,23 +195,23 @@ describe('DigitalOcean as a VPS host', () => {
     it('a key the account does not hold is refused before anything is created; no key asked for, none sent', async () => {
         const { fake, vps } = made();
         const before = fake.liveServers();
-        await expect(vps.createServer({ ...droplet, sshKeyIds: ['nobody'] })).rejects.toBeInstanceOf(NotFoundError);
+        await expect(vps.createServer({ ...droplet, sshKeys: ['nobody'] })).rejects.toBeInstanceOf(NotFoundError);
         expect(fake.liveServers()).toBe(before);
         // A key added elsewhere is found on the account.
         const elsewhere = new DigitalOcean({ apiKey: 'do-test', fetchImpl: fake.fetchImpl, sleep: noSleep });
         const key = await elsewhere.addSSHKey(testPublicKey(), 'added-elsewhere');
-        await vps.deleteServer((await vps.createServer({ ...droplet, sshKeyIds: ['added-elsewhere'] })).id);
+        await vps.deleteServer((await vps.createServer({ ...droplet, sshKeys: ['added-elsewhere'] })).id);
         // No key: none (not the account's first key).
         await vps.deleteServer((await vps.createServer(droplet)).id);
         const creates = fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/droplets');
-        expect(creates.map((c) => c.body.ssh_keys)).toEqual([[key.id], undefined]);
+        expect(creates.map((c) => c.body.ssh_keys)).toEqual([[Number(key.id)], undefined]);
     });
 
     it('a plain size boots plain Ubuntu unless told otherwise', async () => {
         const { fake, vps } = made();
         await vps.createServer({ name: 'web-2', offer: 's-8vcpu-16gb', region: 'nyc1' });
         expect(fake.calls.find((c) => c.method === 'POST' && c.path === '/v2/droplets')?.body.image).toBe(DigitalOcean.CPU_IMAGE);
-        expect(DigitalOcean.defaultImage('s-1vcpu-1gb')).toBe('ubuntu-24-04-x64');
+        expect(DigitalOcean.CPU_IMAGE).toBe('ubuntu-24-04-x64');
     });
 
     it('a create is never retried after a server error (it may have made a droplet); failures are typed', async () => {
@@ -267,14 +264,14 @@ describe('DigitalOcean as a VPS host', () => {
         expect(posts).toBe(3);
     });
 
-    it('deleteSSHKey: true when deleted, false when already gone; a failure is thrown, not hidden', async () => {
+    it('deleteSSHKey: gone once deleted, and no error when it is already; a failure is thrown, not hidden', async () => {
         const { fake, vps } = made();
         const key = await vps.addSSHKey(testPublicKey(), 'temp');
-        expect(await vps.deleteSSHKey(key.id)).toBe(true);
-        expect((await vps.listSSHKeys()).some((s) => s.id === key.id)).toBe(false);
-        expect(await vps.deleteSSHKey(key.id)).toBe(false);
+        await vps.deleteSSHKey(key);
+        expect(await vps.listSSHKeys()).toEqual([]);
+        await expect(vps.deleteSSHKey(key.id)).resolves.toBeUndefined();
         const down = new DigitalOcean({ apiKey: 'do-test', fetchImpl: (async () => { throw new TypeError('fetch failed'); }) as typeof fetch, sleep: noSleep });
-        await expect(down.deleteSSHKey(123)).rejects.toThrow(/fetch failed/);
+        await expect(down.deleteSSHKey('123')).rejects.toThrow(/fetch failed/);
         expect(fake.calls.filter((c) => c.method === 'DELETE')).toHaveLength(2);
     });
 
@@ -284,6 +281,6 @@ describe('DigitalOcean as a VPS host', () => {
         const e = await vps.waitUntilRunning(s.id, { timeoutMs: 20, intervalMs: 1 }).catch((x) => x);
         expect(e).toBeInstanceOf(ProviderError);
         expect(e).toMatchObject({ code: 'timeout', message: expect.stringMatching(new RegExp(`waiting for server ${s.id}: pending \\(new\\)`)) });
-        expect(await vps.deleteServerAndWait(s.id, fast)).toBe(true);
+        await vps.deleteServer(s.id, fast);
     });
 });

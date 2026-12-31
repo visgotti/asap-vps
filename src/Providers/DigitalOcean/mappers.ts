@@ -4,21 +4,17 @@
 // and the library's region and OS enums by DigitalOcean's names. Pure functions
 // of the raw records, typed by DigitalOceanTypes.
 
-import type { EnumTranslations } from '../../Core/BaseProvider';
-import { canonicalGpu, gpuName, located, regionTable, sshKeyFingerprint } from '../../Core/utils';
+import type { EnumsOf } from '../../Core/BaseProvider';
+import { canonicalGpu, gpuName, located, regionTable, sshKeyFingerprint, VolumeMountSource } from '../../Core/utils';
 import { COUNTRY_TYPES, MACHINE_TYPES } from '../../constants';
 import { DIGITALOCEAN_DATACENTERS } from './places';
-import type { Billing, ImageStatus, InitializedSSHKeyData, Offer, RefusableOption, Server, ServerImage, ServerStatus, Volume, VolumeStatus } from '../../types';
-import type { DigitalOceanDropletData, DigitalOceanDropletStatus, DigitalOceanRegionName, DigitalOceanGpuInfo, DigitalOceanImageData, DigitalOceanNetworkData, DigitalOceanNfsShare, DigitalOceanSizeData, DigitalOceanSSHData, DigitalOceanVolumeData } from './types';
+import type { Billing, ImageStatus, Offer, Server, ServerImage, ServerMount, ServerStatus, SSHKey, Volume, VolumeStatus } from '../../types';
+import type {
+    DigitalOceanDropletData, DigitalOceanDropletStatus, DigitalOceanGpuInfo, DigitalOceanImageData, DigitalOceanNetworkData, DigitalOceanNfsShare, DigitalOceanRegionName,
+    DigitalOceanSizeData, DigitalOceanSSHData, DigitalOceanTypes, DigitalOceanVolumeData,
+} from './types';
 
-export const DIGITALOCEAN_ID = 'digitalocean';
-
-/**
- * The createServer options DigitalOcean cannot honor: a container's (env,
- * command, ports, a registry login, a disk of its own) and a disk size (the
- * size slug fixes it). Left out of its CreateServerOptions, refused at run time.
- */
-export const DIGITALOCEAN_REFUSED = ['env', 'command', 'ports', 'registryAuth', 'volume', 'diskGb'] as const satisfies readonly RefusableOption[];
+export const DIGITALOCEAN_ID = 'digitalocean' as const;
 
 export const DROPLET_STATUS: Readonly<Record<DigitalOceanDropletStatus, ServerStatus>> = { new: 'pending', active: 'running', off: 'stopped', archive: 'terminated' };
 
@@ -31,7 +27,8 @@ export const DIGITALOCEAN_BILLING: Billing = Object.freeze({ incrementSeconds: 1
 
 /**
  * The library's enums by DigitalOcean's names: its regions and its Ubuntu
- * images (its GPU image of an Ubuntu depends on the size: DigitalOcean.cudaImages).
+ * images (GET /v2/images?type=distribution, 2026-12-30: none of 20.04 any
+ * more), its GPU image of an Ubuntu depending on the size (DigitalOcean.cudaImages).
  * The regions are its datacenters' (DIGITALOCEAN_DATACENTERS): each open one by
  * its own region, and a city by its first open datacenter (New York: nyc1, San
  * Francisco: sfo2, Amsterdam: ams3). The legacy ams2 and sfo1 have none.
@@ -39,11 +36,11 @@ export const DIGITALOCEAN_BILLING: Billing = Object.freeze({ incrementSeconds: 1
 export const DIGITALOCEAN_ENUMS = Object.freeze({
     regions: regionTable(DIGITALOCEAN_DATACENTERS, (d) => d.slug),
     machines: {
+        [MACHINE_TYPES.UBUNTU_26]: 'ubuntu-26-04-x64',
         [MACHINE_TYPES.UBUNTU_24]: 'ubuntu-24-04-x64',
         [MACHINE_TYPES.UBUNTU_22]: 'ubuntu-22-04-x64',
-        [MACHINE_TYPES.UBUNTU_20]: 'ubuntu-20-04-x64',
     },
-} as const satisfies EnumTranslations);
+} as const satisfies EnumsOf<DigitalOceanTypes>);
 
 /** Each datacenter's country, by its slug, and by its city's letters (the slug's): a datacenter the list does not have yet is in its city's country. */
 const DATACENTER_COUNTRIES = new Map<string, COUNTRY_TYPES>(DIGITALOCEAN_DATACENTERS.flatMap((d) => [[d.slug, d.country], [d.slug.replace(/\d+$/, ''), d.country]]));
@@ -68,7 +65,7 @@ function gpuOf(info: DigitalOceanGpuInfo, slug: string | undefined): string {
 }
 
 /** A size: its GPUs where it has `gpu_info`, else a machine without GPUs. */
-export function toOffer(s: DigitalOceanSizeData): Offer<DigitalOceanSizeData, DigitalOceanRegionName> {
+export function toOffer(s: DigitalOceanSizeData): Offer<DigitalOceanTypes> {
     const base = {
         provider: DIGITALOCEAN_ID,
         id: s.slug,
@@ -95,10 +92,11 @@ export function toOffer(s: DigitalOceanSizeData): Offer<DigitalOceanSizeData, Di
     };
 }
 
-export function toServer(d: DigitalOceanDropletData): Server<DigitalOceanDropletData, DigitalOceanRegionName> {
+export function toServer(d: DigitalOceanDropletData): Server<DigitalOceanTypes> {
     const ip = (list: DigitalOceanNetworkData[] | undefined, type: string) => list?.find((n) => n.type === type)?.ip_address;
     const info = d.gpu_info ?? d.size?.gpu_info;
     const publicIp = ip(d.networks?.v4, 'public');
+    const mounts = mountsOf(d);
     return {
         provider: DIGITALOCEAN_ID,
         id: String(d.id),
@@ -118,15 +116,15 @@ export function toServer(d: DigitalOceanDropletData): Server<DigitalOceanDroplet
         // Billed from creation to deletion, stopped or not.
         billingStartedAt: Date.parse(d.created_at) || undefined,
         billing: DIGITALOCEAN_BILLING,
-        // Its volumes: Block Storage by id (each mounted where the volume's mountPath says), and NFS shares by the tags it carries for them (with their paths).
-        ...(d.volume_ids?.length || nfsMounts(d.tags).length ? { mounts: [...(d.volume_ids ?? []).map((volumeId) => ({ volumeId })), ...nfsMounts(d.tags)] } : {}),
+        ...(mounts.length ? { mounts } : {}),
+        tags: (d.tags ?? []).filter((t) => !MOUNT_TAGS.some((mark) => t.startsWith(mark))),
         createdAt: Date.parse(d.created_at) || undefined,
         raw: d,
     };
 }
 
 /**
- * Where a droplet mounts a formatted volume: /mnt/<name>, each dash an
+ * Where DigitalOcean itself mounts a volume: /mnt/<name>, each dash an
  * underscore, as systemd names its mount units ('models-v2' ->
  * /mnt/models_v2; docs.digitalocean.com/products/volumes/how-to/create,
  * 2026-10-06, and seen live).
@@ -135,56 +133,41 @@ export function volumeMountPath(name: string): string {
     return `/mnt/${name.replace(/-/g, '_')}`;
 }
 
-/**
- * The tag createVolume gives a volume it formats, with the filesystem
- * (`asap-vps-fs:ext4`): DigitalOcean says a volume's filesystem only in its
- * create's answer; a read or a list answers `filesystem_type: ""` (seen live 2026-10-06).
- */
-export const FS_TAG = 'asap-vps-fs:';
+/** The tag a droplet carries for each volume it was created to mount: `<mark><volume id>:<path, hex>` (a tag takes no slash), marked by the volume's kind. */
+export const BLOCK_TAG = 'asap-vps-mount:';
+export const NFS_TAG = 'asap-vps-nfs:';
+const MOUNT_TAGS = [BLOCK_TAG, NFS_TAG];
 
-/** The filesystem a volume was formatted with, by DigitalOcean's word or the library's tag; undefined for a bare disk (or one formatted elsewhere, unsaid). */
-export function formattedAs(v: Pick<DigitalOceanVolumeData, 'filesystem_type' | 'tags'>): string | undefined {
-    return v.filesystem_type || (v.tags ?? []).find((t) => t.startsWith(FS_TAG))?.slice(FS_TAG.length) || undefined;
+export function mountTag(mark: typeof BLOCK_TAG | typeof NFS_TAG, volumeId: string, path: string): string {
+    return `${mark}${volumeId}:${Buffer.from(path, 'utf8').toString('hex')}`;
 }
 
-/**
- * The script (cloud-init user data, bash) that mounts the formatted volumes a
- * droplet is created with at their mountPath, at once and at every boot:
- * DigitalOcean mounts a volume by itself only on the first droplet it is
- * attached to (seen live 2026-10-06: a second droplet created with it had it
- * attached, not mounted). One already mounted there is left as it is (the
- * first droplet's, DigitalOcean's own); an unformatted volume is a bare disk,
- * not mounted. undefined when there is nothing to mount.
- */
-export function volumeMountScript(volumes: ReadonlyArray<Pick<DigitalOceanVolumeData, 'name' | 'filesystem_type' | 'tags'>>): string | undefined {
-    const formatted = volumes.filter((v) => formattedAs(v));
-    if (!formatted.length) return undefined;
-    const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-    return [
-        '#!/bin/bash',
-        '# asap-vps: mounts the droplet\'s volumes (CreateServerOptions.mounts) at their mountPath, now and at every boot.',
-        'cat > /var/lib/cloud/scripts/per-boot/asap-vps-volumes.sh <<\'ASAP_VPS_VOLUMES\'',
-        '#!/bin/bash',
-        'mount_volume() {',
-        '  device="/dev/disk/by-id/scsi-0DO_Volume_$1"',
-        '  for i in $(seq 1 60); do [ -e "$device" ] && break; sleep 2; done',
-        '  mkdir -p "$2"',
-        '  findmnt -n "$2" >/dev/null || mount -o defaults,nofail,discard,noatime "$device" "$2"',
-        '}',
-        ...formatted.map((v) => `mount_volume ${q(v.name)} ${q(volumeMountPath(v.name))}`),
-        'ASAP_VPS_VOLUMES',
-        'chmod 755 /var/lib/cloud/scripts/per-boot/asap-vps-volumes.sh',
-        '/var/lib/cloud/scripts/per-boot/asap-vps-volumes.sh',
-        '',
-    ].join('\n');
+/** The volumes `mark`'s tags say a droplet was created to mount, with their paths. */
+function tagged(tags: readonly string[] | null | undefined, mark: string): Array<Required<ServerMount>> {
+    return (tags ?? []).flatMap((t) => {
+        const m = t.startsWith(mark) ? /^([0-9a-f-]{36}):((?:[0-9a-f]{2})+)$/.exec(t.slice(mark.length)) : null;
+        return m ? [{ volumeId: m[1], path: Buffer.from(m[2], 'hex').toString('utf8') }] : [];
+    });
 }
 
-/**
- * A Block Storage volume as a volume. One that was formatted is mounted on
- * each droplet created with it (volumeMountPath, volumeMountScript); one that
- * was not is a bare disk.
- */
-export function toVolume(v: DigitalOceanVolumeData): Volume<DigitalOceanVolumeData, DigitalOceanRegionName> {
+/** The volumes a droplet has: the Block Storage attached to it, each where its tag says it is mounted, and the NFS shares its tags alone name. */
+function mountsOf(d: DigitalOceanDropletData): ServerMount[] {
+    const told = tagged(d.tags, BLOCK_TAG);
+    return [...(d.volume_ids ?? []).map((volumeId) => told.find((m) => m.volumeId === volumeId) ?? { volumeId }), ...tagged(d.tags, NFS_TAG)];
+}
+
+/** A Block Storage volume as a droplet mounts it (docs.digitalocean.com/products/volumes/how-to/mount). DigitalOcean mounts one by itself on the first droplet it is ever attached to, and on no other (seen live 2026-10-06). */
+export function blockMount(v: Pick<DigitalOceanVolumeData, 'name'>, path: string): VolumeMountSource {
+    return { source: `/dev/disk/by-id/scsi-0DO_Volume_${v.name}`, path, type: 'auto', options: 'defaults,nofail,discard,noatime' };
+}
+
+/** An NFS share as a droplet of one of its VPCs mounts it. */
+export function shareMount(s: Pick<DigitalOceanNfsShare, 'host' | 'mount_path'>, path: string): VolumeMountSource {
+    return { source: `${s.host}:${s.mount_path}`, path, type: 'nfs', options: '_netdev,nofail,nconnect=8,vers=4.1' };
+}
+
+/** A Block Storage volume as a volume, mounted unless told otherwise where DigitalOcean's own first mount of one is. */
+export function toVolume(v: DigitalOceanVolumeData): Volume<DigitalOceanTypes, DigitalOceanVolumeData> {
     const droplets = (v.droplet_ids ?? []).map(String);
     return {
         provider: DIGITALOCEAN_ID,
@@ -196,13 +179,13 @@ export function toVolume(v: DigitalOceanVolumeData): Volume<DigitalOceanVolumeDa
         providerStatus: droplets.length ? 'attached' : 'detached',
         shared: false,
         serverIds: droplets,
-        ...(formattedAs(v) ? { mountPath: volumeMountPath(v.name) } : {}),
+        mountPath: volumeMountPath(v.name),
         createdAt: Date.parse(v.created_at) || undefined,
         raw: v,
     };
 }
 
-export function toImage(i: DigitalOceanImageData): ServerImage<DigitalOceanImageData, DigitalOceanRegionName> {
+export function toImage(i: DigitalOceanImageData): ServerImage<DigitalOceanTypes> {
     // A droplet's snapshot list carries no status: a listed snapshot is ready.
     const word = i.status ?? 'available';
     const status: ImageStatus = word === 'available' ? 'available'
@@ -222,33 +205,18 @@ export function toImage(i: DigitalOceanImageData): ServerImage<DigitalOceanImage
     };
 }
 
-/** A key as asap-vps reports it: DigitalOcean's numeric id, and the SHA256 fingerprint. */
-export function toSSHKey(k: DigitalOceanSSHData): InitializedSSHKeyData {
+/** A key as asap-vps reports it, with its SHA256 fingerprint. */
+export function toSSHKey(k: DigitalOceanSSHData): SSHKey<DigitalOceanTypes> {
     let fingerprint = k.fingerprint;
     try {
         fingerprint = sshKeyFingerprint(k.public_key);
     } catch {
         // Keep DigitalOcean's own (MD5) fingerprint for a key this parser does not read.
     }
-    return { id: k.id, name: k.name, publicKey: k.public_key, fingerprint };
+    return { provider: DIGITALOCEAN_ID, id: String(k.id), name: k.name, publicKey: k.public_key, fingerprint };
 }
 
 // ── Network File Storage (shared volumes) ────────────────────────────────
-
-/** The tag a droplet carries for each NFS share it was created to mount: `asap-vps-nfs:<share id>:<path, hex>` (a tag takes no slash). */
-export const NFS_TAG = 'asap-vps-nfs:';
-
-export function nfsTag(shareId: string, path: string): string {
-    return `${NFS_TAG}${shareId}:${Buffer.from(path, 'utf8').toString('hex')}`;
-}
-
-/** The shares a droplet's tags say it mounts, with their paths. */
-export function nfsMounts(tags: readonly string[] | undefined): Array<{ volumeId: string, path: string }> {
-    return (tags ?? []).flatMap((t) => {
-        const m = /^asap-vps-nfs:([0-9a-f-]{36}):((?:[0-9a-f]{2})+)$/.exec(t);
-        return m ? [{ volumeId: m[1], path: Buffer.from(m[2], 'hex').toString('utf8') }] : [];
-    });
-}
 
 /**
  * A share's status as a volume's. INACTIVE is no failure: "the share exists but
@@ -257,8 +225,8 @@ export function nfsMounts(tags: readonly string[] | undefined): Array<{ volumeId
  */
 export const NFS_STATUS: Readonly<Record<string, VolumeStatus>> = Object.freeze({ CREATING: 'pending', ACTIVE: 'available', INACTIVE: 'unknown', FAILED: 'error', DELETED: 'deleting' });
 
-/** A Network File Storage share as a volume: shared, mounted by the library at the mount's path (default /mnt/<name>). DigitalOcean does not say which droplets mount it. */
-export function toNfsVolume(s: DigitalOceanNfsShare): Volume<DigitalOceanNfsShare, DigitalOceanRegionName> {
+/** A Network File Storage share as a volume. DigitalOcean does not say which droplets mount it. */
+export function toNfsVolume(s: DigitalOceanNfsShare): Volume<DigitalOceanTypes, DigitalOceanNfsShare> {
     return {
         provider: DIGITALOCEAN_ID,
         id: s.id,
@@ -272,30 +240,4 @@ export function toNfsVolume(s: DigitalOceanNfsShare): Volume<DigitalOceanNfsShar
         createdAt: Date.parse(s.created_at) || undefined,
         raw: s,
     };
-}
-
-/**
- * The script (cloud-init user data, bash) that mounts NFS shares at their
- * paths, at once and at every boot (an /etc/fstab line each, _netdev):
- * nfs-common installed where the image lacks it (waiting out a fresh
- * machine's apt lock), each mount tried until the network is up. undefined
- * when there is nothing to mount.
- */
-export function nfsMountScript(mounts: ReadonlyArray<{ share: Pick<DigitalOceanNfsShare, 'host' | 'mount_path'>, path: string }>): string | undefined {
-    if (!mounts.length) return undefined;
-    const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-    return [
-        '#!/bin/bash',
-        '# asap-vps: mounts the droplet\'s shared volumes (CreateServerOptions.mounts) over NFS, now and at every boot.',
-        'export DEBIAN_FRONTEND=noninteractive',
-        'apt_get() { for i in $(seq 1 60); do apt-get -o DPkg::Lock::Timeout=60 "$@" && return 0; sleep 10; done; return 1; }',
-        'command -v mount.nfs >/dev/null 2>&1 || { apt_get update -y; apt_get install -y nfs-common; }',
-        'mount_share() {',
-        '  mkdir -p "$2"',
-        '  grep -qs " $2 nfs " /etc/fstab || echo "$1 $2 nfs _netdev,nofail,nconnect=8,vers=4.1 0 0" >> /etc/fstab',
-        '  for i in $(seq 1 30); do findmnt -n "$2" >/dev/null && break; mount "$2" && break; sleep 5; done',
-        '}',
-        ...mounts.map((m) => `mount_share ${q(`${m.share.host}:${m.share.mount_path}`)} ${q(m.path)}`),
-        '',
-    ].join('\n');
 }

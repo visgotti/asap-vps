@@ -78,22 +78,23 @@ export function fakeBootId(server: string | number, n: number): string {
 }
 
 /**
- * A clock the waits advance, for a spec of how long something waits: while
- * it is installed Date.now() is the real time plus every pause `sleep` was
- * asked for (each on record in `slept`), so a wait of minutes ends at once
- * and reports the time it was told. `restore()` puts the real clock back.
+ * A clock that waits alone advance, for a spec of how long something waits:
+ * while it is installed Date.now() stands still but for the pauses `sleep` was
+ * asked for (each on record in `slept`), so a wait of minutes ends at once,
+ * after exactly the pauses it was told to make, however busy the machine is. A
+ * pause of no time moves it a millisecond, so a wait with no interval ends too.
+ * `restore()` puts the real clock back.
  */
 export function waitingClock() {
-    const real = Date.now.bind(Date);
     const now = Date.now;
     const slept: number[] = [];
-    let offset = 0;
-    Date.now = () => real() + offset;
+    let time = Date.now();
+    Date.now = () => time;
     return {
         slept,
         sleep: async (ms: number) => {
             slept.push(ms);
-            offset += ms;
+            time += Math.max(1, ms);
         },
         restore: () => {
             Date.now = now;
@@ -142,13 +143,15 @@ export function readRequest(calls: FakeCall[], url: string | URL | Request, init
  * What one run of a container's command prints with `echo "..."`, its `$VARS`
  * read from the environment the container was given, or set by the command to
  * a fresh UUID (`BOOT=$(cat /proc/sys/kernel/random/uuid)`: a new one each run,
- * as a real container's would be): a fake container's log shows them all.
+ * as a real container's would be), and with `cat` of a file of `files` (what
+ * its start wrote before the command): a fake container's log shows them all.
  */
-export function echoed(command: unknown, env: Record<string, unknown> = {}): string[] {
+export function echoed(command: unknown, env: Record<string, unknown> = {}, files: Record<string, string> = {}): string[] {
     const text = Array.isArray(command) ? command.join(' ') : String(command ?? '');
     const vars: Record<string, unknown> = { ...env };
     for (const m of text.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)=\$\(cat \/proc\/sys\/kernel\/random\/uuid\)/g)) vars[m[1]] = randomUUID();
-    return [...text.matchAll(/\becho\s+"([^"]*)"/g)].map((m) => m[1].replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (_, name) => String(vars[name] ?? '')));
+    return [...text.matchAll(/\becho\s+"([^"]*)"|\bcat\s+(\/[^\s;)]+)/g)].flatMap((m) => (m[2] !== undefined ? files[m[2]] ?? []
+        : m[1].replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (_, name) => String(vars[name] ?? ''))));
 }
 
 /** A fresh OpenSSH ed25519 public key line. */

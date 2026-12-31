@@ -6,7 +6,7 @@
 // the GPU's own checks. DigitalOcean's API is the same for both, so this proves
 // every code path but the GPU's for cents, whatever GPU stock there is. Runs only
 // when asked:
-//   ASAP_VPS_LIVE=digitalocean-cpu npm run test:live     (or npm run test:do:cpu)
+//   npm run test:live -- digitalocean-cpu DigitalOceanCpu
 // The account needs one free droplet slot, checked first (the production account).
 
 import { describeGpuLifecycle, liveLifecycle } from '../../testing/lifecycle';

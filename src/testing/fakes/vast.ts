@@ -18,7 +18,7 @@
 // (FAKE_SNAPSHOTS: a fake registry of the account's). Failures carry {success: false, error, msg}.
 
 import { fakeRegistry } from './registry';
-import { echoed, fakeBootId, FakeApi, json, readRequest, scriptKeys, startsSshd } from './util';
+import { echoed, fakeBootId, FakeApi, json, readRequest, scriptKeys, startsSshd, userDataFiles } from './util';
 
 /** A registry of the account's with a repository snapshots are pushed to, and a login that can push to it. */
 export const FAKE_SNAPSHOTS = { server: 'registry.fake', repository: 'acme/snapshots', username: 'pusher', password: 'push-secret' };
@@ -37,6 +37,9 @@ const ASKS = [
     // A card with more than 40 GB: a VRAM filter has something to keep, not just something to drop.
     { id: 106, gpu_name: 'RTX A6000', num_gpus: 1, gpu_ram: 49140, dph_total: 0.49, min_bid: 0.3, geolocation: 'Oregon, US', rentable: true,
         cuda_max_good: 12.8, reliability: 0.99, verified: true, machine_id: 16, cpu_cores_effective: 16, cpu_ram: 131072, disk_space: 500 },
+    // Two of that card on one machine.
+    { id: 107, gpu_name: 'RTX A6000', num_gpus: 2, gpu_ram: 49140, dph_total: 0.98, min_bid: 0.6, geolocation: 'Oregon, US', rentable: true,
+        cuda_max_good: 12.8, reliability: 0.99, verified: true, machine_id: 17, cpu_cores_effective: 32, cpu_ram: 262144, disk_space: 1000 },
 ];
 
 /** What Vast reports per machine and filters on (gpu_arch, compute_cap: 890 for sm_89). */
@@ -95,7 +98,9 @@ export function fakeVast(o: { token?: string, bootReads?: number, stopReads?: nu
     const containerRun = (i: any): string => {
         const gpus = String(i.image_args ?? '').includes('nvidia-smi')
             ? Array.from({ length: Number(i.num_gpus ?? 1) }, (_, k) => `GPU ${k}: NVIDIA ${i.gpu_name} (UUID: GPU-9a8b7c6d-${k})\n`).join('') : '';
-        return `${gpus}${echoed(i.image_args, Object.fromEntries(i.extra_env ?? [])).map((l) => `${l}\n`).join('')}`;
+        // With an entrypoint of its own the command is what that hands over to: `sh -c <start> asap-vps <command...>`.
+        const command = i.onstart === 'sh' ? i.image_args?.slice(3) : i.image_args;
+        return `${gpus}${echoed(command, Object.fromEntries(i.extra_env ?? []), userDataFiles(i.onstart === 'sh' ? i.image_args?.[1] : '')).map((l) => `${l}\n`).join('')}`;
     };
     /** A start or a reboot runs the container again: the log keeps every run, as docker's does. */
     const rerun = (id: string) => {
@@ -393,7 +398,7 @@ export function fakeVast(o: { token?: string, bootReads?: number, stopReads?: nu
                 && (port === undefined || x.ports?.['22/tcp']?.some((m: { HostPort: string }) => Number(m.HostPort) === port)));
             const start = i?.onstart === 'sh' && i.image_args?.[0] === '-c' ? i.image_args[1] : undefined;
             if (!i || !i.ports?.['22/tcp'] || !startsSshd(start)) return undefined;
-            return { bootId: fakeBootId(i.id, i.boots ?? 1), files: {}, keys: scriptKeys(start, 'root') ?? [] };
+            return { bootId: fakeBootId(i.id, i.boots ?? 1), files: userDataFiles(start), keys: scriptKeys(start, 'root') ?? [] };
         },
     };
     return api;

@@ -7,7 +7,7 @@
 // is deleted and the volume kept, until deleteVolume. Runs only when asked,
 // with the secret key and the Project in .env.test (or
 // ~/.config/asap-vps/credentials.env), as the other Scaleway live suites do:
-//   ASAP_VPS_LIVE=scaleway-vps npx jest --config jest.live.config.js ScalewayDisks.live
+//   npm run test:live -- scaleway-vps ScalewayDisks
 // What the run creates is named after it and deleted at the end (the volume
 // after the server, so nothing holds it); the watchdog (src/testing/live.ts)
 // deletes the server if the run dies, and the audit at the end
@@ -21,10 +21,10 @@ import {
     trackSSHKeys, trackVolumes,
 } from '../../testing/live';
 import { AuditedScaleway, describeScalewayAudit } from '../../testing/scalewayAudit';
-import type { Server, Volume } from '../../types';
-import { GB, MOUNT_TAG } from './mappers';
+import type { Volume } from '../../types';
+import { BLOCK_TAG, GB, mountTag } from './mappers';
 import { Scaleway } from './Scaleway';
-import type { ScalewayBlockVolume, ScalewayServer, ScalewayZone } from './types';
+import type { ScalewayBlockVolume, ScalewayTypes, ScalewayZone } from './types';
 
 const requested = liveRequested('scaleway-vps');
 const { freeOnly } = liveOptions();
@@ -39,7 +39,7 @@ const ROOT_GB = 20;
 let host: AuditedScaleway | undefined;
 
 (requested ? describe : describe.skip)(`Scaleway disks: diskGb, and a volume attached and detached while the server runs, against the live API${
-    requested ? '' : ' (set ASAP_VPS_LIVE=scaleway-vps to run it: it creates a real Instance and volume)'}`, () => {
+    requested ? '' : ' (npm run test:live -- scaleway-vps runs it: it creates a real Instance and volume)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     /** The same account through Scaleway, which lists and deletes everything: the teardown. */
@@ -49,8 +49,8 @@ let host: AuditedScaleway | undefined;
     let volumeIds = new Set<string>();
     let keyIds = new Set<string>();
     let zone: ScalewayZone;
-    let made: ProvisionResult<Server<ScalewayServer>>;
-    let volume: Volume<ScalewayBlockVolume>;
+    let made: ProvisionResult<ScalewayTypes>;
+    let volume: Volume<ScalewayTypes, ScalewayBlockVolume>;
     const p = () => host!;
     const sh = (command: string) => sshRun(made.server, made.sshKeyData.privateKey, command, SSH_RETRY);
     /** The server's disks, by name (lsblk), and the one of `volume` (by its id in /dev/disk/by-id, once it shows up). */
@@ -107,7 +107,7 @@ let host: AuditedScaleway | undefined;
             sshKeyName: runName,
             wait: WAIT,
             sshRetry: SSH_RETRY,
-        }, () => undefined) as ProvisionResult<Server<ScalewayServer>>;
+        }, () => undefined);
         // The root volume, as the server holds it and as the Block Storage API reads it.
         const root = made.server.raw.volumes['0'];
         expect(root.volume_type).toBe('sbs_volume');
@@ -128,7 +128,7 @@ let host: AuditedScaleway | undefined;
         expect(await p().getVolume(volume.id)).toMatchObject({ status: 'attached', serverIds: [server.id] });
         const attached = await p().getServer(server.id);
         expect(attached?.mounts).toEqual([{ volumeId: volume.id }]);
-        expect(attached?.raw.tags).toContain(`${MOUNT_TAG}${volume.id.split('/')[1]}`);
+        expect(attached?.raw.tags).toContain(mountTag(BLOCK_TAG, volume.raw.id));
         const device = await deviceOf(volume);
         expect(device).toMatch(/^\/dev\/[a-z0-9]+$/);
         expect((await disks()).filter((d) => !before.includes(d))).toEqual([device.slice('/dev/'.length)]);
@@ -141,7 +141,7 @@ let host: AuditedScaleway | undefined;
         const detached = await p().getServer(server.id);
         expect(detached).toMatchObject({ status: 'running' });
         expect(detached?.mounts ?? []).toEqual([]);
-        expect(detached?.raw.tags ?? []).not.toContain(`${MOUNT_TAG}${volume.id.split('/')[1]}`);
+        expect(detached?.raw.tags ?? []).not.toContain(mountTag(BLOCK_TAG, volume.raw.id));
         expect(await sh(`for i in $(seq 1 30); do lsblk -dn -o NAME | grep -qx ${device.slice('/dev/'.length)} || break; sleep 2; done; lsblk -dn -o NAME`))
             .not.toMatch(new RegExp(`^${device.slice('/dev/'.length)}$`, 'm'));
 
@@ -150,9 +150,19 @@ let host: AuditedScaleway | undefined;
         expect(await sh(`mount ${again} /mnt/data && cat /mnt/data/marker && umount /mnt/data`)).toBe(`asap-vps-wrote=${runName}`);
     }, 20 * 60_000);
 
-    paid('the server goes; the volume it held stays, until deleteVolume', async () => {
-        expect(await p().deleteServerAndWait(made.server.id, WAIT)).toBe(true);
+    paid('the server goes; the volume it held stays, and a second server created with it has it mounted at the path asked for, the file on it; then deleteVolume', async () => {
+        const { offerId } = made.server;
+        await p().deleteServer(made.server, WAIT);
         expect(await p().getVolume(volume.id)).toMatchObject({ status: 'available', serverIds: [] });
+        made = await new ServerProvisioner(p()).provision({
+            serverOptions: { name: `${runName}-b`, offer: offerId!, region: zone, mounts: [{ volume, path: '/data' }] },
+            sshKeyName: `${runName}-b`,
+            wait: WAIT,
+            sshRetry: SSH_RETRY,
+        }, () => undefined);
+        expect(made.server.mounts).toEqual([{ volumeId: volume.id, path: '/data' }]);
+        expect(await sh('cloud-init status --wait >/dev/null 2>&1 || true; findmnt -n -o FSTYPE /data && cat /data/marker')).toBe(`ext4\nasap-vps-wrote=${runName}`);
+        await p().deleteServer(made.server, WAIT);
         await p().deleteVolume(volume.id);
         expect(await p().getVolume(volume.id)).toBeNull();
     }, 15 * 60_000);

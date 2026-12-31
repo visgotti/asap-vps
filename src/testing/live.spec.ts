@@ -224,9 +224,9 @@ describe('watchdog', () => {
         const fake = fakeLambda();
         const p = new LambdaCloud({ apiKey: 'lambda-test', fetchImpl: fake.fetchImpl, sleep: noSleep });
         const [key] = await p.listSSHKeys();
-        const mine = await p.createServer({ name: runName, offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: [key.id] });
-        const mine2 = await p.createServer({ name: `${runName}-2`, offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: [key.id] });
-        const other = await p.createServer({ name: `${RUN_PREFIX}another-run`, offer: 'gpu_1x_a10', region: 'us-east-1', sshKeyIds: [key.id] });
+        const mine = await p.createServer({ name: runName, offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: [key] });
+        const mine2 = await p.createServer({ name: `${runName}-2`, offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: [key] });
+        const other = await p.createServer({ name: `${RUN_PREFIX}another-run`, offer: 'gpu_1x_a10', region: 'us-east-1', sshKeys: [key] });
         await p.addSSHKey(testPublicKey(), runName);
         return { p, fake, mine, mine2, other };
     }
@@ -309,7 +309,7 @@ describe('watchdog', () => {
             else process.env.RUNPOD_API_KEY = key;
             for (const f of [...Object.values(files), ...Object.values(broken)]) rmSync(f, { force: true });
         }
-    }, 60_000);
+    }, 5 * 60_000);
 });
 
 describe('live selection and credentials', () => {
@@ -357,7 +357,7 @@ describe('live selection and credentials', () => {
     });
 
     it('.env.template copied as it is sets no key: every provider is skipped, and the credentials file\'s keys are the ones used', () => {
-        const names = Object.values(PROVIDERS).flatMap((i) => [i.keyEnv, ...Object.values(('paramsEnv' in i ? i.paramsEnv : undefined) ?? {})]);
+        const names = Object.values(PROVIDERS).flatMap((i) => Object.values<string>(i.env));
         const saved = Object.fromEntries(names.map((n) => [n, process.env[n]]));
         const dir = mkdtempSync(join(tmpdir(), 'asap-vps-template-'));
         try {

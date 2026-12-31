@@ -6,7 +6,7 @@
 // machine for a few minutes, under ASAP_VPS_LIVE_MAX_PRICE (default $1/h). Runs
 // only when asked, with the Vast key and the Scaleway key and Project in
 // .env.test (or ~/.config/asap-vps/credentials.env):
-//   ASAP_VPS_LIVE=vast npx jest --config jest.live.config.js VastRegistry.live
+//   npm run test:live -- vast VastRegistry
 // The instance and the registry are named after the run and deleted at the
 // end, verified; the watchdog (src/testing/live.ts) deletes the instance if the run dies.
 
@@ -15,7 +15,7 @@ import { AuthError, CapacityError, ProviderError } from '../../errors';
 import { liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, startWatchdog, sweepLeftovers, teardown } from '../../testing/live';
 import { makePrivateRegistry, PrivateRegistry, sweepPrivateRegistries } from '../../testing/privateRegistry';
 import type { Server } from '../../types';
-import type { VastInstance } from './types';
+import type { VastTypes } from './types';
 import { VastAI } from './VastAI';
 
 const requested = liveRequested('vast');
@@ -24,7 +24,7 @@ const paid = freeOnly ? it.skip : it;
 const WAIT = { intervalMs: 10_000, timeoutMs: 15 * 60_000 };
 
 (requested ? describe : describe.skip)(`Vast registryAuth: an instance from a private image, against the live APIs${
-    requested ? '' : ' (set ASAP_VPS_LIVE=vast to run it: it rents a real GPU machine and makes a registry)'}`, () => {
+    requested ? '' : ' (npm run test:live -- vast runs it: it rents a real GPU machine and makes a registry)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     let p: VastAI;
@@ -63,18 +63,17 @@ const WAIT = { intervalMs: 10_000, timeoutMs: 15 * 60_000 };
     }, 15 * 60_000);
 
     paid('an instance pulls the private image with the pull-only login and runs its command', async () => {
-        let s: Server<VastInstance> | undefined;
+        let s: Server<VastTypes> | undefined;
         for (const offer of (await p.listOffers({ maxPricePerHour })).slice(0, 8)) {
-            let made: Server<VastInstance> | undefined;
+            let made: Server<VastTypes> | undefined;
             try {
-                made = await p.createServer({ name: runName, offer, image: registry!.image, registryAuth: registry!.pullAuth,
-                    command: ['sh', '-c', `echo "asap-vps-private=${runName}"; sleep 3600`] });
+                made = await p.createServer({ name: runName, offer, container: { image: registry!.image, registryAuth: registry!.pullAuth, command: ['sh', '-c', `echo "asap-vps-private=${runName}"; sleep 3600`] } });
                 s = await p.waitUntilRunning(made.id, WAIT);
                 break;
             } catch (e) {
                 if (!(e instanceof CapacityError) && !(made && e instanceof ProviderError)) throw e;
                 // A dead host (its container never starts): delete it, verified, and try the next machine.
-                if (made) expect(await p.deleteServerAndWait(made.id, WAIT)).toBe(true);
+                if (made) await p.deleteServer(made.id, WAIT);
             }
         }
         if (!s) throw new Error('no offer could be rented and started');
@@ -84,6 +83,6 @@ const WAIT = { intervalMs: 10_000, timeoutMs: 15 * 60_000 };
             logs = await p.getServerLogs(s.id).catch(() => '');
         }
         expect(logs).toContain(`asap-vps-private=${runName}`);
-        expect(await p.deleteServerAndWait(s.id, WAIT)).toBe(true);
+        await p.deleteServer(s.id, WAIT);
     }, 45 * 60_000);
 });

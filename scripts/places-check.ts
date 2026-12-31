@@ -246,15 +246,15 @@ export type Source = { title: string, keyEnv?: string, check: (apiKey: string) =
 
 export const SOURCES: Record<string, Source> = {
     digitalocean: {
-        title: 'DigitalOcean: GET /v2/regions against DIGITALOCEAN_DATACENTERS', keyEnv: PROVIDERS.digitalocean.keyEnv,
+        title: 'DigitalOcean: GET /v2/regions against DIGITALOCEAN_DATACENTERS', keyEnv: PROVIDERS.digitalocean.env.apiKey,
         check: async (apiKey) => checkDigitalOcean(await new DigitalOceanApi({ apiKey }).all<DigitalOceanRegionData>('/v2/regions', 'regions')),
     },
     runpod: {
-        title: 'RunPod: GET /v2/catalog/datacenters against RUNPOD_DATA_CENTERS', keyEnv: PROVIDERS.runpod.keyEnv,
+        title: 'RunPod: GET /v2/catalog/datacenters against RUNPOD_DATA_CENTERS', keyEnv: PROVIDERS.runpod.env.apiKey,
         check: async (apiKey) => checkRunPod((await new RunPodApi({ apiKey }).call<{ dataCenters: ListedDataCenter[] }>('GET', '/v2/catalog/datacenters')).dataCenters),
     },
     lambda: {
-        title: 'Lambda: GET /api/v1/regions against LAMBDA_REGIONS', keyEnv: PROVIDERS.lambda.keyEnv,
+        title: 'Lambda: GET /api/v1/regions against LAMBDA_REGIONS', keyEnv: PROVIDERS.lambda.env.apiKey,
         check: async (apiKey) => checkLambda((await new LambdaApi({ apiKey }).call<{ data: Array<{ name: string, description: string }> }>('GET', '/api/v1/regions')).data),
     },
     scaleway: {
@@ -265,7 +265,7 @@ export const SOURCES: Record<string, Source> = {
         },
     },
     vast: {
-        title: 'Vast.ai: a new sample of POST /api/v0/bundles/ against VAST_LOCATIONS', keyEnv: PROVIDERS.vast.keyEnv,
+        title: 'Vast.ai: a new sample of POST /api/v0/bundles/ against VAST_LOCATIONS', keyEnv: PROVIDERS.vast.env.apiKey,
         check: async (apiKey) => checkVast(await sampleVast(new VastApi({ apiKey }))),
     },
     countries: {

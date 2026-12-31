@@ -1,35 +1,39 @@
 // What each provider's types promise, held by the compiler: ts-jest type-checks
 // this file, so a `@ts-expect-error` line whose error goes away (an option a
 // platform cannot honor, back in its type) fails the suite, as does a line
-// below that stops compiling. Each provider's createServer offers only the
-// options it honors, createVolume asks for a size only where the platform
-// sizes volumes, a mount takes a path only where the platform mounts at one,
-// every record's `raw` is the platform's own, a query's shared values (its
-// kinds, GPU vendors and GPU names) are the library's on every provider, and a
-// `region` is offered each provider's pick of the library's places: all
-// without a cast.
+// below that stops compiling. Every provider's createServer takes the same
+// options; an `image` and a `region` are each provider's pick of the library's
+// names; createVolume and createEndpoint take what the platform makes; every
+// call that names a record takes the record or its id; every record's `raw` is
+// the platform's own; and a query's shared values (its kinds, GPU vendors and
+// GPU names) are the library's on every provider: all without a cast.
 
 import type { DigitalOcean } from './DigitalOcean/DigitalOcean';
 import type { DigitalOceanNfsShare, DigitalOceanRegionName, DigitalOceanTypes, DigitalOceanVolumeData } from './DigitalOcean/types';
 import type { LambdaCloud } from './LambdaCloud/LambdaCloud';
-import type { LambdaFilesystem, LambdaRegionName, LambdaTypes } from './LambdaCloud/types';
-import type { AnyProvider } from './registry';
+import type { LambdaRegionName, LambdaTypes } from './LambdaCloud/types';
+import type { Provider, ProviderId, ProviderOf } from './registry';
 import type { RunPod } from './RunPod/RunPod';
-import type { RunPodNetworkVolume, RunPodRegionName, RunPodTypes } from './RunPod/types';
+import type { RunPodRegionName, RunPodTypes } from './RunPod/types';
 import type { Scaleway } from './Scaleway/Scaleway';
 import type { ScalewayBlockVolume, ScalewayCountry, ScalewayFileSystem, ScalewayRegion, ScalewayRegionName, ScalewayTypes, ScalewayZone } from './Scaleway/types';
-import type { VastImage, VastRegionName, VastTypes, VastVolume } from './VastAI/types';
+import type { VastRegionName, VastTypes } from './VastAI/types';
 import type { DIGITALOCEAN_DATACENTERS } from './DigitalOcean/places';
 import type { LAMBDA_REGIONS } from './LambdaCloud/places';
 import type { RUNPOD_DATA_CENTERS } from './RunPod/places';
 import type { VastAI } from './VastAI/VastAI';
 import { supports } from '../capabilities';
 import type { TypesOf } from '../capabilities';
-import type { BaseProvider } from '../Core/BaseProvider';
 import { COMPUTE_KINDS, COUNTRY_TYPES, CUDA_TYPES, MACHINE_TYPES, REGION_COUNTRIES, REGION_TYPES } from '../constants';
+import { ServerProvisioner } from '../Core/ServerProvisioner';
 import type { GpuName } from '../Core/utils';
-import type { ComputeKind, CreateServerOptions, ImageSpec, OfferQuery, PlatformTypes, RegionChoice, ServerImage, ServerListOptions, Volume } from '../types';
+import type {
+    ComputeKind, CreateEndpointOptions, CreateServerOptions, CreateVolumeOptions, Endpoint, ImageSpec, Offer, OfferQuery, PlatformTypes, RegionChoice, Server, ServerImage,
+    ServerListOptions, SSHKey, Volume,
+} from '../types';
 
+/** Every provider's class, as a union: a check on it is made of each. */
+type Each = { [K in ProviderId]: ProviderOf<K> }[ProviderId];
 type ServerOptions<P extends { createServer(o: never): unknown }> = Parameters<P['createServer']>[0];
 type VolumeOptions<P extends { createVolume(o: never): unknown }> = Parameters<P['createVolume']>[0];
 /** Whether A and B are the same type (not just assignable either way). */
@@ -64,67 +68,96 @@ const isTrue = <T extends true>(): void => undefined;
 const base = { name: 'n', offer: 'o' };
 
 describe('types: each provider offers what its platform honors', () => {
-    it('createServer: a container takes a registry login and no cloud-init; a VM the reverse', () => {
-        accepts<ServerOptions<RunPod>>({ ...base, image: 'ghcr.io/acme/app:1', registryAuth: { username: 'u', password: 'p' }, env: { A: 'b' }, ports: ['8888/http'] });
-        accepts<ServerOptions<VastAI>>({ ...base, image: 'ghcr.io/acme/app:1', registryAuth: { username: 'u', password: 'p', server: 'ghcr.io' } });
-        accepts<ServerOptions<DigitalOcean>>({ ...base, userData: '#cloud-config', tags: ['t'] });
-        accepts<ServerOptions<Scaleway>>({ ...base, userData: '#cloud-config', diskGb: 40 });
-        accepts<ServerOptions<LambdaCloud>>({ ...base, userData: '#cloud-config', sshKeyIds: ['k'] });
+    it('createServer: the same options on every provider; what one platform alone has is in its providerOptions, typed', () => {
+        const all = {
+            ...base, sshKeys: ['k'], userData: '#!/bin/sh\necho hi', diskGb: 40, tags: ['t'], mounts: [{ volume: 'v', path: '/models' }],
+            container: { image: 'ghcr.io/acme/app:1', command: ['serve'], env: { A: 'b' }, ports: ['8888/http'], registryAuth: { username: 'u', password: 'p' }, minCudaVersion: '12.8' },
+        };
+        accepts<ServerOptions<DigitalOcean>>(all);
+        accepts<ServerOptions<RunPod>>(all);
+        accepts<ServerOptions<VastAI>>(all);
+        accepts<ServerOptions<LambdaCloud>>(all);
+        accepts<ServerOptions<Scaleway>>(all);
+        // Not one of them is missing from a provider's type, and none has an option of its own beside them.
+        type Missing<P> = P extends { createServer(o: infer O): unknown } ? Exclude<keyof CreateServerOptions, keyof O> : never;
+        type Own<P> = P extends { createServer(o: infer O): unknown } ? Exclude<keyof O, keyof CreateServerOptions> : never;
+        isTrue<Equal<[Missing<Each>, Own<Each>], [never, never]>>();
+        // A name and an offer are enough, but where the platform cannot do without another.
+        accepts<ServerOptions<DigitalOcean>>(base);
+        accepts<ServerOptions<RunPod>>(base);
+        accepts<ServerOptions<VastAI>>(base);
+        accepts<ServerOptions<Scaleway>>(base);
+        // @ts-expect-error Lambda's launch takes an SSH key
+        accepts<ServerOptions<LambdaCloud>>(base);
+        // @ts-expect-error how a container runs is said in `container`
+        accepts<ServerOptions<RunPod>>({ ...base, env: { A: 'b' } });
+        // @ts-expect-error how many GPUs is the offer's to say
+        accepts<ServerOptions<RunPod>>({ ...base, gpuCount: 2 });
 
-        // @ts-expect-error a pod has no cloud-init
-        accepts<ServerOptions<RunPod>>({ ...base, userData: '#cloud-config' });
-        // The keys that log in are named on every provider, a container platform's included.
-        accepts<ServerOptions<VastAI>>({ ...base, image: 'ghcr.io/acme/app:1', command: ['serve'], sshKeyIds: ['k'] });
-        accepts<ServerOptions<RunPod>>({ ...base, image: 'ghcr.io/acme/app:1', command: ['serve'], sshKeyIds: ['k'] });
-        // @ts-expect-error a Vast instance has no tags
-        accepts<ServerOptions<VastAI>>({ ...base, tags: ['t'] });
-        // @ts-expect-error a droplet runs no container: no registry login
-        accepts<ServerOptions<DigitalOcean>>({ ...base, registryAuth: { username: 'u', password: 'p' } });
-        // @ts-expect-error Lambda's instance type fixes its disk
-        accepts<ServerOptions<LambdaCloud>>({ ...base, diskGb: 100 });
-        // @ts-expect-error a Scaleway Instance takes no container environment
-        accepts<ServerOptions<Scaleway>>({ ...base, env: { A: 'b' } });
+        accepts<ServerOptions<DigitalOcean>>({ ...base, providerOptions: { monitoring: true, a_field_of_tomorrow: 1 } });
+        // @ts-expect-error a flag of the platform's own request, typed
+        accepts<ServerOptions<DigitalOcean>>({ ...base, providerOptions: { monitoring: 'yes' } });
     });
 
-    it('image: the library\'s names on every platform, as enum members or as their values; a version the enums do not have is not one', () => {
-        const spec = { os: MACHINE_TYPES.UBUNTU_24, cuda: CUDA_TYPES.CUDA_12_8 };
+    it('image: the library\'s names, as enum members or as their values, the ones the platform has; its own name for one is an { id }', () => {
+        const spec = { os: MACHINE_TYPES.UBUNTU_24, cuda: CUDA_TYPES.CUDA_12_8 } as const;
+        const lambda = { ...base, sshKeys: ['k'] };
         accepts<ServerOptions<RunPod>>({ ...base, image: spec });
-        accepts<ServerOptions<VastAI>>({ ...base, image: MACHINE_TYPES.UBUNTU_24 });
+        accepts<ServerOptions<VastAI>>({ ...base, image: MACHINE_TYPES.UBUNTU_20 });
         accepts<ServerOptions<DigitalOcean>>({ ...base, image: { os: 'ubuntu24', cuda: '12.8' } });
         accepts<ServerOptions<Scaleway>>({ ...base, image: { os: 'ubuntu22' }, container: { image: spec } });
-        accepts<ServerOptions<LambdaCloud>>({ ...base, image: 'lambda-stack-24-04', container: { image: MACHINE_TYPES.UBUNTU_22 } });
+        accepts<ServerOptions<LambdaCloud>>({ ...lambda, image: 'ubuntu22', container: { image: MACHINE_TYPES.UBUNTU_26 } });
         accepts<CreateServerOptions>({ ...base, image: spec });
         accepts<Parameters<RunPod['createEndpoint']>[0]>({ name: 'e', container: { image: spec } });
+        // An image of the account's, as its record or its id; the platform's own name for one.
+        const own = (image: ServerImage<DigitalOceanTypes>) => [accepts<ServerOptions<DigitalOcean>>({ ...base, image }), accepts<ServerOptions<DigitalOcean>>({ ...base, image: { id: image.id } })];
+        expect(typeof own).toBe('function');
+        accepts<ServerOptions<LambdaCloud>>({ ...lambda, image: { id: 'lambda-stack-24-04' } });
 
+        // @ts-expect-error a platform's own name is not one of the library's: { id: 'lambda-stack-24-04' }
+        accepts<ServerOptions<LambdaCloud>>({ ...lambda, image: 'lambda-stack-24-04' });
+        // @ts-expect-error nor is a registry's: container: { image: 'ghcr.io/acme/app:1' }
+        accepts<ServerOptions<RunPod>>({ ...base, image: 'ghcr.io/acme/app:1' });
+        // @ts-expect-error DigitalOcean has no Ubuntu 20.04 any more
+        accepts<ServerOptions<DigitalOcean>>({ ...base, image: MACHINE_TYPES.UBUNTU_20 });
+        // @ts-expect-error its NVIDIA images are Ubuntu 24.04
+        accepts<ServerOptions<DigitalOcean>>({ ...base, image: { os: 'ubuntu22', cuda: '12.8' } });
+        // @ts-expect-error Scaleway has no GPU OS image of Ubuntu 20.04, though it has a plain one
+        accepts<ServerOptions<Scaleway>>({ ...base, image: { os: 'ubuntu20', cuda: '12.8' } });
+        accepts<ServerOptions<Scaleway>>({ ...base, image: { os: 'ubuntu20' } });
         // @ts-expect-error there is no CUDA 12.7
         accepts<ImageSpec>({ os: 'ubuntu24', cuda: '12.7' });
         // @ts-expect-error not an Ubuntu the library names
-        accepts<ImageSpec>({ os: 'ubuntu26' });
+        accepts<ImageSpec>({ os: 'ubuntu25' });
         // @ts-expect-error a spec names its Ubuntu
         accepts<ImageSpec>({ cuda: '12.8' });
         // @ts-expect-error cuda is a version, not a flag
         accepts<ServerOptions<RunPod>>({ ...base, image: { os: 'ubuntu24', cuda: true } });
     });
 
-    it('container: one shape on every platform, its login inside it; a VM runs it with Docker beside its own user data', () => {
-        const container = { image: 'ghcr.io/acme/app:1', env: { A: 'b' }, command: ['serve'], ports: ['8000/tcp'], registryAuth: { username: 'u', password: 'p' } };
-        accepts<ServerOptions<RunPod>>({ ...base, container });
-        accepts<ServerOptions<VastAI>>({ ...base, container });
-        accepts<ServerOptions<DigitalOcean>>({ ...base, container, userData: '#cloud-config' });
-        accepts<ServerOptions<Scaleway>>({ ...base, container, image: 'ubuntu_noble' });
-        accepts<ServerOptions<LambdaCloud>>({ ...base, container, sshKeyIds: ['k'] });
-
+    it('container: one shape on every platform, its login inside it', () => {
         // @ts-expect-error a container names its image
         accepts<ServerOptions<DigitalOcean>>({ ...base, container: { env: { A: 'b' } } });
         // @ts-expect-error an env value is a string
         accepts<ServerOptions<Scaleway>>({ ...base, container: { image: 'x', env: { A: 1 } } });
         // @ts-expect-error a command is its words, not one string
-        accepts<ServerOptions<LambdaCloud>>({ ...base, container: { image: 'x', command: 'serve --port 8000' } });
+        accepts<ServerOptions<LambdaCloud>>({ ...base, sshKeys: ['k'], container: { image: 'x', command: 'serve --port 8000' } });
     });
 
-    it('createEndpoint: only where the platform has serverless, its own fields typed', () => {
+    it('createEndpoint: only where the platform has serverless, with what it honors, its own fields typed', () => {
         type Create<P> = P extends { createEndpoint(o: infer O): unknown } ? O : never;
+        const login = { image: 'ghcr.io/acme/app:1', registryAuth: { username: 'u', password: 'p' } };
         accepts<Create<RunPod>>({ name: 'e', container: { image: 'traefik/whoami' }, port: 80, offer: 'cpu3c:2', providerOptions: { flashboot: 'FLASHBOOT' } });
+        accepts<Create<RunPod>>({ name: 'e', container: { ...login, minCudaVersion: '12.8' }, idleTimeoutSeconds: 60 });
+        accepts<Create<Scaleway>>({ name: 'e', container: { image: 'traefik/whoami', env: { A: 'b' }, command: ['serve'] }, port: 80, minWorkers: 0, maxWorkers: 3 });
+        // Code typed for any provider is offered all of it, and refused at run time what the platform cannot honor.
+        accepts<CreateEndpointOptions>({ name: 'e', container: { ...login, minCudaVersion: '12.8' }, idleTimeoutSeconds: 60 });
+        // @ts-expect-error Scaleway pulls a public image, or one of the Project's own registry: no login
+        accepts<Create<Scaleway>>({ name: 'e', container: { image: 'x', registryAuth: { username: 'u', password: 'p' } } });
+        // @ts-expect-error its workers have no GPU to have CUDA on
+        accepts<Create<Scaleway>>({ name: 'e', container: { image: 'x', minCudaVersion: '12.8' } });
+        // @ts-expect-error it stops an idle worker after 15 minutes, always
+        accepts<Create<Scaleway>>({ name: 'e', container: { image: 'x' }, idleTimeoutSeconds: 60 });
         // @ts-expect-error RunPod names its FlashBoot modes
         accepts<Create<RunPod>>({ name: 'e', container: { image: 'traefik/whoami' }, providerOptions: { flashboot: 'ON' } });
         // @ts-expect-error an endpoint serves one port: `port`, not the container's `ports`
@@ -134,9 +167,25 @@ describe('types: each provider offers what its platform honors', () => {
         isTrue<Create<VastAI> extends never ? true : false>();
     });
 
+    it('a call that names a record takes the record or its id, and no other platform\'s', () => {
+        const p = {} as RunPod;
+        const calls = [
+            (s: Server<RunPodTypes>) => [p.getServer(s), p.getServer(s.id), p.stopServer(s), p.startServer(s.id), p.getServerLogs(s), p.waitUntilRunning(s), p.deleteServer(s)],
+            (offer: Offer<RunPodTypes>, key: SSHKey<RunPodTypes>, volume: Volume<RunPodTypes>) => p.createServer({ name: 'n', offer, sshKeys: [key, 'laptop'], mounts: [{ volume }, { volume: volume.id }] }),
+            (e: Endpoint<RunPodTypes>) => [p.requestEndpoint(e, '/'), p.requestEndpoint(e.id, '/'), p.deleteEndpoint(e)],
+            // @ts-expect-error a Vast instance is none of RunPod's
+            (s: Server<VastTypes>) => p.getServer(s),
+            // @ts-expect-error nor is an offer of its
+            (offer: Offer<VastTypes>) => p.createServer({ name: 'n', offer }),
+            // @ts-expect-error a serverless offer is not one an Instance is rented by
+            (offer: Awaited<ReturnType<Scaleway['listEndpointOffers']>>[number]) => ({} as Scaleway).createServer({ name: 'n', offer }),
+        ];
+        expect(calls.map((f) => typeof f)).toEqual(Array(6).fill('function'));
+    });
+
     it('images: each platform\'s own record, Vast\'s a snapshot in a registry of yours', () => {
-        isTrue<Equal<Awaited<ReturnType<VastAI['createImage']>>, ServerImage<VastImage, VastRegionName>>>();
-        isTrue<Equal<Awaited<ReturnType<VastAI['listImages']>>, ServerImage<VastImage, VastRegionName>[]>>();
+        isTrue<Equal<Awaited<ReturnType<VastAI['createImage']>>, ServerImage<VastTypes>>>();
+        isTrue<Equal<Awaited<ReturnType<VastAI['listImages']>>, ServerImage<VastTypes>[]>>();
         // Where snapshots go is the provider's to know: a repository and a login that can push.
         type Params = ConstructorParameters<typeof VastAI>[0];
         accepts<Params>({ apiKey: 'k', snapshots: { server: 'ghcr.io', repository: 'acme/snaps', username: 'u', password: 'p' } });
@@ -154,62 +203,66 @@ describe('types: each provider offers what its platform honors', () => {
         isTrue<Import<VastAI> extends never ? true : false>();
     });
 
-    it('mounts: where the platform has volumes; a path only where it mounts at one', () => {
-        accepts<ServerOptions<RunPod>>({ ...base, mounts: [{ volume: 'vol_1', path: '/models' }] });
-        accepts<ServerOptions<LambdaCloud>>({ ...base, mounts: [{ volume: 'fs-1', path: '/data/models' }] });
-        accepts<ServerOptions<DigitalOcean>>({ ...base, mounts: [{ volume: 'uuid' }] });
-        // A path for a shared volume (an NFS share); a Block Storage volume's is refused at run time.
-        accepts<ServerOptions<DigitalOcean>>({ ...base, mounts: [{ volume: 'uuid', path: '/models' }] });
-        accepts<ServerOptions<Scaleway>>({ ...base, mounts: [{ volume: 'fr-par-2/uuid' }] });
-
-        // A path for a shared volume (a File Storage filesystem); a Block Storage disk's is refused at run time.
-        accepts<ServerOptions<Scaleway>>({ ...base, mounts: [{ volume: 'fr-par/uuid', path: '/models' }] });
-        // A volume of the offer's machine, at a path (default /data).
-        accepts<ServerOptions<VastAI>>({ ...base, mounts: [{ volume: '54535314', path: '/models' }] });
+    it('mounts: a volume, or its id, at its own path or the one asked for, on every provider', () => {
+        const mounts = [{ volume: 'vol_1', path: '/models' }, { volume: 'vol_2' }];
+        accepts<ServerOptions<RunPod>>({ ...base, mounts });
+        accepts<ServerOptions<LambdaCloud>>({ ...base, sshKeys: ['k'], mounts });
+        accepts<ServerOptions<DigitalOcean>>({ ...base, mounts });
+        accepts<ServerOptions<Scaleway>>({ ...base, mounts });
+        accepts<ServerOptions<VastAI>>({ ...base, mounts });
         // @ts-expect-error a mount's path is a path
         accepts<ServerOptions<VastAI>>({ ...base, mounts: [{ volume: '54535314', path: 5 }] });
+        // @ts-expect-error a mount names its volume
+        accepts<ServerOptions<RunPod>>({ ...base, mounts: [{ path: '/models' }] });
     });
 
-    it('createVolume: a size where the platform sizes volumes, none where it grows as it fills', () => {
+    it('createVolume: the kinds the platform makes, sized where it sizes them, its own fields typed', () => {
         accepts<VolumeOptions<RunPod>>({ name: 'v', region: 'US-TX-3', sizeGb: 50 });
         accepts<VolumeOptions<DigitalOcean>>({ name: 'v', region: 'tor1', sizeGb: 50, providerOptions: { filesystem_type: 'xfs' } });
         // Where a platform makes both kinds, `shared` picks, and the kind's own request fields come with it.
         accepts<VolumeOptions<DigitalOcean>>({ name: 'v', region: 'atl1', sizeGb: 50, shared: true, providerOptions: { performance_tier: 'standard' } });
         accepts<VolumeOptions<Scaleway>>({ name: 'v', region: 'fr-par', sizeGb: 25, shared: true, providerOptions: { tags: ['team-a'] } });
+        accepts<VolumeOptions<Scaleway>>({ name: 'v', region: 'fr-par-2', sizeGb: 50 });
+        // Where it makes one, that one may be named: the same call then asks for the same thing anywhere it is made.
+        accepts<VolumeOptions<RunPod>>({ name: 'v', region: 'US-TX-3', sizeGb: 50, shared: true });
+        accepts<VolumeOptions<VastAI>>({ name: 'weights', region: 'machine:18060', sizeGb: 20, shared: false });
+        // A filesystem that grows as it fills holds any size: it takes one, and needs none.
+        accepts<VolumeOptions<LambdaCloud>>({ name: 'v', region: 'us-east-1' });
+        accepts<VolumeOptions<LambdaCloud>>({ name: 'v', region: 'us-east-1', sizeGb: 50, shared: true });
+        accepts<CreateVolumeOptions>({ name: 'v', region: 'anywhere', sizeGb: 50, shared: true });
+
+        // @ts-expect-error a network volume is sized when it is made
+        accepts<VolumeOptions<RunPod>>({ name: 'v', region: 'US-TX-3' });
+        // @ts-expect-error a Vast volume is too
+        accepts<VolumeOptions<VastAI>>({ name: 'weights', region: 'machine:18060' });
+        // @ts-expect-error RunPod makes no block device
+        accepts<VolumeOptions<RunPod>>({ name: 'v', region: 'US-TX-3', sizeGb: 50, shared: false });
+        // @ts-expect-error nor Lambda
+        accepts<VolumeOptions<LambdaCloud>>({ name: 'v', region: 'us-east-1', shared: false });
+        // @ts-expect-error Vast makes no volume many servers mount
+        accepts<VolumeOptions<VastAI>>({ name: 'weights', region: 'machine:18060', sizeGb: 20, shared: true });
+        // @ts-expect-error providerOptions are the platform's own request fields, typed
+        accepts<VolumeOptions<DigitalOcean>>({ name: 'v', region: 'tor1', sizeGb: 50, providerOptions: { filesystem_type: 'zfs' } });
         // @ts-expect-error a filesystem's tags are strings
         accepts<VolumeOptions<Scaleway>>({ name: 'v', region: 'fr-par', sizeGb: 25, shared: true, providerOptions: { tags: [1] } });
         // @ts-expect-error an NFS share's tiers are 'standard' and 'high'
         accepts<VolumeOptions<DigitalOcean>>({ name: 'v', region: 'atl1', sizeGb: 50, shared: true, providerOptions: { performance_tier: 'ultra' } });
-        // @ts-expect-error a platform that makes one kind takes no `shared`
-        accepts<VolumeOptions<RunPod>>({ name: 'v', region: 'US-TX-3', sizeGb: 50, shared: true });
-        accepts<VolumeOptions<Scaleway>>({ name: 'v', region: 'fr-par-2', sizeGb: 50 });
-        accepts<VolumeOptions<LambdaCloud>>({ name: 'v', region: 'us-east-1' });
-
-        // @ts-expect-error a network volume is sized when it is made
-        accepts<VolumeOptions<RunPod>>({ name: 'v', region: 'US-TX-3' });
-        // @ts-expect-error a Lambda filesystem has no size: it grows as it fills
-        accepts<VolumeOptions<LambdaCloud>>({ name: 'v', region: 'us-east-1', sizeGb: 50 });
-        // @ts-expect-error providerOptions are the platform's own request fields, typed
-        accepts<VolumeOptions<DigitalOcean>>({ name: 'v', region: 'tor1', sizeGb: 50, providerOptions: { filesystem_type: 'zfs' } });
-        // A Vast volume is on one machine (the region an offer names it by), sized when made, of one kind.
-        accepts<VolumeOptions<VastAI>>({ name: 'weights', region: 'machine:18060', sizeGb: 20 });
-        // @ts-expect-error a Vast volume is sized when it is made
-        accepts<VolumeOptions<VastAI>>({ name: 'weights', region: 'machine:18060' });
-        // @ts-expect-error Vast makes one kind of volume: no `shared`
-        accepts<VolumeOptions<VastAI>>({ name: 'weights', region: 'machine:18060', sizeGb: 20, shared: false });
     });
 
-    it('records: `raw` is the platform\'s own volume, and a place its own name for it, with no cast', () => {
-        isTrue<Equal<Awaited<ReturnType<RunPod['createVolume']>>, Volume<RunPodNetworkVolume, RunPodRegionName>>>();
-        isTrue<Equal<Awaited<ReturnType<LambdaCloud['getVolume']>>, Volume<LambdaFilesystem, LambdaRegionName> | null>>();
-        isTrue<Equal<Awaited<ReturnType<VastAI['createVolume']>>, Volume<VastVolume, VastRegionName>>>();
-        isTrue<Equal<Awaited<ReturnType<DigitalOcean['listVolumes']>>, Volume<DigitalOceanVolumeData | DigitalOceanNfsShare, DigitalOceanRegionName>[]>>();
+    it('records: each is the platform\'s (`provider`), its `raw` the platform\'s own, a place its own name for it, an id a string', () => {
+        isTrue<Equal<Awaited<ReturnType<RunPod['createVolume']>>, Volume<RunPodTypes>>>();
+        isTrue<Equal<Awaited<ReturnType<LambdaCloud['getVolume']>>, Volume<LambdaTypes> | null>>();
+        isTrue<Equal<Awaited<ReturnType<VastAI['getServer']>>, Server<VastTypes> | null>>();
+        isTrue<Equal<Awaited<ReturnType<DigitalOcean['listVolumes']>>, Volume<DigitalOceanTypes>[]>>();
+        isTrue<Equal<Volume<DigitalOceanTypes>['raw'], DigitalOceanVolumeData | DigitalOceanNfsShare>>();
+        isTrue<Equal<[Server<RunPodTypes>['provider'], Server<RunPodTypes>['region']], ['runpod', RunPodRegionName | undefined]>>();
+        isTrue<Equal<[Server['id'], SSHKey<DigitalOceanTypes>['id'], Volume['mountPath'], Server['tags']], [string, string, string, string[]]>>();
         // Where a platform makes both kinds, the kind asked for is the record's: inferred at the call.
         const p = {} as DigitalOcean;
         const share = () => p.createVolume({ name: 'v', region: 'atl1', sizeGb: 50, shared: true });
         const block = () => p.createVolume({ name: 'v', region: 'tor1', sizeGb: 50 });
-        isTrue<Equal<Awaited<ReturnType<typeof share>>, Volume<DigitalOceanNfsShare, DigitalOceanRegionName>>>();
-        isTrue<Equal<Awaited<ReturnType<typeof block>>, Volume<DigitalOceanVolumeData, DigitalOceanRegionName>>>();
+        isTrue<Equal<Awaited<ReturnType<typeof share>>, Volume<DigitalOceanTypes, DigitalOceanNfsShare>>>();
+        isTrue<Equal<Awaited<ReturnType<typeof block>>, Volume<DigitalOceanTypes, DigitalOceanVolumeData>>>();
         const scw = {} as Scaleway;
         const disk = () => scw.createVolume({ name: 'v', region: 'fr-par-2', sizeGb: 50 });
         const files = () => scw.createVolume({ name: 'v', region: 'fr-par', sizeGb: 25, shared: true });
@@ -225,14 +278,14 @@ describe('types: each provider offers what its platform honors', () => {
         isTrue<Equal<ComputeKind, 'gpu' | 'cpu' | 'any'>>();
         expect([...COMPUTE_KINDS]).toEqual(['gpu', 'cpu', 'any']);
         // Every provider registered takes them, and the rest of the library's query, in each call that takes one.
-        isTrue<TakesSharedQueries<AnyProvider>>();
+        isTrue<TakesSharedQueries<Each>>();
         for (const kind of COMPUTE_KINDS) {
             accepts<Query<DigitalOcean>>({ kind });
             accepts<Query<RunPod>>({ kind });
             accepts<Query<VastAI>>({ kind });
             accepts<Query<LambdaCloud>>({ kind });
             accepts<Query<Scaleway>>({ kind });
-            accepts<Listing<AnyProvider>>({ kind });
+            accepts<Listing<Each>>({ kind });
             accepts<Parameters<RunPod['listEndpointOffers']>[0]>({ kind });
             accepts<Parameters<Scaleway['listEndpointOffers']>[0]>({ kind });
         }
@@ -247,7 +300,7 @@ describe('types: each provider offers what its platform honors', () => {
         // A GPU model goes by the library's name for it, which the type knows; one it has no name for, by the provider's own.
         accepts<Query<Scaleway>>({ gpus: ['L4', 'H100', 'RTX 4000 Ada'] });
         accepts<Query<VastAI>>({ gpus: ['Q RTX 8000'] });
-        isTrue<Equal<NonNullable<Query<AnyProvider>['gpus']>[number], GpuName | (string & {})>>();
+        isTrue<Equal<NonNullable<Query<Each>['gpus']>[number], GpuName | (string & {})>>();
         isTrue<'L40S' | 'RTX 5090' | 'MI300X' extends GpuName ? true : false>();
         isTrue<Equal<'l40s' extends GpuName ? true : false, false>>();
         // @ts-expect-error a model is named, not numbered
@@ -260,7 +313,7 @@ describe('types: each provider offers what its platform honors', () => {
         // @ts-expect-error it lists no servers by 'cpu' or 'any'
         isTrue<TakesSharedQueries<Narrower>>();
         // @ts-expect-error one provider that takes fewer is found among those that take all
-        isTrue<TakesSharedQueries<AnyProvider | Narrower>>();
+        isTrue<TakesSharedQueries<Each | Narrower>>();
         // @ts-expect-error and so is one whose serverless query alone takes fewer
         isTrue<TakesSharedQueries<Wider & { listEndpointOffers(q?: { kind?: 'cpu' }): unknown }>>();
     });
@@ -291,7 +344,7 @@ describe('types: each provider offers what its platform honors', () => {
         isTrue<Equal<RunPodRegionName, (typeof RUNPOD_DATA_CENTERS)[number]['id']>>();
         isTrue<Equal<LambdaRegionName, (typeof LAMBDA_REGIONS)[number]['name']>>();
         // No name of the library's is a platform's own: a region it has not cannot pass for one of its places.
-        isTrue<Equal<Leaks<TypesOf<AnyProvider>>, never>>();
+        isTrue<Equal<Leaks<TypesOf<Each>>, never>>();
         // @ts-expect-error a platform whose own names were any string would let them all pass
         isTrue<Equal<Leaks<Omit<RunPodTypes, 'regionName'> & { regionName: string }>, never>>();
         // Code typed for any provider takes every one of the library's, and any string: a platform refuses at run time one it has not.
@@ -377,12 +430,12 @@ describe('types: each provider offers what its platform honors', () => {
         isTrue<Equal<VastTypes['country'], COUNTRY_TYPES>>();
         // Each region of the library's is in one country (REGION_COUNTRIES), and every provider registered that has it has places there.
         isTrue<Equal<(typeof REGION_COUNTRIES)[REGION_TYPES.CANADA_TORONTO], COUNTRY_TYPES.CA>>();
-        isTrue<RegionsAreInItsCountries<TypesOf<AnyProvider>>>();
+        isTrue<RegionsAreInItsCountries<TypesOf<Each>>>();
         isTrue<Equal<TypesOf<DigitalOcean>, DigitalOceanTypes>>();
         // @ts-expect-error Paris is in France: a platform that has it has a place there
         isTrue<RegionsAreInItsCountries<Omit<ScalewayTypes, 'country'> & { country: COUNTRY_TYPES.NL }>>();
         // @ts-expect-error one such platform among the others is found
-        isTrue<RegionsAreInItsCountries<TypesOf<AnyProvider> | (Omit<ScalewayTypes, 'country'> & { country: COUNTRY_TYPES.NL })>>();
+        isTrue<RegionsAreInItsCountries<TypesOf<Each> | (Omit<ScalewayTypes, 'country'> & { country: COUNTRY_TYPES.NL })>>();
         // `countries` is a question, fair to ask anywhere: the library's whole list on every provider, which is every
         // code ISO gives a country, and nothing else.
         accepts<Parameters<Scaleway['listOffers']>[0]>({ countries: [COUNTRY_TYPES.US, 'JP', 'BR'] });
@@ -397,39 +450,40 @@ describe('types: each provider offers what its platform honors', () => {
         expect(REGION_COUNTRIES[REGION_TYPES.CANADA_TORONTO]).toBe(COUNTRY_TYPES.CA);
     });
 
-    it('code typed for any provider is offered every option, and refused at run time what a platform cannot honor', () => {
-        // The default PlatformTypes refuses nothing: generic code sees every option.
-        accepts<CreateServerOptions>({ ...base, userData: '#cloud-config', env: { A: 'b' }, registryAuth: { username: 'u', password: 'p' }, mounts: [{ volume: 'v', path: '/x' }] });
-        // A union of providers takes what each of them is offered.
-        const create = (p: AnyProvider) => p.createServer({ ...base, userData: '#cloud-config', env: { A: 'b' }, sshKeyIds: ['k'] });
-        expect(typeof create).toBe('function');
-        // And asks any of them the same question, in the library's words.
-        const list = (p: AnyProvider) => [p.listOffers({ kind: 'cpu', vendor: 'nvidia', gpus: ['L4'], countries: ['US'] }), p.listServers({ kind: 'gpu' })];
-        expect(typeof list).toBe('function');
-        // A place by the library's name is asked of code typed for any provider alike, and refused at run time where there is none.
-        accepts<CreateServerOptions>({ ...base, region: REGION_TYPES.POLAND_WARSAW });
-        const generic = (p: BaseProvider) => p.createServer({ ...base, region: REGION_TYPES.POLAND_WARSAW });
-        // A union of providers takes only the places all of them have, which is none: narrow it to the one that has it.
-        // @ts-expect-error DigitalOcean, among them, has no Warsaw
-        const union = (p: AnyProvider) => p.createServer({ ...base, region: REGION_TYPES.POLAND_WARSAW });
-        const narrowed = (p: AnyProvider) => (p.id === 'scaleway' ? p.createServer({ ...base, region: REGION_TYPES.POLAND_WARSAW }) : undefined);
+    it('code typed for any provider takes every one, is offered every name of the library\'s, and is refused at run time what a platform cannot honor', () => {
+        const container = { image: 'x', command: ['serve'], env: { A: 'b' }, registryAuth: { username: 'u', password: 'p' } };
+        const create = (p: Provider) => p.createServer({ ...base, region: REGION_TYPES.POLAND_WARSAW, container, sshKeys: ['k'], userData: '#!/bin/sh', mounts: [{ volume: 'v', path: '/x' }] });
+        const list = (p: Provider) => [p.listOffers({ kind: 'cpu', vendor: 'nvidia', gpus: ['L4'], countries: ['US'] }), p.listServers({ kind: 'gpu' })];
+        // Its own records go back in; another provider's are refused at run time.
+        const round = async (p: Provider) => {
+            const [offer] = await p.listOffers();
+            const server = await p.createServer({ ...base, offer, region: offer.regions[0], image: MACHINE_TYPES.UBUNTU_24 });
+            await p.deleteServer(await p.waitUntilRunning(server));
+        };
+        // Every provider has the keys that log in, so any is set up in one go, as any provider or by its class; what only some have is asked for.
+        const keys = async (p: Provider) => p.createServer({ ...base, sshKeys: [await p.addSSHKey('ssh-ed25519 AAAA', 'laptop')] });
+        const provision = (p: Provider, d: LambdaCloud) => [
+            new ServerProvisioner(p).provision({ serverOptions: { ...base, image: { os: 'ubuntu24', cuda: '12.8' } } }, () => undefined),
+            new ServerProvisioner(d).provision({ serverOptions: base }, () => undefined).then((r) => r.server.raw.hostname),
+        ];
+        // @ts-expect-error not every provider stops a server
+        const stop = (p: Provider) => p.stopServer('id');
+        // Narrowed by a capability, it has that capability's calls and traits, as wide as the rest.
+        const copies = (p: Provider) => (supports(p, 'imageCopy') ? p.copyImage('id', [REGION_TYPES.US_NEW_YORK_1]) : undefined);
+        const volume = (p: Provider) => (supports(p, 'volumes') ? p.createVolume({ name: 'v', region: 'anywhere', sizeGb: 10 }) : undefined);
+        // Every class is such a provider, and so is one by an id that may be any of several.
+        const classes = (a: DigitalOcean, b: RunPod, c: VastAI, d: LambdaCloud, e: Scaleway, any: ProviderOf<ProviderId>): Provider[] => [a, b, c, d, e, any];
+        isTrue<Equal<ProviderOf<'runpod' | 'vast'>, Provider>>();
+        isTrue<Equal<ProviderOf<'runpod'>, RunPod>>();
+        // A union of classes takes only the places all of them have: narrow it, by its id, to the one that has it.
+        // @ts-expect-error DigitalOcean, of the two, has no Warsaw
+        const union = (p: DigitalOcean | Scaleway) => p.createServer({ ...base, region: REGION_TYPES.POLAND_WARSAW });
+        const narrowed = (p: DigitalOcean | Scaleway) => (p.id === 'scaleway' ? p.createServer({ ...base, region: REGION_TYPES.POLAND_WARSAW }) : undefined);
         // So does a union narrowed by a capability: each of its providers keeps its own types.
-        const copies = (p: AnyProvider) => {
-            if (!supports(p, 'imageCopy')) return undefined;
-            // @ts-expect-error Scaleway, among those that copy images, has no New York
-            return p.copyImage('id', [REGION_TYPES.US_NEW_YORK_1]);
+        const both = (p: DigitalOcean | Scaleway) => {
+            // @ts-expect-error Scaleway, of the two, has no New York
+            return supports(p, 'imageCopy') ? p.copyImage('id', [REGION_TYPES.US_NEW_YORK_1]) : undefined;
         };
-        const endpoints = (p: AnyProvider) => {
-            if (!supports(p, 'serverless')) return undefined;
-            // @ts-expect-error RunPod, among those with serverless, has no Paris
-            return p.createEndpoint({ name: 'e', container: { image: 'x' }, region: REGION_TYPES.FRANCE_PARIS });
-        };
-        const volumes = (p: AnyProvider) => {
-            if (!supports(p, 'volumes')) return undefined;
-            // @ts-expect-error a volume is made where all of them have the place: none is, so narrow first (TypeScript cannot call their overloads together)
-            return p.createVolume({ name: 'v', sizeGb: 10, region: REGION_TYPES.FRANCE_PARIS });
-        };
-        const volumeNarrowed = (p: AnyProvider) => (p.id === 'scaleway' ? p.createVolume({ name: 'v', sizeGb: 10, region: REGION_TYPES.FRANCE_PARIS }) : undefined);
-        expect([generic, union, narrowed, copies, endpoints, volumes, volumeNarrowed].map((f) => typeof f)).toEqual(Array(7).fill('function'));
+        expect([create, list, round, keys, provision, stop, copies, volume, classes, union, narrowed, both].map((f) => typeof f)).toEqual(Array(12).fill('function'));
     });
 });

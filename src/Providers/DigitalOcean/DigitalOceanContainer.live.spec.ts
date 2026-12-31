@@ -4,7 +4,7 @@
 // image pulled with a pull-only login, run, rebooted, deleted). About a cent.
 // Runs only when asked, with the DigitalOcean key and the Scaleway key and
 // Project (the registry's account) in .env.test:
-//   ASAP_VPS_LIVE=digitalocean-cpu npx jest --config jest.live.config.js DigitalOceanContainer.live
+//   npm run test:live -- digitalocean-cpu DigitalOceanContainer
 
 import { describeContainerOnVm, liveKey } from '../../testing/containerOnVm';
 import { liveOptions } from '../../testing/live';

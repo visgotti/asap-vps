@@ -11,11 +11,11 @@
 import { writeFileSync } from 'fs';
 import type { IServerless } from '../capabilities';
 import { AuthError } from '../errors';
-import type { CreateEndpointOptions, Endpoint, PlatformTypes } from '../types';
+import type { CreateEndpointOptions, Endpoint } from '../types';
 import { deleteRunEndpoints, liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, startWatchdog, sweepLeftovers } from './live';
 import type { ComputeSubject } from './live';
 
-export type ServerlessLive<P extends IServerless<PlatformTypes> & ComputeSubject> = {
+export type ServerlessLive<P extends IServerless & ComputeSubject> = {
     /** What ASAP_VPS_LIVE names to run it. */
     target: string,
     /** The provider's id, for the watchdog. */
@@ -32,13 +32,13 @@ export type ServerlessLive<P extends IServerless<PlatformTypes> & ComputeSubject
 const IMAGE = 'traefik/whoami:v1.12.0';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export function describeServerlessLive<P extends IServerless<PlatformTypes> & ComputeSubject>(t: ServerlessLive<P>): void {
+export function describeServerlessLive<P extends IServerless & ComputeSubject>(t: ServerlessLive<P>): void {
     const requested = liveRequested(t.target);
     const { freeOnly } = liveOptions();
     const paid = freeOnly ? it.skip : it;
 
     (requested ? describe : describe.skip)(`${t.provider} serverless: an endpoint of a plain HTTP image, from zero workers, against the live API${
-        requested ? '' : ` (set ASAP_VPS_LIVE=${t.target} to run it: it makes a real endpoint, billed while a worker runs)`}`, () => {
+        requested ? '' : ` (npm run test:live -- ${t.target} runs it: it makes a real endpoint, billed while a worker runs)`}`, () => {
         const runName = newRunName();
         const run = runMatcher(runName);
         let p: P;

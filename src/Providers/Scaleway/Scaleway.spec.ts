@@ -11,17 +11,17 @@
 import { mkdtempSync, readdirSync, rmSync } from 'fs';
 import * as os from 'os';
 import { join } from 'path';
-import { ICompute, requireCapability, supports } from '../../capabilities';
-import { sshKeyFingerprint } from '../../Core/utils';
+import { IServerless, supports } from '../../capabilities';
+import { mountScript, sshKeyFingerprint } from '../../Core/utils';
 import { CapacityError, NotFoundError, NotSupportedError, ProviderError, QuotaError } from '../../errors';
 import { FAKE_SCALEWAY_PROJECT, fakeScaleway, FakeScalewayOptions } from '../../testing/fakes/scaleway';
 import { SERVER_TYPES } from '../../testing/fakes/scalewayCatalog';
 import { followingRedirects, json, testPublicKey, waitingClock } from '../../testing/fakes/util';
-import type { Offer, RegionChoice } from '../../types';
-import { fileSystemMounts, MOUNT_TAG, mountedVolumeIds, toVolume } from './mappers';
+import type { CreateEndpointOptions, Offer, RegionChoice } from '../../types';
+import { BLOCK_TAG, mountedVolumeIds, toVolume } from './mappers';
 import { CUDA_TYPES, MACHINE_TYPES, REGION_TYPES } from '../../constants';
 import { Scaleway } from './Scaleway';
-import type { ScalewayBlockVolume, ScalewayParams, ScalewayServer, ScalewayTypes, ScalewayZone } from './types';
+import type { ScalewayBlockVolume, ScalewayParams, ScalewayTypes, ScalewayZone } from './types';
 
 const noSleep = async () => {};
 const fast = { intervalMs: 0, timeoutMs: 5000 };
@@ -36,7 +36,7 @@ type Fake = ReturnType<typeof fakeScaleway>;
 /** Another client of the same account (it has read nothing yet: the type catalog is cached per client). */
 const another = (fake: Fake) => new Scaleway({ apiKey: 'scw-test', projectId: FAKE_SCALEWAY_PROJECT, fetchImpl: fake.fetchImpl, sleep: noSleep });
 /** The offer of a type that boots from a local disk, as the older types do (every type of the catalog today has Block Storage). */
-const withoutBlockStorage = (offer: Offer): Offer => {
+const withoutBlockStorage = (offer: Offer<ScalewayTypes>): Offer<ScalewayTypes> => {
     const raw = offer.raw as any;
     return { ...offer, raw: { ...raw, serverType: { ...raw.serverType, capabilities: { ...raw.serverType.capabilities, block_storage: false } } } };
 };
@@ -204,42 +204,42 @@ describe('Scaleway createServer', () => {
         const { p, fake } = make();
         await p.createServer({ name: 'gpu', offer: 'L4-1-24G', region: 'pl-waw-2' });
         await p.createServer({ name: 'cpu', offer: 'DEV1-S', region: 'fr-par-1' });
-        await p.createServer({ name: 'label', offer: 'L4-1-24G', region: 'pl-waw-2', image: 'ubuntu_noble_gpu_os_12' });
+        await p.createServer({ name: 'label', offer: 'L4-1-24G', region: 'pl-waw-2', image: { id: 'ubuntu_noble_gpu_os_12' } });
         expect(creates(fake).map((c) => c.body.image)).toEqual([GPU_IMAGE, 'ubuntu_noble', 'ubuntu_noble_gpu_os_12']);
         expect([Scaleway.GPU_IMAGE, Scaleway.CPU_IMAGE]).toEqual([GPU_IMAGE, 'ubuntu_noble']);
     });
 
-    it('an image by the library\'s names is the label that boots the type rented: `{ os, cuda }` the GPU OS image, on a GPU type; an Ubuntu alone the plain one, on a type without GPUs', async () => {
+    it('an image by the library\'s names is the label that boots the type rented: on a GPU type the GPU OS image of that Ubuntu, asked for with cuda or without; on any other the plain one', async () => {
         const { p, fake } = make();
         const gpu = { name: 'gpu', offer: 'L4-1-24G', region: 'pl-waw-2' as const };
         const cpu = { name: 'cpu', offer: 'DEV1-S', region: 'fr-par-1' as const };
         await p.createServer({ ...gpu, image: { os: MACHINE_TYPES.UBUNTU_24, cuda: CUDA_TYPES.CUDA_12_8 } });
-        await p.createServer({ ...gpu, image: { os: 'ubuntu22', cuda: '12.8' } });
+        await p.createServer({ ...gpu, image: MACHINE_TYPES.UBUNTU_24 });
+        await p.createServer({ ...gpu, image: { os: 'ubuntu22' } });
         await p.createServer({ ...cpu, image: { os: 'ubuntu24' } });
         await p.createServer({ ...cpu, image: MACHINE_TYPES.UBUNTU_22 });
-        expect(creates(fake).map((c) => c.body.image)).toEqual([GPU_IMAGE, 'ubuntu_jammy_gpu_os_12', 'ubuntu_noble', 'ubuntu_jammy']);
+        await p.createServer({ ...cpu, image: 'ubuntu26' });
+        expect(creates(fake).map((c) => c.body.image)).toEqual([GPU_IMAGE, GPU_IMAGE, 'ubuntu_jammy_gpu_os_12', 'ubuntu_noble', 'ubuntu_jammy', 'ubuntu_resolute']);
     });
 
-    it('the pair Scaleway cannot boot is refused before anything is created, with the one it can: a plain Ubuntu on a GPU type, a GPU OS image on a type without GPUs', async () => {
+    it('what Scaleway has no image for is refused before anything is created: CUDA on a type without GPUs, an Ubuntu with no GPU OS image on one with', async () => {
         const { p, fake } = make();
         const gpu = { name: 'gpu', offer: 'L4-1-24G', region: 'pl-waw-2' as const };
         const cpu = { name: 'cpu', offer: 'DEV1-S', region: 'fr-par-1' as const };
         const servers = fake.state.servers.size;
-        for (const image of [{ os: 'ubuntu24' }, MACHINE_TYPES.UBUNTU_24] as const) {
-            await expect(p.createServer({ ...gpu, image })).rejects.toMatchObject({
-                name: 'NotSupportedError', message: 'scaleway: image "ubuntu24" on L4-1-24G (a GPU type boots Scaleway\'s GPU OS images only: ask for it with cuda) is not supported',
-            });
-        }
         await expect(p.createServer({ ...cpu, image: { os: 'ubuntu24', cuda: '12.8' } })).rejects.toMatchObject({
-            name: 'NotSupportedError', message: 'scaleway: image "ubuntu24" with cuda on DEV1-S (it has no GPU: Scaleway\'s GPU OS images boot its GPU types only) is not supported',
+            name: 'NotSupportedError', message: 'scaleway: image with cuda on DEV1-S (it has no GPU: Scaleway\'s GPU OS images boot its GPU types only) is not supported',
         });
-        // It has no GPU OS image of Ubuntu 20.04.
-        await expect(p.createServer({ ...gpu, image: { os: 'ubuntu20', cuda: '12.8' } }))
-            .rejects.toMatchObject({ name: 'NotSupportedError', message: 'scaleway: image "ubuntu20" with cuda (scaleway has no GPU image of that Ubuntu) is not supported' });
+        for (const os of [MACHINE_TYPES.UBUNTU_20, MACHINE_TYPES.UBUNTU_26] as const) {
+            await expect(p.createServer({ ...gpu, image: os }))
+                .rejects.toMatchObject({ name: 'NotSupportedError', message: `scaleway: image "${os}" (scaleway has no GPU image of that Ubuntu) is not supported` });
+        }
+        // @ts-expect-error no GPU OS image of 20.04: with cuda, no image at all
+        await expect(p.createServer({ ...gpu, image: { os: 'ubuntu20', cuda: '12.8' } })).rejects.toThrow('scaleway: image "ubuntu20" (scaleway has no GPU image of that Ubuntu) is not supported');
         expect(creates(fake)).toEqual([]);
         // A label of Scaleway's own is sent as it is, and Scaleway refuses the pair itself.
-        await expect(p.createServer({ ...gpu, image: 'ubuntu_noble' })).rejects.toThrow(/ubuntu_noble is not compatible with L4-1-24G/);
-        await expect(p.createServer({ ...cpu, image: GPU_IMAGE })).rejects.toThrow(/ubuntu_noble_gpu_os_13_nvidia is not compatible with DEV1-S/);
+        await expect(p.createServer({ ...gpu, image: { id: 'ubuntu_noble' } })).rejects.toThrow(/ubuntu_noble is not compatible with L4-1-24G/);
+        await expect(p.createServer({ ...cpu, image: { id: GPU_IMAGE } })).rejects.toThrow(/ubuntu_noble_gpu_os_13_nvidia is not compatible with DEV1-S/);
         expect(fake.state.servers.size).toBe(servers);
     });
 
@@ -259,7 +259,7 @@ describe('Scaleway createServer', () => {
         expect(odd[0].size % 512).toBe(0);
         expect(odd[0].size).toBeGreaterThan(20_499_999_000);
         expect(odd[0].size).toBeLessThan(20_500_001_000);
-        for (const bad of [0, -5]) await expect(p.createServer({ name: 'bad', offer, diskGb: bad })).rejects.toThrow(/diskGb must be a size in GB above 0/);
+        for (const bad of [0, -5]) await expect(p.createServer({ name: 'bad', offer, diskGb: bad })).rejects.toThrow(`scaleway: diskGb is a size in GB above 0, not ${bad}`);
         expect(creates(fake)).toHaveLength(3);
     });
 
@@ -277,27 +277,22 @@ describe('Scaleway createServer', () => {
         expect(creates(fake)[0].body).toMatchObject({ protected: true, placement_group: '33333333-3333-4333-8333-333333333333', commercial_type: 'L4-1-24G' });
     });
 
-    it('refuses what a VM cannot do (a container\'s options), and needs the Project, before anything is sent', async () => {
-        const { p, fake } = make();
-        for (const o of [{ env: { A: 'b' } }, { command: ['x'] }, { ports: ['22/tcp'] }, { volume: { sizeGb: 10, path: '/data' } }]) {
-            await expect(p.createServer({ name: 'x', offer: 'L4-1-24G', region: 'pl-waw-2', ...o })).rejects.toBeInstanceOf(NotSupportedError);
-        }
-        expect(fake.calls).toHaveLength(0);
+    it('needs the Project, before anything is created', async () => {
         const bare = make({}, { projectId: undefined });
         await expect(bare.p.createServer({ name: 'x', offer: 'L4-1-24G', region: 'pl-waw-2' })).rejects.toMatchObject({ code: 'project_required', message: expect.stringMatching(/SCW_DEFAULT_PROJECT_ID/) });
         expect(creates(bare.fake)).toHaveLength(0);
     });
 
-    it('needs a zone (the offer\'s first with stock, or the one given), one that exists, and one of its own zones', async () => {
+    it('goes to the zone given, or the offer\'s first with stock: one that exists, and one of this provider\'s', async () => {
         const { p, fake } = make({}, { zones: 'fr-par-2,pl-waw-2' });
-        await expect(p.createServer({ name: 'x', offer: 'L4-1-24G' })).rejects.toThrow(/needs a zone/);
         // @ts-expect-error there is no zone fr-par-7: Scaleway's types know its zones
         await expect(p.createServer({ name: 'x', offer: 'L4-1-24G', region: 'fr-par-7' })).rejects.toThrow(/unknown Scaleway zone "fr-par-7" \(zones: fr-par-2, pl-waw-2\)$/);
         // A server in a zone this provider does not list would not be listed, deleted by a teardown, or found by a sweep.
         await expect(p.createServer({ name: 'x', offer: 'DEV1-S', region: 'nl-ams-1' })).rejects.toThrow(/not one of this provider's zones \(fr-par-2, pl-waw-2\)/);
         expect(creates(fake)).toHaveLength(0);
         const [offer] = await p.listOffers({ kind: 'gpu' });
-        expect((await p.createServer({ name: 'ok', offer })).region).toBe('pl-waw-2');
+        // The offer, or its id alone.
+        expect([(await p.createServer({ name: 'ok', offer })).region, (await p.createServer({ name: 'by-id', offer: offer.id })).region]).toEqual(['pl-waw-2', 'pl-waw-2']);
         // A region stands for a zone of it: the offer's first there with stock, else this provider's first there; one with none of its zones is refused.
         expect((await p.createServer({ name: 'warsaw', offer, region: REGION_TYPES.POLAND_WARSAW })).region).toBe('pl-waw-2');
         expect((await p.createServer({ name: 'paris', offer: 'DEV1-S', region: 'fr-par' })).region).toBe('fr-par-2');
@@ -312,27 +307,26 @@ describe('Scaleway createServer', () => {
         expect((await p.createServer({ name: 'ok2', offer, region: 'fr-par-2' }).catch((e) => e))).toBeInstanceOf(CapacityError);
     });
 
-    it('checks the GPU count against the type, which it reads when it is given an id', async () => {
-        const { p, fake } = make();
-        const [offer] = await p.listOffers({ kind: 'gpu' });
-        await expect(p.createServer({ name: 'x', offer, gpuCount: 2 })).rejects.toBeInstanceOf(NotSupportedError);
-        await expect(p.createServer({ name: 'x', offer: 'L4-2-24G', region: 'pl-waw-2', gpuCount: 1 })).rejects.toThrow(/this offer has 2 GPU/);
-        expect(creates(fake)).toHaveLength(0);
-        const two = await p.createServer({ name: 'two', offer: 'L4-2-24G', region: 'pl-waw-2', gpuCount: 2 });
-        expect((await p.waitUntilRunning(two.id, fast)).gpuCount).toBe(2);
+    it('an Arm type, rented by its id and listed as no offer, goes by a region to this provider\'s first zone there; stock that cannot be read is thrown, never taken for none', async () => {
+        const { p, fake } = make({}, { zones: 'nl-ams-1,fr-par-2' });
+        expect(await p.createServer({ name: 'arm', offer: 'BASIC2-A2C-4G', region: REGION_TYPES.FRANCE_PARIS })).toMatchObject({ offerId: 'BASIC2-A2C-4G', region: 'fr-par-2' });
+        const made = creates(fake).length;
+        fake.intercept((r) => r.path.endsWith('/products/servers/availability'), { answer: () => json(403, { message: 'stock is closed to this key', type: 'permissions_denied' }) });
+        await expect(p.createServer({ name: 'paris', offer: 'DEV1-S', region: REGION_TYPES.FRANCE_PARIS })).rejects.toMatchObject({ provider: 'scaleway', status: 403, message: expect.stringContaining('stock is closed to this key') });
+        expect(creates(fake)).toHaveLength(made);
     });
 
-    it('authorizes the Project\'s keys: `sshKeyIds` must be among them (by id or name), and one that is not is refused before anything is created', async () => {
+    it('authorizes the Project\'s keys: `sshKeys` must be among them (by id or name), and one that is not is refused before anything is created', async () => {
         const { p, fake } = make();
         const [laptop] = await p.listSSHKeys();
-        await p.createServer({ name: 'by-id', offer: 'L4-1-24G', region: 'pl-waw-2', sshKeyIds: [laptop.id] });
-        await p.createServer({ name: 'by-name', offer: 'L4-1-24G', region: 'pl-waw-2', sshKeyIds: ['laptop'] });
+        await p.createServer({ name: 'by-id', offer: 'L4-1-24G', region: 'pl-waw-2', sshKeys: [laptop.id] });
+        await p.createServer({ name: 'by-name', offer: 'L4-1-24G', region: 'pl-waw-2', sshKeys: ['laptop'] });
         expect(creates(fake)).toHaveLength(2);
         // Scaleway has no per-server selection: the body names no key.
-        expect(creates(fake).every((c) => !('ssh_keys' in c.body) && !('sshKeyIds' in c.body))).toBe(true);
+        expect(creates(fake).every((c) => !('ssh_keys' in c.body) && !('sshKeys' in c.body))).toBe(true);
         const theirs = [...fake.state.keys.values()].find((k) => k.name === 'theirs');
         for (const ref of ['nobody', theirs.id, 'theirs']) {
-            await expect(p.createServer({ name: 'x', offer: 'L4-1-24G', region: 'pl-waw-2', sshKeyIds: [ref] })).rejects.toBeInstanceOf(NotFoundError);
+            await expect(p.createServer({ name: 'x', offer: 'L4-1-24G', region: 'pl-waw-2', sshKeys: [ref] })).rejects.toBeInstanceOf(NotFoundError);
         }
         expect(creates(fake)).toHaveLength(2);
     });
@@ -378,13 +372,13 @@ describe('Scaleway without stock, quota, or room', () => {
 });
 
 describe('Scaleway servers', () => {
-    it('a volume its delete could not delete is no verified delete: deleteServerAndWait names it, and it is still there', async () => {
+    it('a volume a server\'s delete could not delete is no verified delete: the error names it, and it is still there', async () => {
         const { fake, p } = make();
         const s = await running(p);
         const root = (await p.getServer(s.id))!.raw.volumes['0'].id;
         // A Block Storage failure that reads as transient: the server goes, its volume does not.
         fake.intercept((r) => r.method === 'DELETE' && r.path.startsWith('/block/'), { answer: () => json(500, { message: 'internal error' }) });
-        const e = await p.deleteServerAndWait(s.id, fast).catch((x) => x);
+        const e = await p.deleteServer(s, fast).catch((x) => x);
         expect(e).toBeInstanceOf(ProviderError);
         expect(e).toMatchObject({ code: 'left_behind', retriable: false });
         expect(e.message).toContain(`block volume ${root}`);
@@ -393,12 +387,12 @@ describe('Scaleway servers', () => {
         expect(fake.state.volumes.has(root)).toBe(true);
     });
 
-    it('deleteServerAndWait bounds the whole delete by its timeout: a server that will not settle is waited for no longer', async () => {
+    it('a delete is bounded by its timeout, the whole of it: a server that will not settle is waited for no longer', async () => {
         const { p } = make({ bootReads: Number.POSITIVE_INFINITY });
         const [offer] = await p.listOffers({ kind: 'gpu' });
         const s = await p.createServer({ name: 'stuck', offer });
         const t0 = Date.now();
-        await expect(p.deleteServerAndWait(s.id, { timeoutMs: 50, intervalMs: 0 })).rejects.toThrow(/not deleted after/);
+        await expect(p.deleteServer(s, { timeoutMs: 50, intervalMs: 0 })).rejects.toMatchObject({ code: 'timeout', message: expect.stringContaining(`scaleway: server ${s.id} is not deleted after 0 s (`) });
         expect(Date.now() - t0).toBeLessThan(3000);
     });
 
@@ -493,7 +487,7 @@ describe('Scaleway stop, start, restart', () => {
         await p.stopServer(s.id);
         expect((await p.getServer(s.id))?.status).toBe('stopped');
         expect(actions(fake)).toEqual(['poweron', 'poweroff']);
-        expect(p.capabilities.power).toEqual({ stoppedBilling: 'storage' });
+        expect(p.capabilities.power).toEqual({ stoppedBilling: 'storage', disk: 'kept' });
         // Already stopped: nothing is sent.
         await p.stopServer(s.id);
         expect(actions(fake)).toEqual(['poweron', 'poweroff']);
@@ -699,19 +693,17 @@ describe('Scaleway stop, start, restart', () => {
 
     it('a server that does not stop in ten minutes is reported as what it still is, not waited for forever, by a stop and by a start alike', async () => {
         // A clock the waits advance: ten minutes pass at once.
-        let offset = 0;
-        const real = Date.now.bind(Date);
-        const clock = jest.spyOn(Date, 'now').mockImplementation(() => real() + offset);
+        const clock = waitingClock();
         try {
             const fake = fakeScaleway({ stopReads: 1_000_000 });
-            const p = new Scaleway({ apiKey: 'scw-test', projectId: FAKE_SCALEWAY_PROJECT, fetchImpl: fake.fetchImpl, sleep: async (ms) => { offset += ms; } });
+            const p = new Scaleway({ apiKey: 'scw-test', projectId: FAKE_SCALEWAY_PROJECT, fetchImpl: fake.fetchImpl, sleep: clock.sleep });
             const s = await running(p);
             await expect(p.stopServer(s.id)).rejects.toMatchObject({ code: 'timeout', message: expect.stringMatching(new RegExp(`timed out after 600 s waiting for server ${s.id} to stop: stopping`)) });
             // Still stopping: a start waits as long for it to finish, says what it still is, and powers nothing on.
             await expect(p.startServer(s.id)).rejects.toMatchObject({ code: 'timeout', message: `scaleway: timed out after 600 s waiting for server ${s.id} to finish stopping: stopping` });
             expect(actions(fake)).toEqual(['poweron', 'poweroff']);
         } finally {
-            clock.mockRestore();
+            clock.restore();
         }
     });
 
@@ -857,14 +849,14 @@ describe('Scaleway images', () => {
         const image = await p.createImage(s.id, { name: 'boot', ...fast });
         await p.deleteServer(s.id);
         const before = creates(fake).length;
-        const from = await p.createServer({ name: 'from-image', offer: 'L4-1-24G', image: image.id });
+        const from = await p.createServer({ name: 'from-image', offer: 'L4-1-24G', image });
         expect(from.region).toBe('pl-waw-2');
         // The API is given the image's id, not the zonal one.
         expect(creates(fake)[before].body.image).toBe(image.id.split('/')[1]);
-        await expect(p.createServer({ name: 'elsewhere', offer: 'L40S-1-48G', region: 'fr-par-2', image: image.id })).rejects.toThrow(/is in pl-waw-2, not fr-par-2: a Scaleway image boots in its own zone only/);
+        await expect(p.createServer({ name: 'elsewhere', offer: 'L40S-1-48G', region: 'fr-par-2', image })).rejects.toThrow(/is in pl-waw-2, not fr-par-2: a Scaleway image boots in its own zone only/);
         expect(creates(fake)).toHaveLength(before + 1);
         // A bare image id with a zone given passes through.
-        await p.createServer({ name: 'bare', offer: 'L4-1-24G', region: 'pl-waw-2', image: image.id.split('/')[1] });
+        await p.createServer({ name: 'bare', offer: 'L4-1-24G', region: 'pl-waw-2', image: { id: image.id.split('/')[1] } });
         expect(creates(fake)[before + 1].body.image).toBe(image.id.split('/')[1]);
     });
 
@@ -927,12 +919,12 @@ describe('Scaleway images', () => {
         expect((await p.copyImage(image.id, ['fr-par-2'], fast)).regions.sort()).toEqual(['fr-par-2', 'pl-waw-2', 'pl-waw-3']);
         expect(fake.calls.filter((c) => /export/.test(c.path)).length).toBe(1);
         // Booted by the source's id in a copy's zone: the copy.
-        await p.createServer({ name: 'from-copy', offer: 'DEV1-S', region: 'fr-par-2', image: image.id });
+        await p.createServer({ name: 'from-copy', offer: 'DEV1-S', region: 'fr-par-2', image });
         const body = fake.calls.filter((c) => c.method === 'POST' && /\/servers$/.test(c.path)).pop();
         expect(body?.path).toContain('/zones/fr-par-2/');
         expect(body?.body.image).toBe(copies.find((c) => c.zone === 'fr-par-2').id);
         // Deleted with the source.
-        await p.deleteServerAndWait((await p.listServers()).find((x) => x.name === 'from-copy')!.id, fast);
+        await p.deleteServer((await p.listServers()).find((x) => x.name === 'from-copy')!, fast);
         await p.deleteImage(image.id);
         expect([...fake.state.images.values()].filter((i) => i.name === 'copy')).toEqual([]);
     });
@@ -1024,7 +1016,7 @@ describe('Scaleway images', () => {
         await p.stopServer(prep.id);
         const image = await p.createImage(prep.id, { name: 'gpu-ready', ...fast });
         await p.deleteServer(prep.id);
-        await expect(p.createServer({ name: 'gpu-1', offer: 'L4-1-24G', image: image.id })).resolves.toMatchObject({ name: 'gpu-1', region: 'pl-waw-2' });
+        await expect(p.createServer({ name: 'gpu-1', offer: 'L4-1-24G', image: { id: image.id } })).resolves.toMatchObject({ name: 'gpu-1', region: 'pl-waw-2' });
     });
 });
 
@@ -1057,7 +1049,7 @@ describe('Scaleway SSH keys', () => {
         expect(copy.id).not.toBe(key.id);
         // The first found one is what addSSHKey returns from then on; deleting it leaves the copy, which still authorizes the key.
         expect((await p.listSSHKeys()).filter((k) => k.fingerprint === key.fingerprint)).toHaveLength(2);
-        expect(await p.deleteSSHKey(key.id)).toBe(true);
+        await p.deleteSSHKey(key);
         expect((await p.addSSHKey(pub, 'race-3')).id).toBe(copy.id);
     });
 
@@ -1065,7 +1057,7 @@ describe('Scaleway SSH keys', () => {
         const { p, fake } = make();
         const pub = testPublicKey('boot');
         const key = await p.addSSHKey(pub, 'boot');
-        const s = await p.waitUntilRunning((await p.createServer({ name: 'keyed', offer: 'L4-1-24G', region: 'pl-waw-2', sshKeyIds: [key.id] })).id, fast);
+        const s = await p.waitUntilRunning((await p.createServer({ name: 'keyed', offer: 'L4-1-24G', region: 'pl-waw-2', sshKeys: [key.id] })).id, fast);
         expect(fake.authorized!(s.ip!, pub)).toBe(true);
         // Deleting the key changes nothing until the server boots again.
         await p.deleteSSHKey(key.id);
@@ -1084,16 +1076,17 @@ describe('Scaleway SSH keys', () => {
         expect(fake.authorized!(again.ip!, pub)).toBe(false);
     });
 
-    it('deletes by id: true once, false when it is gone or cannot be an id; a disabled key is not listed', async () => {
+    it('deletes by id, one gone already being no error, and an id that cannot be one asked of nobody; a disabled key is not listed', async () => {
         const { p, fake } = make();
         const key = await p.addSSHKey(testPublicKey(), 'temp');
-        expect(await p.deleteSSHKey(key.id)).toBe(true);
-        expect(await p.deleteSSHKey(key.id)).toBe(false);
+        await p.deleteSSHKey(key);
+        expect((await p.listSSHKeys()).map((k) => k.name)).toEqual(['laptop']);
+        await expect(p.deleteSSHKey(key.id)).resolves.toBeUndefined();
         const before = fake.calls.length;
-        expect(await p.deleteSSHKey('not-a-uuid')).toBe(false);
+        await expect(p.deleteSSHKey('not-a-uuid')).resolves.toBeUndefined();
         expect(fake.calls.length).toBe(before);
         const [laptop] = await p.listSSHKeys();
-        fake.state.keys.get(String(laptop.id)).disabled = true;
+        fake.state.keys.get(laptop.id).disabled = true;
         expect(await p.listSSHKeys()).toEqual([]);
     });
 
@@ -1106,23 +1099,23 @@ describe('Scaleway SSH keys', () => {
 });
 
 describe('Scaleway configuration', () => {
-  it('is Scaleway, a VM provider with every capability but logs and image copies, and takes a bare key', () => {
+  it('is Scaleway, a VM provider with every capability but logs, and takes a bare key', () => {
     const p = new Scaleway('secret');
     expect(p.id).toBe('scaleway');
     expect(p.capabilities).toEqual({
-        compute: { kind: 'vm', gpu: true, cpu: true, userData: true, liveAvailability: true },
-        power: { stoppedBilling: 'storage' },
+        compute: { kind: 'vm', gpu: true, cpu: true },
+        power: { stoppedBilling: 'storage', disk: 'kept' },
         restart: {},
-        sshKeys: { atCreate: 'account', appliedAtBoot: true },
+        sshKeys: { scope: 'account' },
         images: { scope: 'region' },
-        volumes: { block: { mount: 'device', size: 'fixed', minGb: 1 }, shared: { mount: 'path', size: 'fixed', minGb: 25, maxGb: 50000 } },
+        volumes: { block: { size: 'fixed', minGb: 1 }, shared: { size: 'fixed', minGb: 25, maxGb: 50000 } },
         imageCopy: {},
         imageImport: { formats: ['qcow2'], compressions: [], maxGb: 1000 },
         volumeAttach: {},
         serverless: { gpu: false, cpu: true, registryAuth: false },
     });
     expect(Scaleway.capabilities).toBe(p.capabilities);
-    expect(p.apiKey).toBe('secret');
+    expect(p.api.apiKey).toBe('secret');
     expect(() => new Scaleway('')).toThrow(/API key is required/);
   });
 });
@@ -1137,8 +1130,8 @@ describe('Scaleway volumes (Block Storage)', () => {
         const { fake, p } = make();
         const v = await p.createVolume({ name: 'models', region: 'pl-waw-2', sizeGb: 19.5 });
         expect(fake.calls.filter((c) => c.method === 'POST' && /\/block\/v1\/zones\/pl-waw-2\/volumes$/.test(c.path)).map((c) => c.body))
-            .toEqual([{ name: 'models', perf_iops: 5000, project_id: FAKE_SCALEWAY_PROJECT, from_empty: { size: 20e9 } }]);
-        expect(v).toMatchObject({ provider: 'scaleway', name: 'models', region: 'pl-waw-2', sizeGb: 20, status: 'available', providerStatus: 'available', serverIds: [] });
+            .toEqual([{ name: 'models', perf_iops: 5000, project_id: FAKE_SCALEWAY_PROJECT, from_empty: { size: 20e9 }, tags: ['asap-vps'] }]);
+        expect(v).toMatchObject({ provider: 'scaleway', name: 'models', region: 'pl-waw-2', sizeGb: 20, status: 'available', providerStatus: 'available', serverIds: [], mountPath: '/mnt/models' });
         expect(v.id).toMatch(/^pl-waw-2\//);
         expect(v.createdAt).toBe(Date.parse(v.raw.created_at!));
         expect((await p.getVolume(v.id))?.id).toBe(v.id);
@@ -1155,7 +1148,7 @@ describe('Scaleway volumes (Block Storage)', () => {
         const { fake, p } = make();
         // @ts-expect-error 'mars-1' is no Scaleway zone: its types know them all
         await expect(p.createVolume({ name: 'v', region: 'mars-1', sizeGb: 20 })).rejects.toThrow(/unknown Scaleway zone/);
-        await expect(p.createVolume({ name: 'v', region: 'pl-waw-2', sizeGb: 0.5 })).rejects.toThrow(/at least 1 GB/);
+        await expect(p.createVolume({ name: 'v', region: 'pl-waw-2', sizeGb: 0 })).rejects.toThrow('scaleway: a volume is at least 1 GB (sizeGb), not 0');
         await expect(make({}, { projectId: undefined }).p.createVolume({ name: 'v', region: 'pl-waw-2', sizeGb: 20 })).rejects.toMatchObject({
             code: 'project_required', message: 'scaleway: a Scaleway Project is needed to create a volume: pass projectId (SCW_DEFAULT_PROJECT_ID; the console shows it under Project settings)',
         });
@@ -1172,18 +1165,22 @@ describe('Scaleway volumes (Block Storage)', () => {
         await expect(slow).rejects.toMatchObject({ code: 'left_behind' });
     });
 
-    it('is attached at create after the image\'s own volumes, named in a tag; it outlives the server, which still deletes its own', async () => {
+    it('is attached at create after the image\'s own volumes, named with its path in a tag, and mounted there from the first boot; it outlives the server, which still deletes its own', async () => {
         const { fake, p } = make();
         const [offer] = await p.listOffers({ kind: 'gpu' });
         const v = await volume(p);
-        const s = await p.createServer({ name: 'gpu', offer, mounts: [{ volume: v }] });
+        const uuid = v.id.split('/')[1];
+        const s = await p.createServer({ name: 'gpu', offer, mounts: [{ volume: v, path: '/srv/models' }] });
         const body = creates(fake).pop()?.body;
-        expect(body.volumes).toEqual({ 1: { id: v.id.split('/')[1], volume_type: 'sbs_volume' } });
-        expect(body.tags).toEqual([`${MOUNT_TAG}${v.id.split('/')[1]}`]);
-        expect((await p.waitUntilRunning(s.id, fast)).mounts).toEqual([{ volumeId: v.id }]);
+        expect(body.volumes).toEqual({ 1: { id: uuid, volume_type: 'sbs_volume' } });
+        expect(body.tags).toEqual([`asap-vps-volume:${uuid}=/srv/models`]);
+        // A volume of the library's is given a filesystem where nothing is on it yet.
+        expect(fake.state.servers.get(s.id).userData['cloud-init'])
+            .toBe(mountScript([{ source: `/dev/disk/by-id/scsi-0SCW_*-${uuid}`, path: '/srv/models', type: 'auto', options: 'defaults,nofail', format: true }]));
+        expect(await p.waitUntilRunning(s, fast)).toMatchObject({ mounts: [{ volumeId: v.id, path: '/srv/models' }], tags: [] });
         expect(await p.getVolume(v.id)).toMatchObject({ status: 'attached', serverIds: [s.id] });
         const root = (await p.getServer(s.id))!.raw.volumes['0'].id;
-        expect(await p.deleteServerAndWait(s.id, fast)).toBe(true);
+        await p.deleteServer(s.id, fast);
         expect(fake.state.volumes.has(root)).toBe(false);
         expect(await p.getVolume(v.id)).toMatchObject({ status: 'available', serverIds: [] });
         await p.deleteVolume(v.id);
@@ -1192,20 +1189,49 @@ describe('Scaleway volumes (Block Storage)', () => {
         await expect(p.deleteVolume('not-a-volume')).resolves.toBeUndefined();
     });
 
+    it('two are attached in the order asked, each mounted at its own path; two that come to one path are refused before anything is created', async () => {
+        const { fake, p } = make();
+        const [models, logs] = [await volume(p), await volume(p, 'logs')];
+        const [first, second] = [models, logs].map((v) => v.id.split('/')[1]);
+        await expect(p.createServer({ name: 'gpu', offer: 'L4-1-24G', mounts: [{ volume: models }, { volume: logs, path: '/mnt/models' }] }))
+            .rejects.toThrow('scaleway: two volumes are mounted at /mnt/models: give each a path of its own');
+        expect(creates(fake)).toHaveLength(0);
+        const s = await p.createServer({ name: 'gpu', offer: 'L4-1-24G', mounts: [{ volume: models }, { volume: logs, path: '/var/log/app' }] });
+        expect(creates(fake).pop()?.body.volumes).toEqual({ 1: { id: first, volume_type: 'sbs_volume' }, 2: { id: second, volume_type: 'sbs_volume' } });
+        expect(fake.state.servers.get(s.id).userData['cloud-init']).toBe(mountScript([
+            { source: `/dev/disk/by-id/scsi-0SCW_*-${first}`, path: '/mnt/models', type: 'auto', options: 'defaults,nofail', format: true },
+            { source: `/dev/disk/by-id/scsi-0SCW_*-${second}`, path: '/var/log/app', type: 'auto', options: 'defaults,nofail', format: true },
+        ]));
+        expect((await p.waitUntilRunning(s, fast)).mounts).toEqual([{ volumeId: models.id, path: '/mnt/models' }, { volumeId: logs.id, path: '/var/log/app' }]);
+    });
+
+    it('a volume the library did not make is mounted as it is, never formatted', async () => {
+        const { fake, p } = make();
+        const v = await volume(p);
+        // As one made in the console, or by another tool: without the library's tag.
+        blockVolume(fake, v.id).tags = ['team-a'];
+        const s = await p.createServer({ name: 'gpu', offer: 'L4-1-24G', mounts: [{ volume: v.id }] });
+        expect(fake.state.servers.get(s.id).userData['cloud-init'])
+            .toBe(mountScript([{ source: `/dev/disk/by-id/scsi-0SCW_*-${v.id.split('/')[1]}`, path: '/mnt/models', type: 'auto', options: 'defaults,nofail', format: false }]));
+    });
+
     it('providerOptions add tags and may name volumes, but never drop what marks a volume as the caller\'s: it outlives the server', async () => {
         const { fake, p } = make();
         const [offer] = await p.listOffers({ kind: 'gpu' });
         // A mount, with tags of the caller's own in providerOptions.
         const v = await volume(p);
         const s = await p.createServer({ name: 'gpu', offer, mounts: [{ volume: v }], providerOptions: { tags: ['team-a'] } });
-        expect(creates(fake).pop()?.body.tags).toEqual(['team-a', `${MOUNT_TAG}${v.id.split('/')[1]}`]);
-        expect(await p.deleteServerAndWait(s.id, fast)).toBe(true);
+        expect(creates(fake).pop()?.body.tags).toEqual(['team-a', `${BLOCK_TAG}${v.id.split('/')[1]}=/mnt/models`]);
+        expect((await p.getServer(s))?.tags).toEqual(['team-a']);
+        await p.deleteServer(s.id, fast);
         expect(await p.getVolume(v.id)).toMatchObject({ status: 'available' });
         // A volume named in providerOptions.volumes exists already: it is the caller's too.
         const w = await volume(p);
         const raw = await p.createServer({ name: 'gpu-raw', offer, providerOptions: { volumes: { 1: { id: w.id.split('/')[1], volume_type: 'sbs_volume' } } } });
-        expect(creates(fake).pop()?.body.tags).toEqual([`${MOUNT_TAG}${w.id.split('/')[1]}`]);
-        expect(await p.deleteServerAndWait(raw.id, fast)).toBe(true);
+        // Attached, and not mounted: nothing says where.
+        expect(creates(fake).pop()?.body.tags).toEqual([`${BLOCK_TAG}${w.id.split('/')[1]}`]);
+        expect((await p.getServer(raw))?.mounts).toEqual([{ volumeId: w.id }]);
+        await p.deleteServer(raw.id, fast);
         expect(await p.getVolume(w.id)).toMatchObject({ status: 'available' });
         // Both ways of naming the server's volumes at once are refused before anything is made.
         const before = creates(fake).length;
@@ -1222,35 +1248,31 @@ describe('Scaleway volumes (Block Storage)', () => {
         fake.state.images.set(image, { id: image, name: 'two-disks', arch: 'x86_64', from_server: UNKNOWN, organization: FAKE_SCALEWAY_PROJECT, project: FAKE_SCALEWAY_PROJECT,
             public: false, root_volume: snapshot('root'), extra_volumes: { 1: { ...snapshot('data'), organization: FAKE_SCALEWAY_PROJECT, project: FAKE_SCALEWAY_PROJECT, tags: [], server: null,
                 state: 'available', zone: 'pl-waw-2' } }, state: 'available', tags: [], zone: 'pl-waw-2', creation_date: '2026-10-01T00:00:00Z', modification_date: '2026-10-01T00:00:00Z', left: 0 });
-        const s = await p.createServer({ name: 'gpu', offer, image: `pl-waw-2/${image}`, mounts: [{ volume: v.id }] });
+        const s = await p.createServer({ name: 'gpu', offer, image: { id: `pl-waw-2/${image}` }, mounts: [{ volume: v.id }] });
         expect(creates(fake).pop()?.body.volumes).toEqual({ 2: { id: v.id.split('/')[1], volume_type: 'sbs_volume' } });
         const own = Object.values((await p.getServer(s.id))!.raw.volumes).map((x) => x.id).filter((id) => id !== v.id.split('/')[1]);
         expect(own).toHaveLength(2);
-        expect(await p.deleteServerAndWait(s.id, fast)).toBe(true);
+        await p.deleteServer(s.id, fast);
         expect(own.filter((id) => fake.state.volumes.has(id))).toEqual([]);
         expect((await p.getVolume(v.id))?.status).toBe('available');
     });
 
-    it('refuses before anything is created: a path, an id that is not one, a volume not in the zone, one in use, one in another zone than asked', async () => {
+    it('refuses before anything is created: an id that is not one, a volume not in the zone, one in use, one in another zone than asked, or than the image', async () => {
         const { fake, p } = make();
         const [offer] = await p.listOffers({ kind: 'gpu' });
         const v = await volume(p);
         const far = await volume(p, 'far', 'fr-par-2');
         const o = { name: 'gpu', offer };
-        const generic: ICompute = p;
-        await expect(generic.createServer({ ...o, mounts: [{ volume: v, path: '/models' }] })).rejects.toThrow(NotSupportedError);
-        await expect(generic.createServer({ ...o, mounts: [{ volume: v, path: '/models' }] }))
-            .rejects.toThrow(/^scaleway: a mount path \(Scaleway attaches a volume as a disk: the server formats and mounts it\) is not supported$/);
         await expect(p.createServer({ ...o, mounts: [{ volume: 'models' }] })).rejects.toThrow(/is not a volume id/);
         await expect(p.createServer({ ...o, mounts: [{ volume: far.id.split('/')[1] }] })).rejects.toThrow(/no volume .* in pl-waw-2/);
         await expect(p.createServer({ ...o, region: 'pl-waw-2', mounts: [{ volume: far }] })).rejects.toThrow(/is in fr-par-2, not pl-waw-2/);
-        // An image of another zone fixes the zone: the volume is refused there.
-        await expect(p.createServer({ ...o, image: `fr-par-1/${UNKNOWN}`, mounts: [{ volume: v }] })).rejects.toThrow(/volume pl-waw-2\/.* is in pl-waw-2, not fr-par-1/);
+        // The volume fixes the zone: an image of another is refused there.
+        await expect(p.createServer({ ...o, image: { id: `fr-par-1/${UNKNOWN}` }, mounts: [{ volume: v }] })).rejects.toThrow(`scaleway: image fr-par-1/${UNKNOWN} is in fr-par-1, not pl-waw-2: a Scaleway image boots in its own zone only`);
         expect(creates(fake)).toEqual([]);
         await p.createServer({ ...o, mounts: [{ volume: v }] });
         await expect(p.createServer({ ...o, name: 'gpu-2', mounts: [{ volume: v }] })).rejects.toThrow(/is in_use/);
         // An image that is not there: no extra volumes to count, and the create is refused by Scaleway.
-        await expect(p.createServer({ ...o, name: 'gpu-3', image: UNKNOWN, mounts: [{ volume: far.id }] })).rejects.toThrow(ProviderError);
+        await expect(p.createServer({ ...o, name: 'gpu-3', image: { id: UNKNOWN }, mounts: [{ volume: far.id }] })).rejects.toThrow(ProviderError);
         expect(creates(fake)).toHaveLength(2);
         await expect(p.deleteVolume(v.id)).rejects.toMatchObject({ code: 'precondition_failed' });
     });
@@ -1289,8 +1311,17 @@ describe('Scaleway volumes (Block Storage)', () => {
         expect(toVolume(raw)).toMatchObject({ id: `fr-par-2/${UNKNOWN}`, sizeGb: 5, status: 'attached', serverIds: ['fr-par-2/a', 'fr-par-2/b'], createdAt: undefined });
         expect(toVolume({ ...raw, references: undefined as any, status: 'resizing' })).toMatchObject({ status: 'pending', serverIds: [] });
         expect(toVolume({ ...raw, status: 'teleporting' as any }).status).toBe('unknown');
-        expect(mountedVolumeIds({ tags: ['prod', `${MOUNT_TAG}abc`] })).toEqual(['abc']);
+        expect(mountedVolumeIds({ tags: ['prod', `${BLOCK_TAG}abc`, `${BLOCK_TAG}def=/srv/a=b`, 'asap-vps-fs:ghi=/data'] })).toEqual(['abc', 'def']);
         expect(mountedVolumeIds({ tags: undefined as any })).toEqual([]);
+    });
+
+    it('a server whose record leaves its tags out has none, and mounts nothing the library knows of', async () => {
+        const { p, fake } = make();
+        const s = await p.createServer({ name: 'web', offer: 'DEV1-S', region: 'fr-par-2', tags: ['prod'] });
+        expect((await p.getServer(s))?.tags).toEqual(['prod']);
+        delete [...fake.state.servers.values()].find((x) => x.name === 'web').tags;
+        const bare = await p.getServer(s);
+        expect([bare?.id, bare?.tags, bare?.mounts]).toEqual([s.id, [], undefined]);
     });
 });
 
@@ -1307,14 +1338,22 @@ describe('Scaleway volumes attached to a server that runs (volumeAttach)', () =>
         await p.attachVolume(v.id, s.id);
         expect(attaches(fake).map((c) => c.body)).toEqual([{ volume_id: v.id.split('/')[1], volume_type: 'sbs_volume' }]);
         const after = (await p.getServer(s.id))!;
-        expect(after.raw.tags).toContain(`${MOUNT_TAG}${v.id.split('/')[1]}`);
+        expect(after.raw.tags).toContain(`${BLOCK_TAG}${v.id.split('/')[1]}`);
         expect(after.mounts).toEqual([{ volumeId: v.id }]);
         expect(after.raw.volumes['1'].id).toBe(v.id.split('/')[1]);
         // Held already: no second attach; a tag it lacked (attached by hand) is added.
         await p.api.setServerTags('pl-waw-2', s.id.split('/')[1], []);
         await p.attachVolume(v.id.split('/')[1], s.id, fast);
         expect(attaches(fake)).toHaveLength(1);
-        expect((await p.getServer(s.id))!.raw.tags).toEqual([`${MOUNT_TAG}${v.id.split('/')[1]}`]);
+        expect((await p.getServer(s.id))!.raw.tags).toEqual([`${BLOCK_TAG}${v.id.split('/')[1]}`]);
+        // One it was created with is named already, with its path: an attach of it changes nothing.
+        const w = await volume(p, 'mounted');
+        const t = await p.waitUntilRunning(await p.createServer({ name: 'with', offer: 'L4-1-24G', mounts: [{ volume: w }] }), fast);
+        await p.attachVolume(w, t, fast);
+        expect((await p.getServer(t))!.raw.tags).toEqual([`${BLOCK_TAG}${w.id.split('/')[1]}=/mnt/mounted`]);
+        expect(attaches(fake)).toHaveLength(1);
+        await p.detachVolume(w, t, fast);
+        expect((await p.getServer(t))!.raw.tags).toEqual([]);
         // Tagged already: nothing to set.
         const patches = fake.calls.filter((c) => c.method === 'PATCH').length;
         await p.attachVolume(v.id, s.id, fast);
@@ -1339,12 +1378,12 @@ describe('Scaleway volumes attached to a server that runs (volumeAttach)', () =>
         // Neither detached nor tagged: nothing is sent, not even the tags it has.
         expect([detaches(), patches()]).toEqual([sent, tagged]);
         // A stale tag (the volume detached by hand) is dropped.
-        await p.api.setServerTags('pl-waw-2', s.id.split('/')[1], [`${MOUNT_TAG}${v.id.split('/')[1]}`, 'prod']);
+        await p.api.setServerTags('pl-waw-2', s.id.split('/')[1], [`${BLOCK_TAG}${v.id.split('/')[1]}`, 'prod']);
         await p.detachVolume(v.id, s.id, fast);
         expect((await p.getServer(s.id))!.raw.tags).toEqual(['prod']);
         // Detached, it takes its own tag with it, and only that: the server's others stay.
         await p.attachVolume(v.id, s.id, fast);
-        expect((await p.getServer(s.id))!.raw.tags).toEqual(['prod', `${MOUNT_TAG}${v.id.split('/')[1]}`]);
+        expect((await p.getServer(s.id))!.raw.tags).toEqual(['prod', `${BLOCK_TAG}${v.id.split('/')[1]}`]);
         await p.detachVolume(v.id, s.id, fast);
         expect((await p.getServer(s.id))!.raw.tags).toEqual(['prod']);
     });
@@ -1468,10 +1507,13 @@ describe('Scaleway serverless: Serverless Containers (CPU), one namespace and on
 
     it('refuses what it cannot make before anything is sent', async () => {
         const { fake, p } = make();
-        const refused: Array<[Parameters<Scaleway['createEndpoint']>[0], RegExp | typeof NotSupportedError]> = [
+        // Some are not in its types: code typed for any provider may still pass them.
+        const generic: IServerless = p;
+        const refused: Array<[CreateEndpointOptions, RegExp | typeof NotSupportedError]> = [
             [{ name: 'x1', container: { ...WHOAMI, registryAuth: { username: 'u', password: 'p' } } }, NotSupportedError],
             [{ name: 'x1', container: WHOAMI, idleTimeoutSeconds: 60 }, NotSupportedError],
-            [{ name: 'x1', container: WHOAMI, minCudaVersion: '12.8' }, /^scaleway: createEndpoint option "minCudaVersion" \(a Serverless Container has no GPU\) is not supported$/],
+            [{ name: 'x1', container: { image: { os: 'ubuntu24', cuda: '12.8' } } }, /^scaleway: a container that needs CUDA 12\.8 on a machine without an NVIDIA GPU is not supported$/],
+            [{ name: 'x1', container: { ...WHOAMI, minCudaVersion: '12.8' } }, /^scaleway: a container that needs CUDA 12\.8 on a machine without an NVIDIA GPU is not supported$/],
             [{ name: 'X1', container: WHOAMI }, /2-34 lowercase letters/],
             [{ name: 'x', container: WHOAMI }, /2-34 lowercase letters/],
             [{ name: 'x1-', container: WHOAMI }, /2-34 lowercase letters/],
@@ -1480,28 +1522,27 @@ describe('Scaleway serverless: Serverless Containers (CPU), one namespace and on
             [{ name: 'a'.repeat(35), container: WHOAMI }, /^scaleway: endpoint name "a{35}": 2-34 lowercase letters/],
             [{ name: 'x1', container: { image: '' } }, /needs an image/],
             [{ name: 'x1', container: WHOAMI, port: 0 }, /bad port 0/],
-            [{ name: 'x1', container: WHOAMI, port: 65536 }, /^scaleway: bad port 65536$/],
+            [{ name: 'x1', container: WHOAMI, port: 65536 }, /^scaleway: bad port 65536: a number from 1 to 65535$/],
             [{ name: 'x1', container: { ...WHOAMI, env: { PORT: '8080' } } }, /pass port \(8080\), not env\.PORT/],
-            [{ name: 'x1', container: WHOAMI, minWorkers: 11, maxWorkers: 20 }, /minWorkers 0-10/],
-            [{ name: 'x1', container: WHOAMI, maxWorkers: 201 }, /maxWorkers 1-200/],
-            [{ name: 'x1', container: WHOAMI, minWorkers: 2, maxWorkers: 1 }, /min <= max/],
+            [{ name: 'x1', container: WHOAMI, minWorkers: 11, maxWorkers: 20 }, /^scaleway: workers: 0 <= minWorkers \(at most 10\) <= maxWorkers \(at most 200\), maxWorkers >= 1, not 11 and 20$/],
+            [{ name: 'x1', container: WHOAMI, maxWorkers: 201 }, /, not 0 and 201$/],
+            [{ name: 'x1', container: WHOAMI, minWorkers: 2, maxWorkers: 1 }, /, not 2 and 1$/],
             // Each bound on its own: a count below it, or one that is not whole.
-            [{ name: 'x1', container: WHOAMI, minWorkers: -1 }, /^scaleway: workers: minWorkers 0-10, maxWorkers 1-200, min <= max \(not -1 and 1\)$/],
-            [{ name: 'x1', container: WHOAMI, minWorkers: 0.5 }, /\(not 0\.5 and 1\)$/],
-            [{ name: 'x1', container: WHOAMI, maxWorkers: 0 }, /\(not 0 and 0\)$/],
-            [{ name: 'x1', container: WHOAMI, maxWorkers: 1.5 }, /\(not 0 and 1\.5\)$/],
+            [{ name: 'x1', container: WHOAMI, minWorkers: -1 }, /, not -1 and 1$/],
+            [{ name: 'x1', container: WHOAMI, minWorkers: 0.5 }, /, not 0\.5 and 1$/],
+            [{ name: 'x1', container: WHOAMI, maxWorkers: 0 }, /, not 0 and 0$/],
+            [{ name: 'x1', container: WHOAMI, maxWorkers: 1.5 }, /, not 0 and 1\.5$/],
             [{ name: 'x1', container: WHOAMI, offer: '2vcpu' }, /bad container size "2vcpu"/],
-            // @ts-expect-error 'us-east' is no Scaleway region: its types know them all
             [{ name: 'x1', container: WHOAMI, region: 'us-east' }, /"us-east" is no Scaleway region \(fr-par, nl-ams, pl-waw, it-mil\) nor zone$/],
         ];
-        for (const [o, why] of refused) await expect(p.createEndpoint({ ...o, ...fast })).rejects.toThrow(why);
+        for (const [o, why] of refused) await expect(generic.createEndpoint({ ...o, ...fast })).rejects.toThrow(why);
         // What Scaleway does not do is named.
-        await expect(p.createEndpoint({ name: 'x1', container: { ...WHOAMI, registryAuth: { username: 'u', password: 'p' } } }))
+        await expect(generic.createEndpoint({ name: 'x1', container: { ...WHOAMI, registryAuth: { username: 'u', password: 'p' } } }))
             .rejects.toThrow(/^scaleway: createEndpoint option "container\.registryAuth" \(Scaleway pulls a public image, or one of the Project's own registry\) is not supported$/);
-        await expect(p.createEndpoint({ name: 'x1', container: WHOAMI, idleTimeoutSeconds: 60 }))
+        await expect(generic.createEndpoint({ name: 'x1', container: WHOAMI, idleTimeoutSeconds: 60 }))
             .rejects.toThrow(/^scaleway: createEndpoint option "idleTimeoutSeconds" \(Scaleway stops an idle instance after 15 minutes\) is not supported$/);
         const theirs = { ...(await p.listEndpointOffers())[0], provider: 'runpod' };
-        await expect(p.createEndpoint({ name: 'x1', container: WHOAMI, offer: theirs })).rejects.toThrow(/runpod's, not scaleway's/);
+        await expect(generic.createEndpoint({ name: 'x1', container: WHOAMI, offer: theirs })).rejects.toThrow(/runpod's, not scaleway's/);
         const custom = { ...(await p.listEndpointOffers())[0], id: 'big' };
         await expect(p.createEndpoint({ name: 'x1', container: WHOAMI, offer: custom })).rejects.toThrow(/bad container size "big"/);
         await expect(make({}, { projectId: undefined }).p.createEndpoint({ name: 'x1', container: WHOAMI })).rejects.toThrow(/^scaleway: a Scaleway Project is needed to create an endpoint: pass projectId/);
@@ -1567,6 +1608,7 @@ describe('Scaleway serverless: Serverless Containers (CPU), one namespace and on
         await expect(p.requestEndpoint(e, '/')).rejects.toThrow(/answers on evil\.example\.com, not on a Scaleway host/);
         await expect(p.requestEndpoint('fr-par/00000000-0000-4000-8000-0000000000ff', '/')).rejects.toBeInstanceOf(NotFoundError);
         await expect(p.requestEndpoint('fr-par/00000000-0000-4000-8000-0000000000ff', '/')).rejects.toThrow(/^scaleway: no endpoint fr-par\/00000000-0000-4000-8000-0000000000ff$/);
+        // @ts-expect-error another provider's endpoint
         await expect(p.requestEndpoint({ ...e, provider: 'runpod' }, '/')).rejects.toThrow(/runpod's, not scaleway's/);
     });
 
@@ -1707,8 +1749,8 @@ describe('Scaleway shared volumes: File Storage filesystems, attached to Instanc
 
     it('refuses a size out of bounds, a region without File Storage, and one outside the provider\'s zones; one that fails is deleted, and its failure thrown', async () => {
         const { fake, p } = make();
-        await expect(shareOf(p, 'tiny', 24)).rejects.toThrow(/25-50000 GB, not 24/);
-        await expect(shareOf(p, 'huge', 50001)).rejects.toThrow(/25-50000 GB/);
+        await expect(shareOf(p, 'tiny', 24)).rejects.toThrow('scaleway: a shared volume is 25-50000 GB (sizeGb), not 24');
+        await expect(shareOf(p, 'huge', 50001)).rejects.toThrow('scaleway: a shared volume is 25-50000 GB (sizeGb), not 50001');
         await expect(p.createVolume({ name: 'x', region: 'nl-ams-1', sizeGb: 25, shared: true })).rejects.toThrow(/File Storage is in fr-par, not nl-ams/);
         await expect(make({}, { projectId: undefined }).p.createVolume({ name: 'x', region: 'fr-par-2', sizeGb: 25, shared: true })).rejects.toMatchObject({
             code: 'project_required', message: 'scaleway: a Scaleway Project is needed to create a filesystem: pass projectId (SCW_DEFAULT_PROJECT_ID; the console shows it under Project settings)',
@@ -1733,8 +1775,7 @@ describe('Scaleway shared volumes: File Storage filesystems, attached to Instanc
         expect(order.indexOf('attach-filesystem')).toBeGreaterThan(order.indexOf('create'));
         expect(order.indexOf('attach-filesystem')).toBeLessThan(order.indexOf('action'));
         const userData = fake.calls.find((c) => c.method === 'PATCH' && /user_data\/cloud-init$/.test(c.path))?.body as string;
-        expect(userData).toContain(`mount_fs '${share.id.split('/')[1]}' '/data/models'`);
-        expect(userData).toContain('virtiofs defaults,nofail 0 0');
+        expect(userData).toBe(mountScript([{ source: share.id.split('/')[1], path: '/data/models', type: 'virtiofs', options: 'defaults,nofail' }]));
         const running = await p.waitUntilRunning(s.id, fast);
         expect(running.mounts).toEqual([{ volumeId: share.id, path: '/data/models' }]);
         expect(running.raw.tags).toContain(`asap-vps-fs:${share.id.split('/')[1]}=/data/models`);
@@ -1742,14 +1783,14 @@ describe('Scaleway shared volumes: File Storage filesystems, attached to Instanc
         expect(await p.getVolume(share.id)).toMatchObject({ status: 'attached' });
         // Attached: not deleted from under it.
         await expect(p.deleteVolume(share.id)).rejects.toThrow(/attached/);
-        expect(await p.deleteServerAndWait(s.id, fast)).toBe(true);
+        await p.deleteServer(s.id, fast);
         expect(await p.getVolume(share.id)).toMatchObject({ status: 'available' });
         await p.deleteVolume(share.id);
         expect(await p.getVolume(share.id)).toBeNull();
         await p.deleteVolume(share.id);
     });
 
-    it('refuses before anything is made: a type that attaches none, another region, one not available, one that is not there, a relative path', async () => {
+    it('refuses before anything is made: a type that attaches none, another region, one not available, one that is not there, one where another volume is mounted', async () => {
         const { fake, p } = make();
         const share = await shareOf(p);
         const o = { name: 'x', offer: GPU_FS, region: 'fr-par-2' as const };
@@ -1757,7 +1798,8 @@ describe('Scaleway shared volumes: File Storage filesystems, attached to Instanc
             .rejects.toThrow(/^scaleway: 1 filesystems on DEV1-S \(it attaches 0: types with max_file_systems, e\.g\. POP2, L4, L40S, H100\) is not supported$/);
         await expect(p.createServer({ ...o, region: 'pl-waw-2', mounts: [{ volume: share }] })).rejects.toThrow(/filesystem models is in fr-par: an Instance in pl-waw-2 cannot attach it/);
         await expect(p.createServer({ ...o, mounts: [{ volume: 'fr-par/00000000-0000-4000-8000-0000000000aa' }] })).rejects.toThrow(/no filesystem/);
-        await expect(p.createServer({ ...o, mounts: [{ volume: share, path: 'models' }] })).rejects.toThrow(/mount path "models" is not absolute/);
+        const block = await p.createVolume({ name: 'scratch', region: 'fr-par-2', sizeGb: 1, ...fast });
+        await expect(p.createServer({ ...o, mounts: [{ volume: block, path: '/mnt/models' }, { volume: share }] })).rejects.toThrow('scaleway: two volumes are mounted at /mnt/models: give each a path of its own');
         fake.state.filesystems.get(share.id.split('/')[1]).status = 'updating';
         await expect(p.createServer({ ...o, mounts: [{ volume: share }] })).rejects.toThrow(/filesystem models is updating: it is attached once available/);
         expect(fake.calls.filter((c) => c.method === 'POST' && /\/servers$/.test(c.path))).toEqual([]);
@@ -1769,7 +1811,8 @@ describe('Scaleway shared volumes: File Storage filesystems, attached to Instanc
         const s = await p.waitUntilRunning((await p.createServer({ name: 'gpu-1', offer: GPU_FS, region: 'fr-par-2' })).id, fast);
         await p.attachVolume(share.id, s.id, fast);
         await p.attachVolume(share.id, s.id, fast);
-        expect((await p.getServer(s.id))?.mounts).toEqual([{ volumeId: share.id, path: '/mnt/models' }]);
+        expect((await p.getServer(s.id))?.mounts).toEqual([{ volumeId: share.id }]);
+        // Attached, and not mounted: the server mounts it by its id (mount -t virtiofs).
         expect(fake.calls.filter((c) => c.path.endsWith('/attach-filesystem'))).toHaveLength(1);
         await p.detachVolume(share.id, s.id, fast);
         await p.detachVolume(share.id, s.id, fast);
@@ -1790,12 +1833,12 @@ describe('Scaleway shared volumes: File Storage filesystems, attached to Instanc
         await expect(p.attachVolume('fr-par/00000000-0000-4000-8000-0000000000aa', s.id, fast)).rejects.toThrow(/no filesystem/);
         // A bare id of a filesystem works too.
         await p.detachVolume(b.id.split('/')[1], s.id, fast);
-        expect((await p.getServer(s.id))?.mounts).toEqual([{ volumeId: share.id, path: '/mnt/models' }]);
+        expect((await p.getServer(s.id))?.mounts).toEqual([{ volumeId: share.id }]);
         // One it no longer holds, beside one it does: nothing is detached, and no tag is set.
         const writes = fake.calls.filter((x) => x.method !== 'GET').length;
         await p.detachVolume(b.id, s.id, fast);
         expect(fake.calls.filter((x) => x.method !== 'GET')).toHaveLength(writes);
-        expect((await p.getServer(s.id))?.mounts).toEqual([{ volumeId: share.id, path: '/mnt/models' }]);
+        expect((await p.getServer(s.id))?.mounts).toEqual([{ volumeId: share.id }]);
     });
 
     it('waits with its own defaults; a filesystem that never settles, or never goes, is a timeout that names it; a status it does not know reads as unknown', async () => {
@@ -1819,7 +1862,6 @@ describe('Scaleway shared volumes: File Storage filesystems, attached to Instanc
         const odd = await p3.createVolume({ name: 'odd', region: 'fr-par-2', sizeGb: 25, shared: true, ...fast });
         f3.intercept((r) => r.method === 'GET' && r.path.endsWith(odd.id.split('/')[1]), { answer: () => json(200, { ...f3.state.filesystems.get(odd.id.split('/')[1]), status: 'hibernating' }), times: 1 });
         expect(await p3.getVolume(odd.id)).toMatchObject({ status: 'unknown', providerStatus: 'hibernating' });
-        expect(fileSystemMounts({ zone: 'fr-par-2' } as ScalewayServer)).toEqual([]);
     });
 
     it('a server record without filesystems, or a type without capabilities, attaches as one that has none', async () => {
@@ -1830,7 +1872,7 @@ describe('Scaleway shared volumes: File Storage filesystems, attached to Instanc
             answer: () => { const { filesystems: _f, ...rest } = fake.state.servers.get(`${s.raw.zone}/${s.raw.id}`); return json(200, { server: { ...rest, allowed_actions: [] } }); }, times: 1,
         });
         await p.attachVolume(share.id, s.id, fast);
-        expect((await p.getServer(s.id))?.mounts).toEqual([{ volumeId: share.id, path: '/mnt/models' }]);
+        expect((await p.getServer(s.id))?.mounts).toEqual([{ volumeId: share.id }]);
         const { fake: f2, p: p2 } = make();
         const share2 = await shareOf(p2);
         f2.intercept((r) => /\/products\/servers$/.test(r.path), {
@@ -1906,7 +1948,7 @@ describe('Scaleway image import: a QCOW2 from a URL, through a bucket of its own
         // Its root, a Block snapshot of the zone's, named as it is.
         expect((await p.api.listBlockSnapshots('fr-par-2')).map((x) => [x.id, x.name])).toEqual([[image.raw.root_volume!.id, 'noble-min']]);
         // One of the account's images, booted like any other.
-        const s = await p.createServer({ name: 'from-import', offer: 'DEV1-S', region: 'fr-par-2', image: image.id });
+        const s = await p.createServer({ name: 'from-import', offer: 'DEV1-S', region: 'fr-par-2', image });
         expect((await p.waitUntilRunning(s.id, fast)).status).toBe('running');
     });
 

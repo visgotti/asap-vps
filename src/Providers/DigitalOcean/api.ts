@@ -5,10 +5,10 @@
 
 import { ApiClient, errorText, findSSHKey, HttpResult, RequestInfo } from '../../Core/utils';
 import { AuthError, CapacityError, falseIfNotFound, NotFoundError, nullIfNotFound, ProviderError, QuotaError } from '../../errors';
-import type { InitializedSSHKeyData, ProviderParams } from '../../types';
+import type { ProviderParams, SSHKey } from '../../types';
 import { DIGITALOCEAN_ENDPOINTS } from './endpoints';
 import { DIGITALOCEAN_ID, toSSHKey } from './mappers';
-import type { DigitalOceanDropletData, DigitalOceanSSHData, DigitalOceanVolumeData } from './types';
+import type { DigitalOceanDropletData, DigitalOceanSSHData, DigitalOceanTypes, DigitalOceanVolumeData } from './types';
 
 export class DigitalOceanApi extends ApiClient {
     static readonly BASE_URL = 'https://api.digitalocean.com';
@@ -52,17 +52,16 @@ export class DigitalOceanApi extends ApiClient {
         return (await nullIfNotFound(this.call<{ volume: DigitalOceanVolumeData }>('GET', `/v2/volumes/${encodeURIComponent(id)}`)))?.volume ?? null;
     }
 
-    /** true when it was deleted, false when it was already gone. */
-    deleteDroplet(id: string | number): Promise<boolean> {
-        return falseIfNotFound(this.call('DELETE', `/v2/droplets/${encodeURIComponent(id)}`));
+    async deleteDroplet(id: string): Promise<void> {
+        await falseIfNotFound(this.call('DELETE', `/v2/droplets/${encodeURIComponent(id)}`));
     }
 
-    async listSSHKeys(): Promise<InitializedSSHKeyData[]> {
+    async listSSHKeys(): Promise<SSHKey<DigitalOceanTypes>[]> {
         return (await this.all<DigitalOceanSSHData>('/v2/account/keys', 'ssh_keys')).map(toSSHKey);
     }
 
     /** A new account key; when the account already holds it (registered since the caller looked), that one. */
-    async registerSSHKey(publicKey: string, keyName: string): Promise<InitializedSSHKeyData> {
+    async registerSSHKey(publicKey: string, keyName: string): Promise<SSHKey<DigitalOceanTypes>> {
         try {
             const { ssh_key } = await this.call<{ ssh_key: DigitalOceanSSHData }>('POST', '/v2/account/keys', { name: keyName, public_key: publicKey });
             return toSSHKey(ssh_key);
@@ -75,9 +74,8 @@ export class DigitalOceanApi extends ApiClient {
         }
     }
 
-    /** true when it was deleted, false when the account did not hold it. */
-    deleteSSHKey(id: string | number): Promise<boolean> {
-        return falseIfNotFound(this.call('DELETE', `/v2/account/keys/${encodeURIComponent(id)}`));
+    async deleteSSHKey(id: string): Promise<void> {
+        await falseIfNotFound(this.call('DELETE', `/v2/account/keys/${encodeURIComponent(id)}`));
     }
 
     /** DigitalOcean's answers as typed errors: its `id` field is the code; a 422's wording tells capacity from quota. */
@@ -98,7 +96,7 @@ export class DigitalOceanApi extends ApiClient {
     }
 }
 
-/** A key reference as a droplet create takes it: an id (an integer) or a fingerprint. */
-export function sshKeyRef(ref: string | number): string | number {
-    return typeof ref === 'number' || !/^\d+$/.test(ref) ? ref : Number(ref);
+/** An account key as a droplet create takes it: its id, an integer there, or its (MD5) fingerprint. */
+export function sshKeyRef(ref: string): string | number {
+    return /^\d+$/.test(ref) ? Number(ref) : ref;
 }

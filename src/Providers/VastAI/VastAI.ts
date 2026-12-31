@@ -8,44 +8,47 @@
 // object (ports ride in it as "-p" keys), each port is mapped to a RANDOM public
 // port, a stopped instance bills storage only, and starting it again waits for
 // that machine's GPU. A volume is storage on one machine, rented from that
-// machine's storage offer: its region is the machine (`machine:<id>`, which an
-// offer's regions name too), and an instance rented on that machine mounts it.
+// machine's storage offer: its region is the machine (`machine:<id>`, the first
+// of an offer's regions), and an instance rented on that machine mounts it.
 // Vast keeps no images: a snapshot commits an instance's container and pushes it
 // to a registry of yours (`snapshots`), whose tags are then the account's images.
+// Launched to run a command (runtype `args`), an instance has no SSH server, no
+// cloud-init and no tags: the library's start of it runs the first two, and its
+// tags are in its environment.
 
 import type { CapabilityDescriptor, ProviderCapabilities } from '../../capabilities';
-import { BaseProvider, ResolvedMount } from '../../Core/BaseProvider';
+import { AskedMount, BaseProvider } from '../../Core/BaseProvider';
 import {
     compareCudaVersions, computeKind, countryCodes, cudaVersion, deleteRegistryImage, filterOffers, findSSHKey, http, isKind, parseImageRef, parseSSHPublicKey,
-    pickSSHKeys, readOfferQuery, RegistryClient, registryOf, timeLeft, waitOf,
+    pickSSHKeys, readOfferQuery, RegistryClient, registryOf, tagsEnv, waitOf,
 } from '../../Core/utils';
 import { CapacityError, falseIfNotFound, NotFoundError, NotSupportedError, nullIfNotFound, ProviderError } from '../../errors';
 import type {
-    CreateServerOptions, CreateVolumeOptions, InitializedSSHKeyData, LogOptions, Offer, OfferQuery, RegionChoice, RegistryAuth, ResolvedContainer, Server, ServerImage,
-    ServerListOptions, Volume, WaitOptions,
+    CreateServerOptions, CreateVolumeOptions, LogOptions, Offer, OfferQuery, Ref, RegionChoice, RegistryAuth, Server, ServerImage, ServerListOptions, SSHKey, Volume,
+    WaitOptions,
 } from '../../types';
 import { VastApi } from './api';
 import {
     askedPorts, hostCuda, IMAGE_TAG, machineOf, machineRegion, RELAUNCH_GRACE_MS, serverSideModels, SNAPSHOT_TAG, toImage, toOffer, toServer, toSSHKey, toVolume, VAST_BILLING,
-    VAST_ID, VAST_MOUNT_PATH, VAST_REFUSED, VOLUME_NAME,
+    VAST_ID, VOLUME_NAME,
 } from './mappers';
 import type {
-    VastAIParams, VastImage, VastInstance, VastOffer, VastRegionName, VastSnapshotRepository, VastSSHKeyData, VastTypes, VastVolume, VastVolumeInfo, VastVolumeOffer,
+    VastAIParams, VastInstance, VastOffer, VastSnapshotRepository, VastSSHKeyData, VastTypes, VastVolume, VastVolumeInfo, VastVolumeOffer,
 } from './types';
 
 /** What Vast can do, and how. */
 export const VAST_CAPABILITIES = {
-    // Instances boot registry images on the machine's driver; userData is a script run before the command at each start.
-    compute: { kind: 'container', gpu: true, cpu: false, userData: true, liveAvailability: true },
-    // A stopped instance bills only its disk.
-    power: { stoppedBilling: 'storage' },
+    // Instances boot registry images on the machine's driver.
+    compute: { kind: 'container', gpu: true, cpu: false },
+    // A stopped instance bills only its disk, which it starts from again.
+    power: { stoppedBilling: 'storage', disk: 'kept' },
     restart: {},
     logs: {},
-    sshKeys: { atCreate: 'chosen', appliedAtBoot: false },
+    sshKeys: { scope: 'server' },
     // A snapshot of an instance's container, pushed to a registry of yours (`snapshots`): it boots on any machine.
     images: { scope: 'global' },
     // A volume of one machine, sized when made, that an instance on that machine mounts at a path (one at a time).
-    volumes: { block: { mount: 'path', size: 'fixed', minGb: 1 } },
+    volumes: { block: { size: 'fixed', minGb: 1 } },
 } as const satisfies CapabilityDescriptor;
 
 type Caps = typeof VAST_CAPABILITIES;
@@ -80,8 +83,8 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
         this.snapshots = p.snapshots;
     }
 
-    /** Each offer is one machine; its only region is where that machine is. */
-    public async listOffers(query: OfferQuery = {}): Promise<Offer<VastOffer, VastRegionName>[]> {
+    /** Each offer is one machine: its regions are that machine (`machine:<id>`) and where it is ('Texas, US'). */
+    public async listOffers(query: OfferQuery = {}): Promise<Offer<VastTypes>[]> {
         // Every ask is a GPU machine: a question about machines without them, or no country allowed, has no answer here.
         const read = readOfferQuery(query);
         if (read.matchesNone || read.kind === 'cpu' || query.gpuCount === 0) return [];
@@ -91,66 +94,65 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
     }
 
     /**
-     * Rents the offer's machine. The container runs `command` (the image's own
-     * CMD when none) with `env`; each of `ports` is mapped to a random public
-     * port (read it from the server's `ports`). An interruptible offer's id
-     * carries its bid price, which is what is sent. With `minCudaVersion` the
-     * machine's driver is read first, and one below it is not rented.
-     * `registryAuth` goes with the rental (Vast keeps no logins): the machine
-     * pulls `image` with it. `userData` is a shell script (Vast runs no
-     * cloud-init) run each time the container starts, before `command`, which
-     * it then becomes (`sh -c '<script>; exec "$@"' <command>`): the image
-     * needs a `sh`, and `command` must be given, as the image's own is replaced.
-     * `mounts`: one volume, of the offer's machine and mounted by no other
-     * instance (refused before anything is rented), at the mount's path
-     * (default /data).
+     * Rents the offer's machine. Each of the container's ports is mapped to a
+     * random public one (read it from the server's `ports`). An interruptible
+     * offer's id carries its bid, which is what is sent. The machine's driver is
+     * read first where the container needs a CUDA version, and one below it is
+     * not rented (CapacityError).
+     *
+     * A key that logs in, and userData, are the library's to see to: the start
+     * runs them first and then the command (containerStart), which must
+     * therefore be known. A registry login goes with the rental (Vast keeps
+     * none), and a snapshot is pulled with the one it was pushed with. An
+     * instance mounts one volume, of its own machine and mounted by no other.
      */
-    public async createServer(o: CreateServerOptions<VastTypes>): Promise<Server<VastInstance, VastRegionName>> {
-        this.rejectOptions(o, VAST_REFUSED);
-        // The offer is one machine: its GPUs are fixed, and its place is where it is (a region asked for must be one of its).
-        const resolved = this.resolveOffer(o);
-        this.checkFixedGpuCount(o, resolved.offer?.gpuCount);
-        // The container: `container`, or the top-level image, env, command, ports and registryAuth.
+    public async createServer(o: CreateServerOptions<VastTypes>): Promise<Server<VastTypes>> {
+        const rented = this.offerOf(o);
+        const asked = this.regionName(o.region);
         const c = this.containerOf(o);
-        const image = c?.image;
-        if (!c || !image) throw new ProviderError(this.id, 'an instance needs an image');
-        if (c.registryAuth && o.providerOptions?.image_login !== undefined) throw new ProviderError(this.id, 'pass registryAuth or providerOptions.image_login, not both');
+        const minCuda = this.cudaOf(c, true);
+        if (c.registryAuth && o.providerOptions?.image_login !== undefined) throw new ProviderError(this.id, 'pass container.registryAuth or providerOptions.image_login, not both');
         // A snapshot is pulled with the login it was pushed with, unless the create gives one.
-        const auth = c.registryAuth ?? (this.tagOf(image) !== undefined ? this.snapshots : undefined);
-        const login = auth ? this.imageLogin(auth, image) : undefined;
-        // The keys that log in: in the `args` launch mode a container has no SSH server, so its start runs one first (sshStart). Vast's
-        // own `ssh` launch mode (providerOptions.runtype) authorizes every key of the account instead, and is not this.
-        const ssh = !!o.sshKeyIds?.length;
-        if (ssh && o.providerOptions?.runtype !== undefined) throw new ProviderError(this.id, 'pass sshKeyIds or providerOptions.runtype, not both');
-        if (ssh) this.sshCommand(c);
-        const keys = ssh ? pickSSHKeys(await this.listSSHKeys(), o.sshKeyIds!, this.id).map((k) => k.publicKey) : [];
-        const args = this.argsWith(c, o.userData, keys);
-        const offer = /^(\d+)(?::bid:(\d+(?:\.\d+)?))?$/.exec(resolved.id);
-        if (!offer) throw new ProviderError(this.id, `bad offer id "${resolved.id}"`);
+        const auth = c.registryAuth ?? (this.tagOf(c.image) !== undefined ? this.snapshots : undefined);
+        const login = auth ? this.imageLogin(auth, c.image) : undefined;
+        // In the `args` launch mode a container has no SSH server but its own (containerStart). Vast's own `ssh` launch mode
+        // (providerOptions.runtype) authorizes every key of the account instead, and is not this.
+        const named = this.keysOf(o);
+        const ssh = named.length > 0;
+        if (ssh && o.providerOptions?.runtype !== undefined) throw new ProviderError(this.id, 'pass sshKeys or providerOptions.runtype, not both');
+        this.checkStart(c, { sshKeys: ssh, userData: o.userData });
+        const ref = /^(\d+)(?::bid:(\d+(?:\.\d+)?))?$/.exec(rented.id);
+        if (!ref) throw new ProviderError(this.id, `bad offer id "${rented.id}"`);
+        const [askId, bid] = [Number(ref[1]), ref[2] === undefined ? undefined : Number(ref[2])];
+        const disk = this.diskOf(o);
         // Env is a JSON object (a docker-flags string is not applied); ports ride in it as "-p" keys.
         const env: Record<string, string> = {};
-        for (const [k, v] of Object.entries(c.env ?? {})) env[k] = this.flagValue(v, k);
+        for (const [k, v] of Object.entries({ ...c.env, ...tagsEnv(o.tags) })) env[k] = this.flagValue(v, k);
         for (const p of this.portsOf(c.ports)) env[`-p ${p.port}:${p.port}${p.protocol === 'udp' ? '/udp' : ''}`] = '1';
         // sshd's port, mapped to a public one of the machine's: where `server.ssh` then says to log in.
         if (ssh) env['-p 22:22'] = '1';
-        const bid = offer[2] !== undefined ? Number(offer[2]) : undefined;
         const [mount, ...more] = this.mountsOf(o.mounts);
         if (more.length) throw new NotSupportedError(this.id, 'createServer option "mounts" with more than one volume (an instance mounts one)');
-        // The machine's ask, read where something needs it: its driver, its place (a region asked of an offer given by id), or the machine a volume must be on.
-        const asked = o.region !== undefined ? this.regionName(o.region) : undefined;
-        const minCuda = this.minCudaOf(o);
-        const ask = minCuda !== undefined || (asked !== undefined && !resolved.offer) || (mount && resolved.offer?.raw.machine_id === undefined)
-            ? await this.askOf(Number(offer[1]), bid !== undefined) : undefined;
-        if (asked !== undefined) this.checkRegion(resolved.id, (resolved.offer ?? toOffer(ask!, bid !== undefined)).regions, asked);
-        if (minCuda !== undefined) this.checkCuda(ask!, cudaVersion(minCuda));
-        const volumeInfo = mount ? await this.volumeInfo(mount, resolved.offer?.raw.machine_id ?? ask!.machine_id, resolved.id) : undefined;
-        const body = await this.api.call<{ new_contract: number }>('PUT', `/api/v0/asks/${offer[1]}/`, {
-            image,
+        // The machine's ask, read (once) where something needs it: its driver, or, of an offer named by its id, its place, its disk or the machine a volume must be on.
+        let read: Promise<VastOffer> | undefined;
+        const ask = () => read ??= this.askOf(askId, bid !== undefined);
+        const { offer } = rented;
+        const offered = async () => offer ?? toOffer(await ask(), bid !== undefined);
+        if (asked !== undefined) this.checkRegion(rented.id, (await offered()).regions, asked);
+        else if (offer) await this.placeOf(undefined, rented);
+        await this.checkFixedDisk(o, offered);
+        if (minCuda !== undefined) this.checkCuda(await ask(), minCuda);
+        const volumeInfo = mount ? await this.volumeInfo(mount, (await offered()).raw.machine_id, rented.id) : undefined;
+        const keys = ssh ? pickSSHKeys(await this.listSSHKeys(), named, this.id).map((k) => k.publicKey) : [];
+        const start = this.containerStart(c, keys, o.userData);
+        const body = await this.api.call<{ new_contract: number }>('PUT', `/api/v0/asks/${askId}/`, {
+            image: c.image,
             label: o.name,
             runtype: 'args',
-            ...args,
+            // `onstart` is the entrypoint in this mode.
+            ...(start ? { onstart: 'sh', args: ['-c', start, 'asap-vps', ...c.command!] } : c.command?.length ? { args: c.command } : {}),
             ...(Object.keys(env).length ? { env } : {}),
-            ...(o.diskGb ? { disk: Math.ceil(o.diskGb) } : {}),
+            ...(disk !== undefined ? { disk: Math.ceil(disk) } : {}),
             ...(bid !== undefined ? { price: bid } : {}),
             ...(login ? { image_login: login } : {}),
             ...(volumeInfo ? { volume_info: volumeInfo } : {}),
@@ -160,8 +162,8 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
         if (!body?.new_contract) throw new ProviderError(this.id, 'the rental returned no instance id (new_contract)');
         const id = String(body.new_contract);
         // Not listed yet: what the rental said, as the instance it is.
-        const rented: VastInstance = { id: body.new_contract, label: o.name, actual_status: 'created' };
-        return (await this.getServer(id).catch(() => null)) ?? { ...toServer(rented), offerId: resolved.id };
+        const made: VastInstance = { id: body.new_contract, label: o.name, actual_status: 'created' };
+        return (await this.getServer(id).catch(() => null)) ?? { ...toServer(made), offerId: rented.id, tags: o.tags ?? [] };
     }
 
     /**
@@ -172,7 +174,7 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
      * (askedPorts) has its public one, and the server waitUntilRunning returns
      * is one that says where it is reached, whichever way Vast reports it.
      */
-    protected override comingUp(server: Server<VastInstance, VastRegionName>): boolean {
+    protected override comingUp(server: Server<VastTypes>): boolean {
         const mapped = new Set((server.ports ?? []).map((p) => `${p.privatePort}/${p.protocol}`));
         return askedPorts(server.raw).some((p) => !mapped.has(`${p.privatePort}/${p.protocol}`));
     }
@@ -182,7 +184,8 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
      * the single read, and the volumes it mounts, which only the list has
      * (observed 2026-10-06). One the list does not have yet is read alone.
      */
-    public async getServer(id: string): Promise<Server<VastInstance, VastRegionName> | null> {
+    public async getServer(server: Ref<Server<VastTypes>>): Promise<Server<VastTypes> | null> {
+        const id = this.idOf(server, 'server');
         if (!/^\d+$/.test(id)) return null;
         const listed = await this.api.call<{ instances?: VastInstance[] }>('GET', `/api/v1/instances/?select_filters=${encodeURIComponent(JSON.stringify({ id: { eq: Number(id) } }))}`);
         const found = (listed?.instances ?? []).find((i) => String(i.id) === id);
@@ -192,9 +195,9 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
     }
 
     /** The account's instances (every rental is a GPU machine). */
-    public async listServers(options: ServerListOptions = {}): Promise<Server<VastInstance, VastRegionName>[]> {
+    public async listServers(options: ServerListOptions = {}): Promise<Server<VastTypes>[]> {
         const kind = computeKind(options.kind);
-        const out: Server<VastInstance, VastRegionName>[] = [];
+        const out: Server<VastTypes>[] = [];
         let token = '';
         // Keyset pages of at most 25.
         for (let page = 0; page < 400; page++) {
@@ -207,14 +210,26 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
         throw new ProviderError(this.id, 'the instance list has more than 400 pages');
     }
 
-    public async deleteServer(id: string): Promise<void> {
+    protected async removeServer(id: string): Promise<void> {
         await falseIfNotFound(this.api.call('DELETE', `/api/v0/instances/${encodeURIComponent(id)}/`));
+    }
+
+    /** Vast lets go of a volume some 30 s after the instance that mounted it is gone (observed 2026-10-06): until then it can be neither mounted again nor deleted. */
+    protected override async letGo(id: string): Promise<(o: WaitOptions) => Promise<void>> {
+        const held = (await this.listVolumes().catch((): Volume<VastTypes>[] => [])).filter((v) => v.serverIds?.includes(id)).map((v) => v.id);
+        return async (o) => {
+            if (!held.length) return;
+            await this.poll(() => this.listVolumes(), (all) => !all.some((v) => held.includes(v.id) && (v.serverIds?.includes(id) || v.status === 'attached')), {
+                ...waitOf(o, { timeoutMs: 5 * 60_000 }), what: `volume ${held.join(', ')} to let go of instance ${id}`, describe: () => `still in use by instance ${id}, which is gone`,
+            });
+        };
     }
 
     // ── power, restart, logs ─────────────────────────────────────────────
 
     /** Stops the container, and waits until it has stopped (default: 10 minutes): the instance then bills only its disk. */
-    public async stopServer(id: string, o: WaitOptions = {}): Promise<void> {
+    public async stopServer(server: Ref<Server<VastTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(server, 'server');
         const wait = waitOf(o, {});
         await this.api.call('PUT', `/api/v0/instances/${encodeURIComponent(id)}/`, { state: 'stopped' });
         await this.waitUntilStopped(id, wait);
@@ -228,7 +243,8 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
      * instance whenever the GPU frees: that start is cancelled (the instance
      * stays stopped) and this throws CapacityError.
      */
-    public async startServer(id: string, o: WaitOptions = {}): Promise<void> {
+    public async startServer(server: Ref<Server<VastTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(server, 'server');
         const wait = waitOf(o, {});
         if ((await this.need(id)).status === 'running') return;
         const path = `/api/v0/instances/${encodeURIComponent(id)}/`;
@@ -250,7 +266,8 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
      * rebooted container as it was left for a while). An instance that is
      * stopped is refused: Vast's reboot is of a container that runs.
      */
-    public async restartServer(id: string, o: WaitOptions = {}): Promise<void> {
+    public async restartServer(server: Ref<Server<VastTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(server, 'server');
         const wait = waitOf(o, {});
         const { status } = await this.need(id);
         if (status === 'stopped' || status === 'stopping') throw this.notRunning(id, status);
@@ -260,14 +277,15 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
     }
 
     /** The instance, or the error that says Vast has none by that id. */
-    private async need(id: string): Promise<Server<VastInstance, VastRegionName>> {
+    private async need(id: string): Promise<Server<VastTypes>> {
         const s = await this.getServer(id);
         if (!s) throw new NotFoundError(this.id, `no instance ${id}`);
         return s;
     }
 
     /** Vast uploads the container's log on request and hands back a URL to fetch it from. */
-    public async getServerLogs(id: string, o: LogOptions = {}): Promise<string> {
+    public async getServerLogs(server: Ref<Server<VastTypes>>, o: LogOptions = {}): Promise<string> {
+        const id = this.idOf(server, 'server');
         const body = await this.api.call<{ result_url?: string }>('PUT', `/api/v0/instances/request_logs/${encodeURIComponent(id)}/`, { tail: String(o.tail ?? 1000) });
         if (!body?.result_url) return '';
         for (let i = 0; i < 10; i++) {
@@ -280,31 +298,13 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
     }
 
     /**
-     * Deletes the instance, verified gone, and waits until the volumes it
-     * mounted are free again (Vast lets go of one some 30 s after its instance
-     * is gone, observed 2026-10-06): until then none of them can be mounted
-     * again, or deleted.
-     */
-    public override async deleteServerAndWait(id: string, o: WaitOptions = {}): Promise<boolean> {
-        const held = (await this.listVolumes().catch((): Volume<VastVolume, VastRegionName>[] => [])).filter((v) => v.serverIds?.includes(id)).map((v) => v.id);
-        const left = timeLeft(o);
-        if (!(await super.deleteServerAndWait(id, left()))) return false;
-        if (held.length) {
-            await this.poll(() => this.listVolumes(), (all) => !all.some((v) => held.includes(v.id) && (v.serverIds?.includes(id) || v.status === 'attached')), {
-                ...waitOf(left(), { timeoutMs: 5 * 60_000 }), what: `volume ${held.join(', ')} to let go of instance ${id}`, describe: () => `still in use by instance ${id}, which is gone`,
-            });
-        }
-        return true;
-    }
-
-    /**
      * The offers on the machine `region` names (`machine:<id>`: a volume's
-     * region, an offer's last), cheapest first: where an instance that mounts a
+     * region, an offer's first), cheapest first: where an instance that mounts a
      * volume of that machine is rented. [] while the machine is rented out.
      * The account's reliability and verification floors do not apply: the
      * machine is chosen already.
      */
-    public async offersOn(region: RegionChoice<VastTypes>, query: OfferQuery = {}): Promise<Offer<VastOffer, VastRegionName>[]> {
+    public async offersOn(region: RegionChoice<VastTypes>, query: OfferQuery = {}): Promise<Offer<VastTypes>[]> {
         const machine = machineOf(region);
         if (machine === undefined) throw new ProviderError(this.id, `region "${region}" names no machine (machine:<id>)`);
         const read = readOfferQuery(query);
@@ -322,7 +322,7 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
      * name given to it, or, where it has none (a snapshot taken elsewhere), the
      * tag Vast gave it. [] where no `snapshots` repository is given.
      */
-    public async listImages(): Promise<ServerImage<VastImage, VastRegionName>[]> {
+    public async listImages(): Promise<ServerImage<VastTypes>[]> {
         const r = this.snapshots;
         if (!r) return [];
         const { registry, repository } = this.snapshotRegistry(r);
@@ -339,7 +339,8 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
     }
 
     /** The image its reference (`<server>/<repository>:<tag>`, its id) names, read from the snapshot repository: null when it has no such tag, or it is another repository's. */
-    public async getImage(id: string): Promise<ServerImage<VastImage, VastRegionName> | null> {
+    public async getImage(image: Ref<ServerImage<VastTypes>>): Promise<ServerImage<VastTypes> | null> {
+        const id = this.idOf(image, 'image');
         const r = this.snapshots;
         const tag = this.tagOf(id);
         if (!r || tag === undefined) return null;
@@ -359,7 +360,8 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
      * boots on any machine (createServer's `image`, pulled with the snapshot
      * login). A name the repository has already is refused.
      */
-    public async createImage(serverId: string, o: { name: string } & WaitOptions): Promise<ServerImage<VastImage, VastRegionName>> {
+    public async createImage(server: Ref<Server<VastTypes>>, o: { name: string } & WaitOptions): Promise<ServerImage<VastTypes>> {
+        const serverId = this.idOf(server, 'server');
         const r = this.snapshots;
         if (!r) throw new ProviderError(this.id, 'Vast keeps no images: createImage pushes a snapshot to a registry of yours, so pass `snapshots` (its server, repository and a login that can push)');
         if (!IMAGE_TAG.test(o.name)) throw new ProviderError(this.id, `image name "${o.name}": it is the image's tag (letters, digits, _ . -, at most 128, not starting with . or -)`);
@@ -372,7 +374,7 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
         await this.api.call('POST', `/api/v0/instances/take_snapshot/${encodeURIComponent(serverId)}/`, {
             container_registry: r.server, personal_repo: where, docker_login_user: r.username, docker_login_pass: r.password, pause: 'true',
         }, false);
-        const ours = (t: string) => !before.has(t) && SNAPSHOT_TAG.exec(t)?.[1] === String(serverId);
+        const ours = (t: string) => !before.has(t) && SNAPSHOT_TAG.exec(t)?.[1] === serverId;
         const fresh = await this.poll(async () => (await registry.tags(repository)).filter(ours), (tags) => tags.length > 0, {
             ...waitOf(o, { timeoutMs: 60 * 60_000, intervalMs: 30_000 }), what: `the snapshot of instance ${serverId} in ${where}`, describe: () => 'not pushed yet',
         });
@@ -389,7 +391,8 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
      * nothing through an API is an error saying so. Idempotent; another
      * repository's image is left alone.
      */
-    public async deleteImage(id: string): Promise<void> {
+    public async deleteImage(image: Ref<ServerImage<VastTypes>>): Promise<void> {
+        const id = this.idOf(image, 'image');
         const r = this.snapshots;
         const tag = this.tagOf(id);
         if (!r || tag === undefined) return;
@@ -399,14 +402,15 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
     // ── volumes ──────────────────────────────────────────────────────────
 
     /** The account's volumes: Vast's local ones, each on one machine (network volumes, withdrawn in July 2026, are left out). */
-    public async listVolumes(): Promise<Volume<VastVolume, VastRegionName>[]> {
+    public async listVolumes(): Promise<Volume<VastTypes>[]> {
         const body = await this.api.call<{ volumes?: VastVolume[] }>('GET', '/api/v0/volumes?owner=me&type=all_volume');
         return (body?.volumes ?? []).filter((v) => (v.type ?? 'machine') === 'machine').map(toVolume);
     }
 
     /** Vast reads one volume only in the list. */
-    public async getVolume(id: string): Promise<Volume<VastVolume, VastRegionName> | null> {
-        return (await this.listVolumes()).find((v) => v.id === String(id)) ?? null;
+    public async getVolume(volume: Ref<Volume<VastTypes>>): Promise<Volume<VastTypes> | null> {
+        const id = this.idOf(volume, 'volume');
+        return (await this.listVolumes()).find((v) => v.id === id) ?? null;
     }
 
     /**
@@ -418,13 +422,13 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
      * (`raw.storage_total_cost`, USD per hour) until deleteVolume, and goes when
      * its host's listing ends (`raw.end_date`).
      */
-    public async createVolume(o: CreateVolumeOptions<VastTypes>): Promise<Volume<VastVolume, VastRegionName>> {
+    public async createVolume(o: CreateVolumeOptions<VastTypes>): Promise<Volume<VastTypes>> {
         if (!VOLUME_NAME.test(o.name)) throw new ProviderError(this.id, `volume name "${o.name}": Vast takes letters, digits and underscores only, at most 64`);
-        if (!Number.isInteger(o.sizeGb) || o.sizeGb < 1) throw new ProviderError(this.id, `a volume is whole GB, 1 GB or more, not ${o.sizeGb} GB`);
+        const size = this.volumeOf(o).sizeGb!;
         const machine = machineOf(this.regionName(o.region));
         if (machine === undefined) throw new ProviderError(this.id, `a Vast volume is on one machine: region "${o.region}" names none (an offer's regions name its machine, machine:<id>)`);
-        const offer = await this.volumeOffer(machine, o.sizeGb);
-        const made = await this.api.call<{ volume_id?: number, volume_name?: string }>('PUT', '/api/v0/volumes/', { id: offer.id, size: o.sizeGb, name: o.name, ...o.providerOptions }, false);
+        const offer = await this.volumeOffer(machine, size);
+        const made = await this.api.call<{ volume_id?: number, volume_name?: string }>('PUT', '/api/v0/volumes/', { id: offer.id, size, name: o.name, ...o.providerOptions }, false);
         const id = made?.volume_id ?? Number(/^V\.(\d+)$/.exec(made?.volume_name ?? '')?.[1]);
         if (!id) throw new ProviderError(this.id, 'the volume create returned no volume id');
         const volume = await this.poll(() => this.getVolume(String(id)), (v) => v?.status === 'available', {
@@ -438,7 +442,8 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
      * does is refused: delete the instance first), and waits until it is no
      * longer listed. Idempotent.
      */
-    public async deleteVolume(id: string, o: WaitOptions = {}): Promise<void> {
+    public async deleteVolume(volume: Ref<Volume<VastTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(volume, 'volume');
         const v = await this.getVolume(id);
         if (!v) return;
         if (v.serverIds?.length) throw new ProviderError(this.id, `volume ${id} is attached to instance ${v.serverIds.join(', ')}: delete the instance first`);
@@ -450,36 +455,32 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
 
     // ── SSH keys ─────────────────────────────────────────────────────────
 
-    public async listSSHKeys(): Promise<InitializedSSHKeyData[]> {
+    public async listSSHKeys(): Promise<SSHKey<VastTypes>[]> {
         // "No SSH keys found for the user." is a 404.
         const keys = await nullIfNotFound(this.api.call<VastSSHKeyData[]>('GET', '/api/v0/ssh/'));
         return (Array.isArray(keys) ? keys : []).filter((k) => !k.deleted_at).map(toSSHKey);
     }
 
     /** Vast keys have no name: it rides as the key's comment. */
-    public async addSSHKey(publicKey: string, keyName: string): Promise<InitializedSSHKeyData> {
+    public async addSSHKey(publicKey: string, name: string): Promise<SSHKey<VastTypes>> {
         const existing = findSSHKey(await this.listSSHKeys(), publicKey);
         if (existing) return existing;
         const k = parseSSHPublicKey(publicKey);
-        const body = await this.api.call<{ key: VastSSHKeyData }>('POST', '/api/v0/ssh/', { ssh_key: `${k.type} ${k.blob}${keyName ? ` ${keyName}` : ''}` });
+        const body = await this.api.call<{ key: VastSSHKeyData }>('POST', '/api/v0/ssh/', { ssh_key: `${k.type} ${k.blob}${name ? ` ${name}` : ''}` });
         return toSSHKey(body.key);
     }
 
-    public async deleteSSHKey(id: string | number): Promise<boolean> {
-        try {
-            await this.api.call('DELETE', `/api/v0/ssh/${encodeURIComponent(id)}/`);
-            return true;
-        } catch (e) {
+    public async deleteSSHKey(key: Ref<SSHKey<VastTypes>>): Promise<void> {
+        await falseIfNotFound(this.api.call('DELETE', `/api/v0/ssh/${encodeURIComponent(this.idOf(key, 'SSH key'))}/`).catch((e) => {
             // A key that is already gone: 400 no_ssh_key ("No ssh key provided") or "SSH key not found".
-            if (e instanceof NotFoundError || (e instanceof ProviderError && e.status === 400
-                && (e.code === 'no_ssh_key' || /not found|no ssh key/i.test(e.message)))) return false;
+            if (e instanceof ProviderError && e.status === 400 && (e.code === 'no_ssh_key' || /not found|no ssh key/i.test(e.message))) return;
             throw e;
-        }
+        }));
     }
 
     // ── helpers ──────────────────────────────────────────────────────────
 
-    private toServer(i: VastInstance): Server<VastInstance, VastRegionName> {
+    private toServer(i: VastInstance): Server<VastTypes> {
         return toServer(i, this.relaunched.get(String(i.id)));
     }
 
@@ -577,18 +578,15 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
 
     /**
      * The volume a rental mounts, read now: on the offer's machine, mounted by
-     * no other instance, at an absolute path (the mount's, default /data).
-     * Anything else is refused before anything is rented.
+     * no other instance. Anything else is refused before anything is rented.
      */
-    private async volumeInfo(mount: ResolvedMount<VastVolume>, machine: number | undefined, offerId: string): Promise<VastVolumeInfo> {
-        const path = mount.path ?? VAST_MOUNT_PATH;
-        if (!path.startsWith('/')) throw new ProviderError(this.id, `mount path "${path}" is not absolute`);
+    private async volumeInfo(mount: AskedMount<VastTypes>, machine: number | undefined, offerId: string): Promise<VastVolumeInfo> {
         const volume = await this.getVolume(mount.id);
         if (!volume) throw new NotFoundError(this.id, `no volume ${mount.id}`);
         const here = machine !== undefined ? machineRegion(machine) : '(an unknown machine)';
         if (volume.region !== here) throw new ProviderError(this.id, `volume ${mount.id} is on ${volume.region}: only an instance rented there mounts it, and offer ${offerId} is on ${here}`);
         if (volume.serverIds?.length) throw new ProviderError(this.id, `volume ${mount.id} is attached to instance ${volume.serverIds.join(', ')}: one instance mounts it at a time`);
-        return { create_new: false, volume_id: Number(volume.id), mount_path: path };
+        return { create_new: false, volume_id: Number(volume.id), mount_path: mount.path ?? volume.mountPath };
     }
 
     /** The snapshot repository as its registry's API addresses it (Docker Hub's API host, its library/ names), and a client with the snapshot login. */
@@ -614,23 +612,6 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
         const offer = (body?.offers ?? []).find((x) => x.machine_id === machine && x.disk_space >= sizeGb);
         if (!offer) throw new CapacityError(this.id, `machine ${machine} has no room for a volume of ${sizeGb} GB now`);
         return offer;
-    }
-
-    /**
-     * The container's start, in the `args` launch mode: its command as it is,
-     * or, with keys to log in with or a userData script, an SSH server for the
-     * keys first (sshStart), then the script, and then the command (an
-     * entrypoint of `sh -c`, `onstart` being the entrypoint in this mode).
-     * Either needs a command to hand over to (the image's own is replaced), and
-     * a script is a shell script: cloud-config is cloud-init's, which a
-     * container does not run.
-     */
-    private argsWith(c: ResolvedContainer, userData: string | undefined, keys: readonly string[]): { args?: string[], onstart?: string } {
-        const command = c.command;
-        if (!userData && !keys.length) return command?.length ? { args: command } : {};
-        if (userData && /^\s*#cloud-config/.test(userData)) throw new NotSupportedError(this.id, 'createServer option "userData" as cloud-config (a Vast container runs no cloud-init: pass a shell script)');
-        if (userData && !command?.length) throw new NotSupportedError(this.id, 'createServer option "userData" without "command" (the script runs before the command, which replaces the image\'s own)');
-        return { onstart: 'sh', args: ['-c', keys.length ? this.sshStart(c, keys, userData) : `${userData}\nexec "$@"`, 'asap-vps', ...command!] };
     }
 
     /**

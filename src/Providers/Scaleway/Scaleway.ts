@@ -12,51 +12,54 @@
 // volumes too. `poweroff` releases the hypervisor slot (the GPU) and ends
 // compute billing (only volumes and IPs bill), and `poweron` needs stock again.
 // Images (`backup`) are zone-bound, made of snapshots, and the API has no copy
-// to another zone (only a QCOW2 export of a snapshot to Object Storage and an
-// import elsewhere, a path this provider does not take): Scaleway has images,
-// but no image copy. A
-// Project's SSH keys are applied at every boot to every server created in it.
-// Volumes are Block Storage: zonal, attached to one server at a time as a
-// disk (the server formats and mounts it), and the caller's: a server keeps
-// the ones it was created with from `mounts` out of its deletion and its images.
+// to another zone: copyImage exports the root's snapshot as a QCOW2 to Object
+// Storage and imports it there. A Project's SSH keys are applied at every boot
+// to every server created in it.
+// Volumes are Block Storage, zonal and attached to one server at a time, or
+// File Storage filesystems, regional and attached to many (`shared`). Scaleway
+// only attaches either: a script of the library's mounts them from the server's
+// first boot on. They are the caller's: a server's tags name the ones it was
+// created with, which its deletion and its images leave alone.
 
 import type { CapabilityDescriptor, ProviderCapabilities } from '../../capabilities';
-import { BaseProvider, ResolvedMount } from '../../Core/BaseProvider';
+import { AskedMount, AskedOffer, BaseProvider } from '../../Core/BaseProvider';
 import { randomBytes } from 'crypto';
-import { computeKind, filterOffers, findSSHKey, isKind, pickSSHKeys, readOfferQuery, restartWatch, S3Client, stageDownload, timeLeft, urlSource, waitOf } from '../../Core/utils';
+import {
+    computeKind, filterOffers, findSSHKey, isKind, mountScript, pickSSHKeys, readOfferQuery, restartWatch, S3Client, stageDownload, timeLeft, urlSource, waitOf,
+} from '../../Core/utils';
 import { CapacityError, NotFoundError, NotSupportedError, ProviderError, quotedMessage } from '../../errors';
 import type {
-    CreateEndpointOptions, CreateServerOptions, CreateVolumeOptions, Endpoint, EndpointRequestInit, ImageSpec, ImportImageOptions, InitializedSSHKeyData, Offer, OfferQuery,
-    RegionChoice, Server, ServerImage, ServerListOptions, Volume, WaitOptions,
+    CreateEndpointOptions, CreateServerOptions, CreateVolumeOptions, Endpoint, EndpointRequestInit, ImportImageOptions, Offer, OfferQuery, Ref, RegionChoice, Server,
+    ServerImage, ServerListOptions, SSHKey, Volume, WaitOptions,
 } from '../../types';
 import { ScalewayApi } from './api';
 import {
-    BILLING_PER_HOUR, BILLING_PER_MINUTE, CONTAINER_SIZES, CONTAINER_TRANSIENT, containerSizeId, copyTag, ENDPOINT_TAG, endpointUrl, epochMs, FILE_REGIONS, fileSystemMountScript,
-    fileSystemTag, GB, gpuOf, isCopyOf, isScalewayZone, MOUNT_TAG, mountedVolumeIds, parseContainerSizeId, parseRegionalId, parseZonedId, regionOfZone, SCALEWAY_CPU_IMAGE,
-    SCALEWAY_ENUMS, SCALEWAY_GPU_IMAGE, SCALEWAY_ID, SCALEWAY_REFUSED, SCALEWAY_SSH_USER, TMP_BUCKET_PREFIX, toContainerOffer, toEndpoint, toFileSystemVolume, toImage, toImageWithCopies, toOffer, toServer, toVolume, zonedId,
+    BILLING_PER_HOUR, BILLING_PER_MINUTE, BLOCK_TAG, blockMount, CONTAINER_SIZES, CONTAINER_TRANSIENT, containerSizeId, copyTag, ENDPOINT_TAG, endpointUrl, epochMs,
+    FILE_REGIONS, FILE_TAG, fileSystemMount, GB, gpuOf, isCopyOf, isScalewayZone, mountedVolumeIds, mountTag, parseContainerSizeId, parseRegionalId, parseZonedId, regionOfZone,
+    SCALEWAY_CPU_IMAGE, SCALEWAY_ENUMS, SCALEWAY_GPU_IMAGE, SCALEWAY_ID, SCALEWAY_SSH_USER, TMP_BUCKET_PREFIX, toContainerOffer, toEndpoint, toFileSystemVolume, toImage,
+    toImageWithCopies, toOffer, toServer, toVolume, VOLUME_TAG, zonedId,
 } from './mappers';
 import { SCALEWAY_REGIONS } from './types';
 import type {
-    ScalewayBlockVolume, ScalewayContainer, ScalewayContainerSize, ScalewayCreateServerBody, ScalewayFileSystem, ScalewayImage, ScalewayOfferRaw, ScalewayParams,
-    ScalewayRegion, ScalewayRegionName, ScalewayServer, ScalewayServerType, ScalewayTypes, ScalewayVolumeTemplate, ScalewayZone,
+    ScalewayBlockVolume, ScalewayContainer, ScalewayContainerSize, ScalewayCreateBlockVolumeBody, ScalewayCreateServerBody, ScalewayFileSystem, ScalewayImage,
+    ScalewayOfferRaw, ScalewayParams, ScalewayRegion, ScalewayRegionName, ScalewayServer, ScalewayServerType, ScalewayTypes, ScalewayVolumeTemplate, ScalewayZone,
 } from './types';
 
 /** What Scaleway can do, and how. */
 export const SCALEWAY_CAPABILITIES = {
-    compute: { kind: 'vm', gpu: true, cpu: true, userData: true, liveAvailability: true },
+    compute: { kind: 'vm', gpu: true, cpu: true },
     // poweroff releases the hypervisor slot: only the volumes and IPs bill, and startServer needs stock.
-    power: { stoppedBilling: 'storage' },
+    power: { stoppedBilling: 'storage', disk: 'kept' },
     restart: {},
     // A Project's keys are read at each boot (checked live 2026-10-02): a key deleted from the Project is gone from the server at its next reboot.
-    sshKeys: { atCreate: 'account', appliedAtBoot: true },
+    sshKeys: { scope: 'account' },
     // An image boots in its own zone only: a copy to another is made through Object Storage (export, import, image).
     images: { scope: 'region' },
     imageCopy: {},
     // A QCOW2 from a URL, through a bucket of the run's own (Object Storage), imported as a Block snapshot, imaged (UEFI boot).
     imageImport: { formats: ['qcow2'], compressions: [], maxGb: 1000 },
-    // Block Storage: one server at a time, attached as a disk the server formats and mounts itself. File Storage (shared):
-    // filesystems many Instances of its region (Paris) attach at once, mounted with virtiofs at a path (types with max_file_systems).
-    volumes: { block: { mount: 'device', size: 'fixed', minGb: 1 }, shared: { mount: 'path', size: 'fixed', minGb: 25, maxGb: 50000 } },
+    // Block Storage: one server at a time. File Storage (shared): filesystems many Instances of its region (Paris) attach at once (types with max_file_systems).
+    volumes: { block: { size: 'fixed', minGb: 1 }, shared: { size: 'fixed', minGb: 25, maxGb: 50000 } },
     // A volume is attached to, and detached from, a server that runs.
     volumeAttach: {},
     // Serverless Containers: CPU only; a public image (any registry) or the Project's own registry's, no other login.
@@ -95,7 +98,7 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * cannot boot on a GPU type, so an image prepared on one could not move to a
      * GPU); an Arm type is created by its id.
      */
-    public async listOffers(query: OfferQuery = {}): Promise<Offer<ScalewayOfferRaw, ScalewayRegionName>[]> {
+    public async listOffers(query: OfferQuery = {}): Promise<Offer<ScalewayTypes>[]> {
         if (readOfferQuery(query).matchesNone) return [];
         const zones = await this.api.forZones(async (zone) => {
             const [types, stock] = await Promise.all([this.api.serverTypes(zone), this.api.availability(zone)]);
@@ -116,68 +119,64 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /**
-     * Creates the server in the offer's zone, sets `userData` (cloud-init) and
-     * powers it on; returns it `pending`. `image` is a Marketplace label
-     * (default: Scaleway's GPU image for a GPU type, plain Ubuntu for any other),
-     * a MACHINE_TYPES member (plain Ubuntu: types without GPUs only), `{ os, cuda }`
-     * (the GPU OS image of that Ubuntu: GPU types only), an image id, or one of
-     * listImages (`fr-par-2/<uuid>`, which fixes the zone). `region` is a zone or a REGION_TYPES member.
-     * `diskGb` sizes the root volume (default: the image's). The Project's SSH
-     * keys are authorized, `sshKeyIds` among them (it must name keys of the
-     * Project, by id, name, fingerprint or public key, and cannot exclude the
-     * others). Needs the Project (`projectId`). A zone with no stock for the
-     * type, at the create or at the power-on, is a CapacityError, and a server
-     * that could not be started is deleted again.
+     * Creates the server, sets its user data and powers it on; returns it
+     * `pending`. An `image` by Scaleway's own name is a Marketplace label, or an
+     * image id (`fr-par-2/<uuid>`), which boots in its zone or in one it was
+     * copied to (copyImage). A GPU type boots Scaleway's GPU OS images only (the
+     * NVIDIA driver, and Docker with its runtime), so an Ubuntu asked for there
+     * is that one, and `{ os, cuda }` on a type without GPUs is refused. `region`
+     * is a zone, or a region (the offer's first zone there with stock).
      *
-     * `mounts` attaches Block Storage volumes of the server's zone that no
-     * server holds (each read first: one elsewhere or in use is refused), as
-     * disks after the image's own; a zoned id (`fr-par-2/<uuid>`) fixes the
-     * zone. Scaleway does not mount them: the server formats (when new) and
-     * mounts each. They are the caller's: deleteServer and createImage leave them.
+     * The Project's SSH keys are all authorized: `sshKeys` checks that it has
+     * the ones named. Needs the Project (`projectId`). A zone with no stock for
+     * the type, at the create or at the power-on, is a CapacityError, and a
+     * server that could not be started is deleted again.
      */
-    public async createServer(o: CreateServerOptions<ScalewayTypes>): Promise<Server<ScalewayServer, ScalewayRegionName>> {
-        this.rejectOptions(o, SCALEWAY_REFUSED);
-        const resolved = this.resolveOffer(o);
-        // An image by the library's names is Scaleway's label for it on the type rented (imageFor, once the type is read); any other is Scaleway's own name.
-        const spec = this.imageSpec(o.image);
-        const named = spec ? undefined : o.image as string | undefined;
-        let imageRef = named ? parseZonedId(named) : null;
-        // An image of another zone than the one asked for: its copy there (copyImage), where it has one.
-        if (imageRef && o.region !== undefined) {
-            const asked = this.zoneOf(this.regionName(o.region));
-            if (imageRef.zone !== asked) {
-                const copy = (await this.api.listImages(asked)).find((i) => isCopyOf(i, imageRef!.id));
-                if (copy) imageRef = { zone: asked, id: copy.id };
-            }
-        }
-        const { blocks: mounts, files } = await this.splitMounts(this.mountsOf(o.mounts));
-        const zone = this.zoneFor(o, resolved.region, imageRef?.zone, mounts);
-        const type = await this.typeOf(zone, resolved.id, resolved.offer);
-        const image = spec ? this.imageFor(spec, resolved.id, !!gpuOf(type)) : named;
-        this.checkFileSystems(zone, type, resolved.id, files.map((x) => x.fs));
-        this.checkFixedGpuCount(o, gpuOf(type)?.count ?? 0);
-        if (o.diskGb !== undefined && !(o.diskGb > 0)) throw new ProviderError(this.id, 'diskGb must be a size in GB above 0');
-        if (o.sshKeyIds?.length) pickSSHKeys(await this.api.listSSHKeys(), o.sshKeyIds, this.id);
-        const attached = await this.attachable(zone, mounts, imageRef?.id);
+    public async createServer(o: CreateServerOptions<ScalewayTypes>): Promise<Server<ScalewayTypes>> {
+        const rented = this.offerOf(o);
+        const asked = this.regionName(o.region);
+        const keys = this.keysOf(o);
+        const { own, spec } = this.imageOf(o.image);
+        const image = own === undefined ? null : parseZonedId(own);
+        const disk = this.diskOf(o);
+        const { blocks, files } = await this.mountable(o.mounts);
+        const zone = await this.zoneFor(asked, rented,
+            blocks.slice(0, 1).flatMap((m) => m.zone ?? []),
+            files.slice(0, 1).flatMap((m) => this.api.zones.filter((z) => regionOfZone(z) === m.fs.region)),
+            this.regionsOf(o.image) ?? (image?.zone ? [image.zone] : []));
+        const booted = image && await this.imageIn(zone, image);
+        const type = await this.typeOf(zone, rented.id, rented.offer);
+        const gpu = !!gpuOf(type);
+        if (spec?.cuda !== undefined && !gpu) throw new NotSupportedError(this.id, `image with cuda on ${rented.id} (it has no GPU: Scaleway's GPU OS images boot its GPU types only)`);
+        const label = booted ?? own ?? (spec ? this.imageName(spec.os, gpu) : gpu ? Scaleway.GPU_IMAGE : Scaleway.CPU_IMAGE);
+        this.checkFileSystems(zone, type, rented.id, files.map((m) => m.fs));
+        if (keys.length) pickSSHKeys(await this.api.listSSHKeys(), keys, this.id);
+        const held = await this.attachable(zone, blocks, files.map((m) => m.path));
+        // Keyed after the image's own volumes ('1'..'n' are an account image's extra ones).
+        const extra = booted && held.length ? Object.keys((await this.api.getImage(zone, booted))?.extra_volumes ?? {}).length : 0;
         const volumes: Record<string, ScalewayVolumeTemplate> = {
             // A multiple of 512 bytes; Block Storage where the type has it (every GPU type), else a local SSD.
-            ...(o.diskGb !== undefined ? { 0: { volume_type: type.capabilities?.block_storage ? 'sbs_volume' : 'l_ssd', size: Math.round((o.diskGb * GB) / 512) * 512 } } : {}),
-            ...attached.volumes,
+            ...(disk !== undefined ? { 0: { volume_type: type.capabilities?.block_storage ? 'sbs_volume' : 'l_ssd', size: Math.round((disk * GB) / 512) * 512 } } : {}),
+            ...Object.fromEntries(held.map((v, i) => [String(extra + 1 + i), { id: v.raw.id, volume_type: 'sbs_volume' } satisfies ScalewayVolumeTemplate])),
         };
-        // The server's tags name what it holds but does not own (MOUNT_TAG, the filesystems): what its deletion and
-        // its images leave alone. providerOptions may add tags and name volumes, never drop that bookkeeping.
+        // The server's tags name what it holds but does not own: what its deletion and its images leave alone.
+        // providerOptions may add tags and name volumes, never drop that bookkeeping.
         const { tags: rawTags, volumes: rawVolumes, ...raw } = o.providerOptions ?? {};
         if (rawVolumes !== undefined && Object.keys(volumes).length) {
             throw new NotSupportedError(this.id, 'providerOptions.volumes with diskGb or mounts (both set the server\'s volumes: pass one)');
         }
         const allVolumes: Record<string, ScalewayVolumeTemplate> = rawVolumes ?? volumes;
-        // A volume named by id exists already: it is the caller's, as a mount is, however it was named.
-        const held = Object.values(allVolumes).flatMap((v) => (v.id ? [`${MOUNT_TAG}${v.id}`] : []));
-        const tags = [...new Set([...(o.tags ?? []), ...(rawTags ?? []), ...attached.tags, ...held, ...files.map((x) => fileSystemTag(x.fs.id, x.path))])];
+        const tags = [...new Set([
+            ...(o.tags ?? []), ...(rawTags ?? []),
+            ...held.map((v) => mountTag(BLOCK_TAG, v.raw.id, v.mountPath)),
+            // A volume named by id exists already: it is the caller's, as a mount is, however it was named.
+            ...Object.values(rawVolumes ?? {}).flatMap((v) => (v.id ? [mountTag(BLOCK_TAG, v.id)] : [])),
+            ...files.map((m) => mountTag(FILE_TAG, m.fs.id, m.path)),
+        ])];
         const body: ScalewayCreateServerBody = {
             name: o.name,
-            commercial_type: resolved.id,
-            image: imageRef ? imageRef.id : image ?? (gpuOf(type) ? Scaleway.GPU_IMAGE : Scaleway.CPU_IMAGE),
+            commercial_type: rented.id,
+            image: label,
             project: this.api.requireProject('create a server'),
             dynamic_ip_required: true,
             boot_type: 'local',
@@ -186,13 +185,16 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
             ...(Object.keys(allVolumes).length ? { volumes: allVolumes } : {}),
             ...(tags.length ? { tags } : {}),
         };
-        const own = fileSystemMountScript(files.map((x) => ({ id: x.fs.id, path: x.path })));
-        const userData = this.userDataWith(o, !!gpuOf(type), own ? [own] : []);
-        return toServer(await this.api.launchServer(zone, body, { userData, filesystems: files.map((x) => x.fs.id) }), type, this.api.eurToUsd);
+        const userData = this.userDataWith(o, {
+            gpu,
+            own: [mountScript([...held.map((v) => blockMount(v.raw, v.mountPath)), ...files.map((m) => fileSystemMount(m.fs, m.path))])],
+            paths: [...held.map((v) => v.mountPath), ...files.map((m) => m.path)],
+        });
+        return toServer(await this.api.launchServer(zone, body, { userData, filesystems: files.map((m) => m.fs.id) }), type, this.api.eurToUsd);
     }
 
-    public async getServer(id: string): Promise<Server<ScalewayServer, ScalewayRegionName> | null> {
-        const server = await this.api.findServer(id);
+    public async getServer(ref: Ref<Server<ScalewayTypes>>): Promise<Server<ScalewayTypes> | null> {
+        const server = await this.api.findServer(this.idOf(ref, 'server'));
         return server ? toServer(server, (await this.catalog(server.zone))[server.commercial_type], this.api.eurToUsd) : null;
     }
 
@@ -201,7 +203,7 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * included: pick yours by name. `kind` keeps those with GPUs or without; a
      * server of a type no longer in the catalog is always listed.
      */
-    public async listServers(options: ServerListOptions = {}): Promise<Server<ScalewayServer, ScalewayRegionName>[]> {
+    public async listServers(options: ServerListOptions = {}): Promise<Server<ScalewayTypes>[]> {
         const kind = computeKind(options.kind);
         const perZone = await this.api.forZones(async (zone) => {
             const [servers, types] = await Promise.all([this.api.listServers(zone), this.catalog(zone)]);
@@ -213,12 +215,11 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /**
-     * Terminates the server, waits until it is gone (up to `o.timeoutMs`), and
-     * deletes its volumes. Idempotent: deleting a server that is already gone
-     * succeeds. A volume it could not delete is a ProviderError (`left_behind`)
-     * naming it: it bills until deleted, and nothing finds it once the server is gone.
+     * Terminates the server and deletes its own volumes, which Scaleway would
+     * leave. One it could not delete is a ProviderError (`left_behind`) naming
+     * it: it bills until deleted, and nothing finds it once the server is gone.
      */
-    public async deleteServer(id: string, o: WaitOptions = {}): Promise<void> {
+    protected async removeServer(id: string, o: WaitOptions): Promise<void> {
         const r = parseZonedId(id);
         if (!r) return;
         const server = r.zone ? { zone: r.zone, id: r.id } : await this.api.findServer(id);
@@ -234,7 +235,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * running, though it reads as stopped) is powered off too. It waits for up
      * to ten minutes, unless `o.timeoutMs` says.
      */
-    public async stopServer(id: string, o: WaitOptions = {}): Promise<void> {
+    public async stopServer(server: Ref<Server<ScalewayTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(server, 'server');
         const wait = waitOf(o, {});
         const s = await this.need(id);
         // Standby (`stopped in place`) keeps the slot and bills as running: it is powered off too.
@@ -250,7 +252,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * it, unless `o.timeoutMs` says, the wait for a stop in progress included.
      * CapacityError when the slot it released has no stock to come back to.
      */
-    public async startServer(id: string, o: WaitOptions = {}): Promise<void> {
+    public async startServer(server: Ref<Server<ScalewayTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(server, 'server');
         const left = timeLeft(waitOf(o, { timeoutMs: 10 * 60_000, intervalMs: 5000 }));
         let s = await this.need(id);
         if (s.state === 'stopping') {
@@ -271,7 +274,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * (restartWatch). A bare id is asked of every zone; a server that is
      * stopped is refused by Scaleway.
      */
-    public async restartServer(id: string, o: WaitOptions = {}): Promise<void> {
+    public async restartServer(server: Ref<Server<ScalewayTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(server, 'server');
         const wait = waitOf(o, {});
         const s = await this.need(id);
         await this.api.serverAction(s.zone, s.id, { action: 'reboot' });
@@ -281,7 +285,7 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     // ── SSH keys ─────────────────────────────────────────────────────────
 
     /** The Project's SSH keys. */
-    public async listSSHKeys(): Promise<InitializedSSHKeyData[]> {
+    public async listSSHKeys(): Promise<SSHKey<ScalewayTypes>[]> {
         return this.api.listSSHKeys();
     }
 
@@ -290,12 +294,12 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * every boot, or returns the Project's existing registration of the same key:
      * Scaleway accepts a key twice, so this looks first.
      */
-    public async addSSHKey(publicKey: string, keyName: string): Promise<InitializedSSHKeyData> {
-        return findSSHKey(await this.listSSHKeys(), publicKey) ?? this.api.registerSSHKey(publicKey.trim(), keyName);
+    public async addSSHKey(publicKey: string, name: string): Promise<SSHKey<ScalewayTypes>> {
+        return findSSHKey(await this.listSSHKeys(), publicKey) ?? this.api.registerSSHKey(publicKey.trim(), name);
     }
 
-    public async deleteSSHKey(id: string | number): Promise<boolean> {
-        return this.api.deleteSSHKey(id);
+    public async deleteSSHKey(key: Ref<SSHKey<ScalewayTypes>>): Promise<void> {
+        await this.api.deleteSSHKey(this.idOf(key, 'SSH key'));
     }
 
     // ── images ───────────────────────────────────────────────────────────
@@ -305,15 +309,15 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * regions getImage gives it: its zone, and those of its copies (copyImage),
      * which are images of their zone and listed too.
      */
-    public async listImages(): Promise<ServerImage<ScalewayImage, ScalewayRegionName>[]> {
+    public async listImages(): Promise<ServerImage<ScalewayTypes>[]> {
         const all = (await this.api.forZones((zone) => this.api.listImages(zone))).flat();
         return all.map((image) => toImageWithCopies(image, all));
     }
 
     /** By `fr-par-2/<uuid>`, or a bare id asked of every zone; its regions: its zone and those of its copies (copyImage). */
-    public async getImage(id: string): Promise<ServerImage<ScalewayImage, ScalewayRegionName> | null> {
-        const image = await this.findImage(id);
-        return image ? toImageWithCopies(image, await this.copiesOf(image)) : null;
+    public async getImage(image: Ref<ServerImage<ScalewayTypes>>): Promise<ServerImage<ScalewayTypes> | null> {
+        const now = await this.findImage(this.idOf(image, 'image'));
+        return now ? toImageWithCopies(now, await this.copiesOf(now)) : null;
     }
 
     /**
@@ -330,7 +334,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * answered `500 internal_server_error` once: seen once, not retried, but one
      * more reason the request always names them when there is a mount.
      */
-    public async createImage(serverId: string, o: { name: string } & WaitOptions): Promise<ServerImage<ScalewayImage, ScalewayRegionName>> {
+    public async createImage(server: Ref<Server<ScalewayTypes>>, o: { name: string } & WaitOptions): Promise<ServerImage<ScalewayTypes>> {
+        const serverId = this.idOf(server, 'server');
         const s = await this.need(serverId);
         const mounted = new Set(mountedVolumeIds(s));
         // Its own volumes by id, each snapshot of its own type; named only when a mount has to be left out.
@@ -366,7 +371,7 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * (Scaleway boots no legacy BIOS). A file Scaleway cannot read is an error,
      * and leaves nothing behind. Default wait 1 h. Needs the Project.
      */
-    public async importImage(o: ImportImageOptions<ScalewayTypes>): Promise<ServerImage<ScalewayImage, ScalewayRegionName>> {
+    public async importImage(o: ImportImageOptions<ScalewayTypes>): Promise<ServerImage<ScalewayTypes>> {
         if (!/^https?:\/\/[^/]+\/./i.test(o.url)) throw new ProviderError(this.id, `an image is imported from an http(s) URL of a file, not "${o.url}"`);
         const zone = this.zoneOf(this.regionName(o.region));
         const project = this.api.requireProject('import an image');
@@ -392,11 +397,11 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /** Deletes the image and its snapshots (which would otherwise stay, billed), and its copies (copyImage) with theirs. Idempotent. */
-    public async deleteImage(id: string): Promise<void> {
-        const image = await this.findImage(id);
-        if (!image) return;
-        for (const copy of await this.copiesOf(image)) await this.api.deleteImage(copy.zone, copy.id);
-        await this.api.deleteImage(image.zone, image.id);
+    public async deleteImage(image: Ref<ServerImage<ScalewayTypes>>): Promise<void> {
+        const now = await this.findImage(this.idOf(image, 'image'));
+        if (!now) return;
+        for (const copy of await this.copiesOf(now)) await this.api.deleteImage(copy.zone, copy.id);
+        await this.api.deleteImage(now.zone, now.id);
     }
 
     /**
@@ -412,7 +417,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * source. The result is the source, its regions every zone it or a copy is
      * in. Only the root disk comes: an image with more volumes is refused.
      */
-    public async copyImage(id: string, regions: Array<RegionChoice<ScalewayTypes>>, o: WaitOptions = {}): Promise<ServerImage<ScalewayImage, ScalewayRegionName>> {
+    public async copyImage(image: Ref<ServerImage<ScalewayTypes>>, regions: Array<RegionChoice<ScalewayTypes>>, o: WaitOptions = {}): Promise<ServerImage<ScalewayTypes>> {
+        const id = this.idOf(image, 'image');
         // Where, read first: a region of the library's Scaleway has none of, or no zone of this provider's, is refused before the image is read.
         const zones = [...new Set(regions.map((r) => this.zoneOf(this.regionName(r))))];
         const source = await this.findImage(id);
@@ -465,7 +471,7 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * Project) in every zone, named `fr-par-2/<uuid>`, and its File Storage
      * filesystems (`shared`) in the regions of the zones, named `fr-par/<uuid>`.
      */
-    public async listVolumes(): Promise<Volume<ScalewayBlockVolume | ScalewayFileSystem, ScalewayRegionName>[]> {
+    public async listVolumes(): Promise<Volume<ScalewayTypes>[]> {
         const [blocks, files] = await Promise.all([
             this.api.forZones((zone) => this.api.listBlockVolumes(zone)),
             Promise.all(this.fileRegions().map((r) => this.api.listFileSystems(r))),
@@ -474,7 +480,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /** A Block Storage volume by `fr-par-2/<uuid>`, a filesystem by `fr-par/<uuid>`, or either by a bare id asked of every zone and region. */
-    public async getVolume(id: string): Promise<Volume<ScalewayBlockVolume | ScalewayFileSystem, ScalewayRegionName> | null> {
+    public async getVolume(volume: Ref<Volume<ScalewayTypes>>): Promise<Volume<ScalewayTypes> | null> {
+        const id = this.idOf(volume, 'volume');
         if (parseRegionalId(id)?.region) {
             const f = await this.findFileSystem(id);
             return f ? toFileSystemVolume(f) : null;
@@ -486,19 +493,23 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /**
-     * An empty Block Storage volume of `sizeGb` (whole GB, 5000 IOPS) in a zone
-     * (`region`) of this provider, once it is `available` (default: up to 5
-     * min). It bills until deleteVolume, attached or not. Needs the Project (`projectId`).
+     * A Block Storage volume (5000 IOPS) in a zone of this provider's, once it
+     * is `available` (default: up to 5 min), or with `shared` a File Storage
+     * filesystem (createFileSystem). The server that first mounts the volume gives
+     * it a filesystem. Needs the Project (`projectId`).
      */
-    public async createVolume(o: CreateVolumeOptions<ScalewayTypes> & { shared: true }): Promise<Volume<ScalewayFileSystem, ScalewayRegionName>>;
-    public async createVolume(o: CreateVolumeOptions<ScalewayTypes> & { shared?: false }): Promise<Volume<ScalewayBlockVolume, ScalewayRegionName>>;
-    public async createVolume(o: CreateVolumeOptions<ScalewayTypes>): Promise<Volume<ScalewayBlockVolume | ScalewayFileSystem, ScalewayRegionName>>;
-    public async createVolume(o: CreateVolumeOptions<ScalewayTypes>): Promise<Volume<ScalewayBlockVolume | ScalewayFileSystem, ScalewayRegionName>> {
-        if (o.shared) return this.createFileSystem(o);
+    public async createVolume(o: CreateVolumeOptions<ScalewayTypes> & { shared: true }): Promise<Volume<ScalewayTypes, ScalewayFileSystem>>;
+    public async createVolume(o: CreateVolumeOptions<ScalewayTypes> & { shared?: false }): Promise<Volume<ScalewayTypes, ScalewayBlockVolume>>;
+    public async createVolume(o: CreateVolumeOptions<ScalewayTypes>): Promise<Volume<ScalewayTypes>>;
+    public async createVolume(o: CreateVolumeOptions<ScalewayTypes>): Promise<Volume<ScalewayTypes>> {
+        const sizeGb = this.volumeOf(o).sizeGb!;
+        if (o.shared) return this.createFileSystem(o, sizeGb);
         const zone = this.zoneOf(this.regionName(o.region));
-        if (!(o.sizeGb >= 1)) throw new ProviderError(this.id, `a volume is at least 1 GB, not ${o.sizeGb}`);
+        const { tags = [], ...raw }: Partial<ScalewayCreateBlockVolumeBody> = o.providerOptions ?? {};
         const made = await this.api.createBlockVolume(zone, {
-            name: o.name, perf_iops: 5000, project_id: this.api.requireProject('create a volume'), from_empty: { size: Math.ceil(o.sizeGb) * GB }, ...o.providerOptions,
+            name: o.name, perf_iops: 5000, project_id: this.api.requireProject('create a volume'), from_empty: { size: sizeGb * GB }, ...raw,
+            // Made here, and empty: one a server may give a filesystem (blockMount).
+            tags: [VOLUME_TAG, ...tags],
         });
         const wait = waitOf(o, { timeoutMs: 5 * 60_000, intervalMs: 2000 });
         try {
@@ -519,7 +530,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * refused (precondition_failed): detach it, or delete the server; so is a
      * filesystem an Instance has attached. A filesystem is waited for until gone. Idempotent.
      */
-    public async deleteVolume(id: string, o: WaitOptions = {}): Promise<void> {
+    public async deleteVolume(volume: Ref<Volume<ScalewayTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(volume, 'volume');
         const v = parseRegionalId(id)?.region ? null : await this.findVolume(id);
         if (v) return void await this.api.deleteBlockVolumeNow(v.zone, v.id);
         const f = await this.findFileSystem(id);
@@ -531,37 +543,36 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /**
-     * Attaches the volume (of the server's zone, held by no server) as the
-     * server's next disk, tags the server with it (MOUNT_TAG: so deleteServer
-     * and createImage leave it, as one it was created with), and waits until
-     * the volume is `in_use`. The server formats (when new) and mounts it.
+     * Attaches the volume, tags the server with it (so its deletion and its
+     * images leave it, as one it was created with), and waits until it is
+     * attached: a Block Storage volume is then the server's next disk
+     * (/dev/disk/by-id/scsi-0SCW_sbs_volume-<uuid>), and a filesystem one it can
+     * mount (`mount -t virtiofs <uuid> <path>`).
      */
-    public async attachVolume(volumeId: string, serverId: string, o: WaitOptions = {}): Promise<void> {
+    public async attachVolume(volume: Ref<Volume<ScalewayTypes>>, server: Ref<Server<ScalewayTypes>>, o: WaitOptions = {}): Promise<void> {
+        const [volumeId, serverId] = [this.idOf(volume, 'volume'), this.idOf(server, 'server')];
         const s = await this.need(serverId);
         const f = await this.fileSystemOf(volumeId);
         if (f) {
-            // A filesystem: attached (the Instance mounts it with virtiofs: `mount -t virtiofs <id> <path>`), and tagged at its mountPath.
             // One the server holds already is no further one: it is not counted against what its type takes.
             if (!s.filesystems?.some((x) => x.filesystem_id === f.id)) {
                 this.checkFileSystems(s.zone, await this.typeOf(s.zone, s.commercial_type), s.commercial_type, [f], s.filesystems?.length ?? 0);
                 await this.api.attachServerFileSystem(s.zone, s.id, f.id);
             }
             await this.api.fileSystemState(s.zone, s.id, f.id, 'available', o);
-            const tag = fileSystemTag(f.id, toFileSystemVolume(f).mountPath!);
-            if (!s.tags.some((t) => t.startsWith(fileSystemTag(f.id, '')))) await this.api.setServerTags(s.zone, s.id, [...s.tags, tag]);
-            return;
+            return this.tagServer(s, mountTag(FILE_TAG, f.id), true);
         }
-        const v = await this.volumeOf(s, volumeId);
+        const v = await this.volumeFor(s, volumeId);
         const held = Object.values(s.volumes).some((x) => x.id === v.id);
         if (!held && v.status !== 'available') throw new ProviderError(this.id, `volume ${zonedId(s.zone, v.id)} is ${v.status}: a volume attached to a server is attached to no other`);
         if (!held) await this.api.attachServerVolume(s.zone, s.id, v.id);
-        const tag = `${MOUNT_TAG}${v.id}`;
-        if (!s.tags.includes(tag)) await this.api.setServerTags(s.zone, s.id, [...s.tags, tag]);
+        await this.tagServer(s, mountTag(BLOCK_TAG, v.id), true);
         await this.volumeStatus(s.zone, v.id, 'in_use', o);
     }
 
     /** Detaches the volume, drops its tag, and waits until it is `available`; a volume the server does not hold is left as it is. */
-    public async detachVolume(volumeId: string, serverId: string, o: WaitOptions = {}): Promise<void> {
+    public async detachVolume(volume: Ref<Volume<ScalewayTypes>>, server: Ref<Server<ScalewayTypes>>, o: WaitOptions = {}): Promise<void> {
+        const [volumeId, serverId] = [this.idOf(volume, 'volume'), this.idOf(server, 'server')];
         const s = await this.api.findServer(serverId);
         if (!s) return;
         const f = await this.fileSystemOf(volumeId);
@@ -570,37 +581,31 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
                 await this.api.detachServerFileSystem(s.zone, s.id, f.id);
                 await this.api.fileSystemState(s.zone, s.id, f.id, 'gone', o);
             }
-            const untagged = s.tags.filter((t) => !t.startsWith(fileSystemTag(f.id, '')));
-            if (untagged.length !== s.tags.length) await this.api.setServerTags(s.zone, s.id, untagged);
-            return;
+            return this.tagServer(s, mountTag(FILE_TAG, f.id), false);
         }
         const ref = parseZonedId(volumeId);
         if (!ref) return;
-        const tag = `${MOUNT_TAG}${ref.id}`;
-        if (!Object.values(s.volumes).some((x) => x.id === ref.id)) {
-            if (s.tags.includes(tag)) await this.api.setServerTags(s.zone, s.id, s.tags.filter((t) => t !== tag));
-            return;
-        }
-        await this.api.detachServerVolume(s.zone, s.id, ref.id);
-        await this.api.setServerTags(s.zone, s.id, s.tags.filter((t) => t !== tag));
-        await this.volumeStatus(s.zone, ref.id, 'available', o);
+        const held = Object.values(s.volumes).some((x) => x.id === ref.id);
+        if (held) await this.api.detachServerVolume(s.zone, s.id, ref.id);
+        await this.tagServer(s, mountTag(BLOCK_TAG, ref.id), false);
+        if (held) await this.volumeStatus(s.zone, ref.id, 'available', o);
     }
 
     // ── serverless: Serverless Containers ────────────────────────────────
 
     /** Container sizes (CPU in proportion to memory), priced per second while an instance runs, in every region; cheapest first. No GPUs. */
-    public async listEndpointOffers(query: OfferQuery = {}): Promise<Offer<ScalewayContainerSize, ScalewayRegionName>[]> {
+    public async listEndpointOffers(query: OfferQuery = {}): Promise<Offer<ScalewayTypes, ScalewayContainerSize>[]> {
         return filterOffers(CONTAINER_SIZES.map((s) => toContainerOffer(s, this.api.eurToUsd)), query);
     }
 
     /** The Project's serverless containers in the regions of this provider's zones, named `fr-par/<uuid>`. */
-    public async listEndpoints(): Promise<Endpoint<ScalewayContainer, ScalewayRegionName>[]> {
+    public async listEndpoints(): Promise<Endpoint<ScalewayTypes>[]> {
         return (await Promise.all(this.regions().map((r) => this.api.listContainers(r)))).flat().map(toEndpoint);
     }
 
     /** By `fr-par/<uuid>`, or a bare id asked of each region. */
-    public async getEndpoint(id: string): Promise<Endpoint<ScalewayContainer, ScalewayRegionName> | null> {
-        const c = await this.findContainer(id);
+    public async getEndpoint(endpoint: Ref<Endpoint<ScalewayTypes>>): Promise<Endpoint<ScalewayTypes> | null> {
+        const c = await this.findContainer(this.idOf(endpoint, 'endpoint'));
         return c ? toEndpoint(c) : null;
     }
 
@@ -614,22 +619,17 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * and dashes. Needs the Project (`projectId`). A deploy that fails is
      * thrown with Scaleway's message, and leaves nothing behind.
      */
-    public async createEndpoint(o: CreateEndpointOptions<ScalewayTypes>): Promise<Endpoint<ScalewayContainer, ScalewayRegionName>> {
-        const c = o.container;
-        if (c.registryAuth) throw new NotSupportedError(this.id, 'createEndpoint option "container.registryAuth" (Scaleway pulls a public image, or one of the Project\'s own registry)');
-        if (o.idleTimeoutSeconds !== undefined) throw new NotSupportedError(this.id, 'createEndpoint option "idleTimeoutSeconds" (Scaleway stops an idle instance after 15 minutes)');
-        if (o.minCudaVersion !== undefined) throw new NotSupportedError(this.id, 'createEndpoint option "minCudaVersion" (a Serverless Container has no GPU)');
+    public async createEndpoint(o: CreateEndpointOptions<ScalewayTypes>): Promise<Endpoint<ScalewayTypes>> {
+        // Not in its types; code typed for any provider may still pass them.
+        const { container: { registryAuth }, idleTimeoutSeconds }: CreateEndpointOptions = o;
+        if (registryAuth) throw new NotSupportedError(this.id, 'createEndpoint option "container.registryAuth" (Scaleway pulls a public image, or one of the Project\'s own registry)');
+        if (idleTimeoutSeconds !== undefined) throw new NotSupportedError(this.id, 'createEndpoint option "idleTimeoutSeconds" (Scaleway stops an idle instance after 15 minutes)');
         if (!/^[a-z][a-z0-9-]{0,32}[a-z0-9]$/.test(o.name)) throw new ProviderError(this.id, `endpoint name "${o.name}": 2-34 lowercase letters, digits and dashes, a letter first, no dash last`);
-        const image = this.containerImageName(c.image);
-        if (!image) throw new ProviderError(this.id, 'an endpoint needs an image');
-        const port = o.port ?? 80;
-        if (!(Number.isInteger(port) && port > 0 && port < 65536)) throw new ProviderError(this.id, `bad port ${port}`);
-        if (c.env?.PORT !== undefined && c.env.PORT !== String(port)) throw new ProviderError(this.id, `env.PORT is the endpoint's port: pass port (${c.env.PORT}), not env.PORT`);
-        const min = o.minWorkers ?? 0;
-        const max = o.maxWorkers ?? 1;
-        if (!(Number.isInteger(min) && Number.isInteger(max) && min >= 0 && min <= 10 && max >= 1 && max <= 200 && min <= max)) {
-            throw new ProviderError(this.id, `workers: minWorkers 0-10, maxWorkers 1-200, min <= max (not ${min} and ${max})`);
-        }
+        // The container's own environment and command, as they were given: Scaleway sets PORT itself, and an image named by the library's enums serves nothing kept up.
+        const { env, command } = o.container;
+        const c = this.resolved(o.container);
+        this.cudaOf(c, false);
+        const { port, min, max } = this.endpointOf(o, { min: 10, max: 200 });
         const size = this.containerSize(o.offer);
         const region = this.providerRegion(o.region);
         const project = this.api.requireProject('create an endpoint');
@@ -638,8 +638,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
         try {
             await this.settled(`namespace ${ns.name}`, () => this.api.getContainerNamespace(region, ns.id), wait);
             const made = await this.api.createContainer(region, {
-                namespace_id: ns.id, name: o.name, image, port, min_scale: min, max_scale: max, mvcpu_limit: size.mvcpu, memory_limit_bytes: size.memoryBytes,
-                privacy: 'private', ...(c.env ? { environment_variables: c.env } : {}), ...(c.command?.length ? { args: c.command } : {}), tags: [ENDPOINT_TAG],
+                namespace_id: ns.id, name: o.name, image: c.image, port, min_scale: min, max_scale: max, mvcpu_limit: size.mvcpu, memory_limit_bytes: size.memoryBytes,
+                privacy: 'private', ...(env ? { environment_variables: env } : {}), ...(command?.length ? { args: command } : {}), tags: [ENDPOINT_TAG],
                 ...o.providerOptions,
             });
             return toEndpoint(await this.settled(`endpoint ${o.name}`, () => this.api.getContainer(region, made.id), wait));
@@ -650,8 +650,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /** Deletes the container, and the namespace made for it, and waits until both are gone (default up to 5 min each); one gone already is no error. */
-    public async deleteEndpoint(id: string, o: WaitOptions = {}): Promise<void> {
-        const c = await this.findContainer(id);
+    public async deleteEndpoint(endpoint: Ref<Endpoint<ScalewayTypes>>, o: WaitOptions = {}): Promise<void> {
+        const c = await this.findContainer(this.idOf(endpoint, 'endpoint'));
         if (!c) return;
         const region = c.region as ScalewayRegion;
         const gone = waitOf(o, { timeoutMs: 5 * 60_000, intervalMs: 2000 });
@@ -669,9 +669,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * A cold start is waited out: 502-504 while no instance answers yet is
      * sent again until `timeoutMs` (default 5 min).
      */
-    public async requestEndpoint(endpoint: Endpoint | string, path: string, init: EndpointRequestInit = {}): Promise<Response> {
-        if (typeof endpoint !== 'string' && endpoint.provider !== this.id) throw new ProviderError(this.id, `endpoint ${endpoint.id} is ${endpoint.provider}'s, not ${this.id}'s`);
-        const ref = typeof endpoint === 'string' ? endpoint : endpoint.id;
+    public async requestEndpoint(endpoint: Ref<Endpoint<ScalewayTypes>>, path: string, init: EndpointRequestInit = {}): Promise<Response> {
+        const ref = this.idOf(endpoint, 'endpoint');
         const c = await this.findContainer(ref);
         if (!c) throw new NotFoundError(this.id, `no endpoint ${ref}`);
         const base = new URL(endpointUrl(c));
@@ -709,24 +708,26 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /**
-     * createServer's mounts, split: Block Storage volumes (attached as disks),
-     * and filesystems (a shared volume, or a regional id `fr-par/<uuid>`: each
-     * read now, available, mounted at the mount's path, default its mountPath).
+     * A create's mounts, by kind: filesystems (a shared volume, or a regional
+     * id `fr-par/<uuid>`), each read now, available, with its path; and Block
+     * Storage volumes, each with the zone its id says, to be read there once the
+     * server's is known (attachable).
      */
-    private async splitMounts(mounts: ResolvedMount[]): Promise<{ blocks: ResolvedMount[], files: Array<{ fs: ScalewayFileSystem, path: string }> }> {
-        const blocks: ResolvedMount[] = [];
+    private async mountable(asked: CreateServerOptions<ScalewayTypes>['mounts']) {
+        const blocks: Array<AskedMount<ScalewayTypes> & { zone?: ScalewayZone }> = [];
         const files: Array<{ fs: ScalewayFileSystem, path: string }> = [];
-        for (const m of mounts) {
-            const fileRef = !!m.volume?.shared || !!parseRegionalId(m.id)?.region;
-            const fs = fileRef ? await this.findFileSystem(m.id) : null;
-            if (fileRef && !fs) throw new NotFoundError(this.id, `no filesystem ${m.id}`);
-            if (!fs) {
-                blocks.push(m);
+        for (const m of this.mountsOf(asked)) {
+            if (!m.volume?.shared && !parseRegionalId(m.id)?.region) {
+                const ref = parseZonedId(m.id);
+                if (!ref) throw new ProviderError(this.id, `"${m.id}" is not a volume id (a UUID, or fr-par-2/<uuid>)`);
+                blocks.push({ ...m, ...ref });
                 continue;
             }
+            const fs = await this.findFileSystem(m.id);
+            if (!fs) throw new NotFoundError(this.id, `no filesystem ${m.id}`);
             if (fs.status !== 'available') throw new ProviderError(this.id, `filesystem ${fs.name} is ${fs.status}: it is attached once available`);
-            const path = m.path ?? toFileSystemVolume(fs).mountPath!;
-            if (!path.startsWith('/')) throw new ProviderError(this.id, `mount path "${path}" is not absolute`);
+            const path = m.path ?? toFileSystemVolume(fs).mountPath;
+            this.checkFreePath(path, files);
             files.push({ fs, path });
         }
         return { blocks, files };
@@ -744,13 +745,11 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /**
-     * A File Storage filesystem of `sizeGb` (25-50000 GB) in a region of this
-     * provider's with File Storage (Paris), once available. One that fails is
-     * deleted, and its failure thrown. Needs the Project.
+     * A File Storage filesystem in a region of this provider's that has it
+     * (Paris), once available. One that fails is deleted, and its failure
+     * thrown. Needs the Project.
      */
-    private async createFileSystem(o: CreateVolumeOptions<ScalewayTypes> & { shared: true }): Promise<Volume<ScalewayFileSystem, ScalewayRegionName>> {
-        const size = Math.ceil(o.sizeGb);
-        if (!(size >= 25 && size <= 50000)) throw new ProviderError(this.id, `a shared volume (a filesystem) is 25-50000 GB, not ${o.sizeGb}`);
+    private async createFileSystem(o: CreateVolumeOptions<ScalewayTypes> & { shared: true }, size: number): Promise<Volume<ScalewayTypes, ScalewayFileSystem>> {
         const region = this.providerRegion(o.region);
         if (!FILE_REGIONS.includes(region)) throw new ProviderError(this.id, `File Storage is in ${FILE_REGIONS.join(', ')}, not ${region}`);
         const made = await this.api.createFileSystem(region, { name: o.name, project_id: this.api.requireProject('create a filesystem'), size: size * GB, ...o.providerOptions });
@@ -794,7 +793,7 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * on the way is deleted (the snapshot, the image), and the failure thrown.
      */
     private async imageFromObject(zone: ScalewayZone, from: { bucket: string, key: string, name: string, project: string }, wait: Required<WaitOptions>,
-        extra?: Partial<ScalewayTypes['imageImportBody']>): Promise<ServerImage<ScalewayImage, ScalewayRegionName>> {
+        extra?: Partial<ScalewayTypes['importBody']>): Promise<ServerImage<ScalewayTypes>> {
         const made = await this.api.importBlockSnapshot(zone, { bucket: from.bucket, key: from.key, name: from.name, project_id: from.project });
         let image: ScalewayImage | undefined;
         try {
@@ -859,11 +858,11 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /** An endpoint instance's size: an offer of listEndpointOffers, or its id; the smallest when none is named. */
-    private containerSize(offer: Offer<ScalewayContainerSize> | string | undefined): ScalewayContainerSize {
+    private containerSize(offer: Ref<Offer<ScalewayTypes, ScalewayContainerSize>> | undefined): ScalewayContainerSize {
         if (offer === undefined) return CONTAINER_SIZES[0];
-        if (typeof offer !== 'string' && offer.provider !== this.id) throw new ProviderError(this.id, `offer ${offer.id} is ${offer.provider}'s, not ${this.id}'s`);
-        const size = parseContainerSizeId(typeof offer === 'string' ? offer : offer.id);
-        if (!size) throw new ProviderError(this.id, `bad container size "${typeof offer === 'string' ? offer : offer.id}": an offer of listEndpointOffers, e.g. ${containerSizeId(CONTAINER_SIZES[4])}`);
+        const id = this.idOf(offer, 'offer');
+        const size = parseContainerSizeId(id);
+        if (!size) throw new ProviderError(this.id, `bad container size "${id}": an offer of listEndpointOffers, e.g. ${containerSizeId(CONTAINER_SIZES[4])}`);
         return size;
     }
 
@@ -887,21 +886,27 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /**
-     * The zone a create goes to: the caller's (a zone, or a REGION_TYPES member),
-     * else the image's, else a mounted volume's (by its zoned id), else the
-     * offer's first with stock; one of this provider's zones, and the image's
-     * and every zoned volume's.
+     * The zone a create goes to (placeOf): one of this provider's. A region
+     * stands for the offer's first zone there with stock; an Arm type, which is
+     * rented by its id and listed as no offer, has none to go by.
      */
-    private zoneFor(o: CreateServerOptions<ScalewayTypes>, region: string | undefined, imageZone: ScalewayZone | undefined, mounts: ResolvedMount[]): ScalewayZone {
-        const volumeZones = mounts.map((m) => ({ id: m.id, zone: parseZonedId(m.id)?.zone })).filter((v): v is { id: string, zone: ScalewayZone } => !!v.zone);
-        const stock = typeof o.offer === 'string' ? [] : o.offer.regions;
-        const zone = this.zoneOf((o.region !== undefined ? region : undefined) ?? imageZone ?? volumeZones[0]?.zone ?? region, stock);
-        if (imageZone && imageZone !== zone) {
-            throw new ProviderError(this.id, `image ${o.image} is in ${imageZone}, not ${zone}: a Scaleway image boots in its own zone only`);
+    private async zoneFor(asked: ScalewayRegionName | undefined, rented: AskedOffer<ScalewayTypes>, ...bound: Array<readonly ScalewayRegionName[]>): Promise<ScalewayZone> {
+        const place = await this.placeOf(asked, rented, ...bound);
+        if (isScalewayZone(place)) return this.zoneOf(place);
+        return this.zoneOf(place, await rented.read().then((x) => x.regions, (e): ScalewayRegionName[] => {
+            if (e instanceof NotFoundError) return [];
+            throw e;
+        }));
+    }
+
+    /** The id an image boots by in `zone`: its own there, or its copy's (copyImage); one that is in another zone alone is refused. */
+    private async imageIn(zone: ScalewayZone, image: { zone?: ScalewayZone, id: string }): Promise<string> {
+        if (image.zone === zone) return image.id;
+        const copy = (await this.api.listImages(zone)).find((i) => isCopyOf(i, image.id));
+        if (!copy && image.zone) {
+            throw new ProviderError(this.id, `image ${zonedId(image.zone, image.id)} is in ${image.zone}, not ${zone}: a Scaleway image boots in its own zone only (copyImage copies it to another)`);
         }
-        const away = volumeZones.find((v) => v.zone !== zone);
-        if (away) throw new ProviderError(this.id, `volume ${away.id} is in ${away.zone}, not ${zone}: a Block Storage volume is attached in its own zone only`);
-        return zone;
+        return copy?.id ?? image.id;
     }
 
     /**
@@ -910,8 +915,7 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
      * the first of `stock` (an offer's zones with stock) there, else this
      * provider's first zone there.
      */
-    private zoneOf(zone: string | undefined, stock: readonly string[] = []): ScalewayZone {
-        if (!zone) throw new ProviderError(this.id, 'a Scaleway server needs a zone (one of the offer\'s regions)');
+    private zoneOf(zone: string, stock: readonly string[] = []): ScalewayZone {
         if ((SCALEWAY_REGIONS as readonly string[]).includes(zone)) {
             const mine = this.api.zones.filter((z) => regionOfZone(z) === zone);
             const picked = mine.find((z) => stock.includes(z)) ?? mine[0];
@@ -925,34 +929,31 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
         return zone;
     }
 
-    /**
-     * The volumes a create attaches, each read now in the server's zone: it must
-     * be there and `available` (attached to no server), and a mount takes no
-     * path (Scaleway attaches a disk; the server mounts it). Keyed after the
-     * image's own volumes ('1'..'n' are an account image's extra volumes), and
-     * named in the server's MOUNT_TAG tags, so its deletion and its images leave them.
-     */
-    private async attachable(zone: ScalewayZone, mounts: ResolvedMount[], imageId: string | undefined): Promise<{ volumes: Record<string, ScalewayVolumeTemplate>, tags: string[] }> {
-        if (!mounts.length) return { volumes: {}, tags: [] };
-        const ids: string[] = [];
+    /** The Block Storage volumes a create attaches, each read now, with the path it is mounted at as its mountPath (`taken`: the filesystems' paths): one of another zone, or attached to a server, is refused. */
+    private async attachable(zone: ScalewayZone, mounts: Array<AskedMount<ScalewayTypes> & { zone?: ScalewayZone }>, taken: string[]): Promise<Array<Volume<ScalewayTypes, ScalewayBlockVolume>>> {
+        const out: Array<Volume<ScalewayTypes, ScalewayBlockVolume>> = [];
         for (const m of mounts) {
-            if (m.path !== undefined) throw new NotSupportedError(this.id, 'a mount path (Scaleway attaches a volume as a disk: the server formats and mounts it)');
-            const ref = parseZonedId(m.id);
-            if (!ref) throw new ProviderError(this.id, `"${m.id}" is not a volume id (a UUID, or fr-par-2/<uuid>)`);
-            const v = await this.api.getBlockVolume(zone, ref.id);
-            if (!v) throw new NotFoundError(this.id, `no volume ${ref.id} in ${zone}`);
+            if (m.zone && m.zone !== zone) throw new ProviderError(this.id, `volume ${zonedId(m.zone, m.id)} is in ${m.zone}, not ${zone}: a Block Storage volume is attached in its own zone only`);
+            const v = await this.api.getBlockVolume(zone, m.id);
+            if (!v) throw new NotFoundError(this.id, `no volume ${m.id} in ${zone}`);
             if (v.status !== 'available') throw new ProviderError(this.id, `volume ${zonedId(zone, v.id)} is ${v.status}: a volume attached to a server is attached to no other`);
-            ids.push(v.id);
+            const volume = toVolume(v);
+            const mountPath = m.path ?? volume.mountPath;
+            this.checkFreePath(mountPath, [...taken, ...out.map((x) => x.mountPath)].map((path) => ({ path })));
+            out.push({ ...volume, mountPath });
         }
-        const extra = imageId ? Object.keys((await this.api.getImage(zone, imageId))?.extra_volumes ?? {}).length : 0;
-        return {
-            volumes: Object.fromEntries(ids.map((id, i) => [String(extra + 1 + i), { id, volume_type: 'sbs_volume' } satisfies ScalewayVolumeTemplate])),
-            tags: ids.map((id) => `${MOUNT_TAG}${id}`),
-        };
+        return out;
+    }
+
+    /** Has the server's tags name a volume it holds (`tag`: mountTag without a path), or no more; one it was created with is named already, with its path. */
+    private async tagServer(s: ScalewayServer, tag: string, holds: boolean): Promise<void> {
+        const others = s.tags.filter((t) => t !== tag && !t.startsWith(`${tag}=`));
+        if (holds === (others.length < s.tags.length)) return;
+        await this.api.setServerTags(s.zone, s.id, holds ? [...s.tags, tag] : others);
     }
 
     /** The volume an id names, in the server's zone: a zoned id of another zone, or one the zone does not have, is refused. */
-    private async volumeOf(s: ScalewayServer, volumeId: string): Promise<ScalewayBlockVolume> {
+    private async volumeFor(s: ScalewayServer, volumeId: string): Promise<ScalewayBlockVolume> {
         const ref = parseZonedId(volumeId);
         if (!ref) throw new ProviderError(this.id, `"${volumeId}" is not a volume id (a UUID, or fr-par-2/<uuid>)`);
         if (ref.zone && ref.zone !== s.zone) throw new ProviderError(this.id, `volume ${volumeId} is in ${ref.zone}, not ${s.zone}: a Block Storage volume is attached in its own zone only`);
@@ -978,9 +979,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
     }
 
     /** The type's record: the offer's own, or the zone's table. A type the zone does not offer is a place with no stock for it. */
-    private async typeOf(zone: ScalewayZone, name: string, offer?: Offer<ScalewayOfferRaw, ScalewayRegionName>): Promise<ScalewayServerType> {
-        const own = (offer?.raw as Partial<ScalewayOfferRaw> | undefined)?.serverType;
-        const type = own ?? (await this.api.serverTypes(zone))[name];
+    private async typeOf(zone: ScalewayZone, name: string, offer?: Offer<ScalewayTypes>): Promise<ScalewayServerType> {
+        const type = offer?.raw.serverType ?? (await this.api.serverTypes(zone))[name];
         if (!type) throw new CapacityError(this.id, `${name} is not offered in ${zone}`);
         return type;
     }
@@ -1003,19 +1003,6 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
         const up = await this.waitFor(s, `to ${asked}`, (x) => x.state === 'locked' || back(x.state === 'running'), o);
         if (!up) throw new NotFoundError(this.id, `server ${id} disappeared while it was ${asked}ing`);
         if (up.state === 'locked') throw new ProviderError(this.id, `server ${id} is locked (${up.state_detail || 'no detail'}): it did not ${asked}`);
-    }
-
-    /**
-     * Scaleway's label for an image named by the library's enums, on the type
-     * rented. Its GPU OS images boot its GPU types and nothing else, and its
-     * plain Ubuntu images everything else (Marketplace:
-     * compatible_commercial_types), so the pair that cannot boot is refused
-     * here, with the one that can.
-     */
-    private imageFor(spec: ImageSpec, type: string, gpu: boolean): string | undefined {
-        if (gpu && spec.cuda === undefined) throw new NotSupportedError(this.id, `image "${spec.os}" on ${type} (a GPU type boots Scaleway's GPU OS images only: ask for it with cuda)`);
-        if (!gpu && spec.cuda !== undefined) throw new NotSupportedError(this.id, `image "${spec.os}" with cuda on ${type} (it has no GPU: Scaleway's GPU OS images boot its GPU types only)`);
-        return this.imageName(spec);
     }
 
     private async need(id: string): Promise<ScalewayServer> {

@@ -15,7 +15,7 @@ import { createServer } from 'net';
 import { tmpdir, userInfo } from 'os';
 import { join } from 'path';
 import { RemoteCommandError } from '../errors';
-import type { SSHEndpoint, SSHKeyData } from '../types';
+import type { SSHEndpoint, SSHKeyPair } from '../types';
 import { RemoteMachine } from './RemoteMachine';
 import { createSSHKeyPair } from './utils';
 
@@ -26,7 +26,7 @@ const wanted = (process.env.ASAP_VPS_LOCAL ?? '').split(',').map((s) => s.trim()
     let dir: string;
     let sshd: ChildProcess;
     let endpoint: SSHEndpoint;
-    let key: SSHKeyData;
+    let key: SSHKeyPair;
     let machine: RemoteMachine;
     const log: string[] = [];
 

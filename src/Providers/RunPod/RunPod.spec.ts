@@ -10,7 +10,7 @@
 
 import { CUDA_TYPES, MACHINE_TYPES, REGION_TYPES } from '../../constants';
 import { AuthError, CapacityError, NotFoundError, NotSupportedError, ProviderError } from '../../errors';
-import { sshdBootScript } from '../../Core/utils';
+import { sshdBootScript, userDataScript } from '../../Core/utils';
 import { fakeRunPod } from '../../testing/fakes/runpod';
 import { followingRedirects, testPublicKey, waitingClock } from '../../testing/fakes/util';
 import { runPodGpuName, sseLogLines } from './mappers';
@@ -33,11 +33,13 @@ describe('RunPod', () => {
         let offers = await p.listOffers({ includeUnavailable: true });
         expect(offers.map((o) => o.id)).not.toContain('NVIDIA RTX A4000');
         expect(offers.find((o) => o.id === 'NVIDIA RTX A5000')).toMatchObject({ pricePerHour: 0.27, regions: ['US-TX-3'] });
+        // Two of a type are an offer of their own, and their id says so.
         offers = await p.listOffers({ gpuCount: 2 });
-        expect(offers.find((o) => o.id === 'NVIDIA RTX A5000')).toMatchObject({ gpuCount: 2, pricePerHour: 0.54 });
+        expect(offers.find((o) => o.id === '2x NVIDIA RTX A5000')).toMatchObject({ gpuCount: 2, pricePerHour: 0.54, gpu: 'RTX A5000' });
+        expect(offers.every((o) => o.id.startsWith('2x '))).toBe(true);
         // A pod runs on one machine: where none has two of a type free, two are not in stock (the 4090 has one free).
-        expect(offers.map((o) => o.id)).not.toContain('NVIDIA GeForce RTX 4090');
-        expect((await p.listOffers({ includeUnavailable: true, gpuCount: 2 })).find((o) => o.id === 'NVIDIA GeForce RTX 4090')?.regions).toEqual([]);
+        expect(offers.map((o) => o.id)).not.toContain('2x NVIDIA GeForce RTX 4090');
+        expect((await p.listOffers({ includeUnavailable: true, gpuCount: 2 })).find((o) => o.id === '2x NVIDIA GeForce RTX 4090')?.regions).toEqual([]);
         ({ p } = make('COMMUNITY'));
         offers = await p.listOffers({ includeUnavailable: true });
         expect(offers.find((o) => o.id === 'NVIDIA RTX A4000')?.pricePerHour).toBe(0.17);
@@ -49,7 +51,7 @@ describe('RunPod', () => {
     it('a pod is placed and billed on the chosen cloud', async () => {
         const { p, fake } = make('COMMUNITY');
         const [offer] = await p.listOffers({ gpus: ['RTX A5000'] });
-        const s = await p.createServer({ name: 'community', offer, image: 'img' });
+        const s = await p.createServer({ name: 'community', offer, container: { image: 'img' } });
         expect(fake.calls.find((c) => c.method === 'POST' && c.path === '/v2/pods')?.body.cloud).toBe('COMMUNITY');
         expect(fake.state.pods.get(s.id)).toMatchObject({ cloud: 'COMMUNITY', dataCenterId: 'EU-RO-1' });
         expect(await p.waitUntilRunning(s.id, fast)).toMatchObject({ region: 'EU-RO-1', pricePerHour: 0.16 });
@@ -58,8 +60,8 @@ describe('RunPod', () => {
     it('sends the command as exec-form cmd, ports, and SSH setup when keys are asked for', async () => {
         const { p, fake } = make();
         const key = await p.addSSHKey(testPublicKey('ci'), 'ci');
-        await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: 'img', command: ['python', '-u', 'main.py'], ports: ['22/tcp'], sshKeyIds: [key.id],
-            volume: { sizeGb: 5, path: '/workspace' } });
+        await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', container: { image: 'img', command: ['python', '-u', 'main.py'], ports: ['22/tcp'] }, sshKeys: [key.id],
+            providerOptions: { mounts: { persistent: { size: 10, path: '/workspace' } } } });
         const body = fake.calls.find((c) => c.method === 'POST' && c.path === '/v2/pods')?.body;
         expect(body).toMatchObject({ cmd: ['python', '-u', 'main.py'], ports: ['22/tcp'], startSsh: true, cloud: 'SECURE', env: { PUBLIC_KEY: key.publicKey },
             gpu: { id: 'NVIDIA RTX A5000', count: 1 }, mounts: { persistent: { size: 10, path: '/workspace' } } });
@@ -69,9 +71,12 @@ describe('RunPod', () => {
     it('a pod gets the GPU count of the offer it was made from', async () => {
         const { p, fake } = make();
         const [two] = await p.listOffers({ gpuCount: 2 });
-        const s = await p.createServer({ name: 'two', offer: two, image: 'img' });
-        expect(fake.calls.find((c) => c.method === 'POST' && c.path === '/v2/pods')?.body.gpu).toMatchObject({ id: two.id, count: 2 });
-        expect((await p.waitUntilRunning(s.id, fast)).gpuCount).toBe(2);
+        // The offer, or its id alone: both say how many, and so does the server of it.
+        for (const offer of [two, two.id]) {
+            const s = await p.createServer({ name: 'two', offer, container: { image: 'img' } });
+            expect(last(fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/pods'))?.body.gpu).toEqual({ id: 'NVIDIA RTX A5000', count: 2 });
+            expect(await p.waitUntilRunning(s, fast)).toMatchObject({ gpuCount: 2, offerId: '2x NVIDIA RTX A5000', pricePerHour: 0.54 });
+        }
     });
 
     it('lists GPU pods, CPU pods, or both (the default)', async () => {
@@ -90,7 +95,7 @@ describe('RunPod', () => {
         // The account's two pods, then a CPU pod, then two GPU pods: five rows, three pages, newest first.
         fake.state.pods.set('pod_cpu1', { id: 'pod_cpu1', name: 'cpu-box', status: 'RUNNING', gpu: null, cpu: { id: 'cpu3c', vcpuCount: 4, memory: 8 },
             dataCenterId: 'US-TX-3', cost: 0.08, createdAt: '2026-01-02T00:00:00Z', reads: 99, logs: [] });
-        for (const name of ['a', 'b']) await p.createServer({ name, offer: 'NVIDIA RTX A5000', image: 'img' });
+        for (const name of ['a', 'b']) await p.createServer({ name, offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
         const reads = () => fake.calls.filter((c) => c.method === 'GET' && c.path.startsWith('/v2/pods?')).map((c) => new URLSearchParams(c.path.split('?')[1]));
         const before = reads().length;
         expect((await p.listServers()).map((s) => s.name)).toEqual(['b', 'a', 'cpu-box', 'jupyter', 'comfy-dev']);
@@ -119,7 +124,7 @@ describe('RunPod', () => {
 
     it('a 400 that reads as a bad request is not taken for no capacity', async () => {
         const { p } = make();
-        const e = await p.createServer({ name: 'x', offer: 'NVIDIA H200 NVL', image: 'img' }).catch((x) => x);
+        const e = await p.createServer({ name: 'x', offer: 'NVIDIA H200 NVL', container: { image: 'img' } }).catch((x) => x);
         expect(e).toBeInstanceOf(ProviderError);
         expect(e).not.toBeInstanceOf(CapacityError);
     });
@@ -127,7 +132,7 @@ describe('RunPod', () => {
     it('a create that names something RunPod no longer has is a NotFoundError, not "no capacity": no other offer has it either', async () => {
         const { p, fake } = make();
         // A stored login that is gone.
-        const login = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: 'img', providerOptions: { registry: 'reg_gone' } }).catch((x) => x);
+        const login = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', container: { image: 'img' }, providerOptions: { registry: 'reg_gone' } }).catch((x) => x);
         expect([login.constructor.name, login.message]).toEqual(['NotFoundError', expect.stringMatching(/container registry auth reg_gone not found/)]);
         // A volume deleted after it was read for the create, before the create was sent.
         const vol = await p.createVolume({ name: 'weights', region: 'US-TX-3', sizeGb: 10 });
@@ -135,15 +140,15 @@ describe('RunPod', () => {
             if (init?.method === 'POST' && new URL(url).pathname === '/v2/pods') fake.state.volumes.delete(vol.id);
             return fake.fetchImpl(url, init);
         }) as typeof fetch });
-        const gone = await racing.createServer({ name: 'y', offer: 'NVIDIA RTX A5000', image: 'img', mounts: [{ volume: vol.id }] }).catch((x) => x);
+        const gone = await racing.createServer({ name: 'y', offer: 'NVIDIA RTX A5000', container: { image: 'img' }, mounts: [{ volume: vol.id }] }).catch((x) => x);
         expect([gone.constructor.name, gone.message]).toEqual(['NotFoundError', expect.stringMatching(/network volume .* not found/)]);
         // Where there is no stock, it is still no capacity.
-        await expect(p.createServer({ name: 'z', offer: 'NVIDIA L4', image: 'img' })).rejects.toBeInstanceOf(CapacityError);
+        await expect(p.createServer({ name: 'z', offer: 'NVIDIA L4', container: { image: 'img' } })).rejects.toBeInstanceOf(CapacityError);
     });
 
     it('a stop or start already done succeeds; an action the pod\'s status does not allow is an error', async () => {
         const { p } = make();
-        const s = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: 'img' });
+        const s = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
         await p.waitUntilRunning(s.id, fast);
         // RunPod answers 409 to both; the pod is already where they would put it.
         await expect(p.startServer(s.id)).resolves.toBeUndefined();
@@ -165,7 +170,7 @@ describe('RunPod', () => {
         let readOnly = false;
         const p = new RunPod({ apiKey: 'rp-test', sleep: noSleep, fetchImpl: (async (url: string, init?: RequestInit) => (readOnly && init?.method === 'POST' && /\/action$/.test(new URL(url).pathname)
             ? answer(403, { title: 'Forbidden', status: 403, detail: 'this API key cannot act on pods' }) : fake.fetchImpl(url, init))) as typeof fetch });
-        const s = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: 'img' });
+        const s = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
         await p.waitUntilRunning(s.id, fast);
         await p.stopServer(s.id);
         readOnly = true;
@@ -209,11 +214,10 @@ describe('RunPod', () => {
         const old = await p.addSSHKey(testPublicKey('old'), 'old');
         const names = ['a', 'b', 'c', 'd'];
         // Four adds and a delete, all asked for before any has answered.
-        const [gone, ...added] = await Promise.all([p.deleteSSHKey(old.id), ...names.map((n) => p.addSSHKey(testPublicKey(n), n))]);
-        expect(gone).toBe(true);
+        const [added] = await Promise.all([Promise.all(names.map((n) => p.addSSHKey(testPublicKey(n), n))), p.deleteSSHKey(old)]);
         const listed = await p.listSSHKeys();
         expect(listed.map((k) => k.name).sort()).toEqual(names);
-        expect(listed.map((k) => k.id).sort()).toEqual(added.map((k) => (k as { id: string }).id).sort());
+        expect(listed.map((k) => k.id).sort()).toEqual(added.map((k) => k.id).sort());
         expect(fake.state.keys).toHaveLength(4);
     });
 
@@ -239,9 +243,9 @@ describe('RunPod', () => {
         // The list was written once: the copy without the other client's key was never sent again.
         expect(writes()).toBe(1);
 
-        // A delete whose answer is lost is a delete that took, and says so.
+        // A delete whose answer is lost is a delete that took: it is not sent again.
         meanwhile = () => undefined;
-        expect(await p.deleteSSHKey(mine.id)).toBe(true);
+        await p.deleteSSHKey(mine);
         expect((await p.listSSHKeys()).map((k) => k.name)).toEqual(['theirs']);
         expect(writes()).toBe(2);
     });
@@ -261,7 +265,9 @@ describe('RunPod', () => {
         // The next change is not held up by the one that failed.
         const q = new RunPod({ apiKey: 'rp-test', fetchImpl: fake.fetchImpl, sleep: noSleep });
         expect((await q.addSSHKey(testPublicKey('k'), 'k')).name).toBe('k');
-        await expect(p.deleteSSHKey('nope')).resolves.toBe(false);
+        // Nothing to delete is nothing to write.
+        await expect(p.deleteSSHKey('nope')).resolves.toBeUndefined();
+        expect(writes).toBe(3);
     });
 
     it('a write RunPod refuses is not sent again; one it fails with any server error is, each time from a fresh read', async () => {
@@ -294,7 +300,7 @@ describe('RunPod', () => {
         fake.state.keys = [odd, laptop];
         expect((await p.listSSHKeys()).map((k) => k.name)).toEqual(['laptop']);
         const added = await p.addSSHKey(testPublicKey('new'), 'new');
-        expect(await p.deleteSSHKey(added.id)).toBe(true);
+        await p.deleteSSHKey(added);
         expect(fake.state.keys).toEqual([odd, laptop]);
     });
 
@@ -319,7 +325,7 @@ describe('RunPod API facts', () => {
         expect(slice).toMatchObject({ gpu: 'RTX PRO 6000 MIG 1g.24gb', vramGb: 24 });
         // Cheapest first would otherwise have picked the slice for "RTX PRO 6000".
         expect(slice.pricePerHour).toBeLessThan(card[0].pricePerHour);
-        const s = await p.createServer({ name: 'mig', offer: slice.id, image: 'img' });
+        const s = await p.createServer({ name: 'mig', offer: slice.id, container: { image: 'img' } });
         expect((await p.waitUntilRunning(s.id, fast)).gpu).toBe(slice.gpu);
         expect(runPodGpuName('NVIDIA B300 SXM6 AC MIG 1g.34gb')).toBe('B300 MIG 1g.34gb');
         expect(runPodGpuName('NVIDIA GeForce RTX 4090')).toBe('RTX 4090');
@@ -353,27 +359,27 @@ describe('RunPod API facts', () => {
 
     it('pods take no UDP: refused before anything is sent', async () => {
         const { p, fake } = make();
-        await expect(p.createServer({ name: 'u', offer: 'NVIDIA RTX A5000', image: 'img', ports: ['9000/udp'] })).rejects.toBeInstanceOf(NotSupportedError);
-        await expect(p.createServer({ name: 'u', offer: 'NVIDIA RTX A5000', image: 'img', ports: ['8080/tcp', '9000/UDP'] }))
-            .rejects.toThrow(/^runpod: createServer option "ports" with udp is not supported$/);
+        await expect(p.createServer({ name: 'u', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: ['9000/udp'] } })).rejects.toBeInstanceOf(NotSupportedError);
+        await expect(p.createServer({ name: 'u', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: ['8080/tcp', '9000/UDP'] } }))
+            .rejects.toThrow(/^runpod: createServer option "container.ports" with udp is not supported$/);
         expect(created(fake)).toHaveLength(0);
     });
 
     it('SSH keys expose 22/tcp once, so the pod has sshd\'s direct endpoint and its host\'s address', async () => {
         const { p, fake } = make();
         const key = await p.addSSHKey(testPublicKey('ci'), 'ci');
-        const run = { offer: 'NVIDIA RTX A5000', image: 'img', command: ['serve'], sshKeyIds: [key.id] };
-        const s = await p.createServer({ name: 'ssh', ...run, ports: ['8888/http'] });
+        const run = { offer: 'NVIDIA RTX A5000', container: { image: 'img', command: ['serve'] }, sshKeys: [key.id] };
+        const s = await p.createServer({ name: 'ssh', ...run, container: { ...run.container, ports: ['8888/http'] } });
         expect(created(fake)[0].body).toMatchObject({ ports: ['8888/http', '22/tcp'], startSsh: true });
         const running = await p.waitUntilRunning(s.id, fast);
         expect(running.ip).toBe('194.68.245.10');
         expect(running.ports?.find((x) => x.privatePort === 22)).toMatchObject({ protocol: 'tcp', publicPort: 40022 });
         expect(running.ssh).toEqual({ host: '194.68.245.10', port: 40022, username: 'root' });
-        await p.createServer({ name: 'ssh2', ...run, ports: ['22/tcp'] });
+        await p.createServer({ name: 'ssh2', ...run, container: { ...run.container, ports: ['22/tcp'] } });
         expect(created(fake)[1].body.ports).toEqual(['22/tcp']);
         // Added to no ports at all, and to a port that only ends in 22; not to 22/tcp among others.
         const ports = async (asked?: string[]) => {
-            await p.createServer({ name: 'ssh3', ...run, ...(asked ? { ports: asked } : {}) });
+            await p.createServer({ name: 'ssh3', ...run, container: { ...run.container, ports: asked } });
             return last(created(fake))?.body.ports;
         };
         expect(await ports()).toEqual(['22/tcp']);
@@ -381,26 +387,26 @@ describe('RunPod API facts', () => {
         expect(await ports(['22/tcp', '8888/http'])).toEqual(['22/tcp', '8888/http']);
     });
 
-    it('sshKeyIds are the keys that log in, and no other (RunPod would hand the pod every account key), and an unknown id is refused', async () => {
+    it('sshKeys are the keys that log in, and no other (RunPod would hand the pod every account key), and an unknown id is refused', async () => {
         const { p, fake } = make();
         fake.state.keys = [testPublicKey('colleague')];
         const mine = await p.addSSHKey(testPublicKey('ci'), 'ci');
-        const run = { offer: 'NVIDIA RTX A5000', image: 'img', command: ['serve'] };
-        await p.createServer({ name: 'k', ...run, sshKeyIds: [mine.id] });
+        const run = { offer: 'NVIDIA RTX A5000', container: { image: 'img', command: ['serve'] } };
+        await p.createServer({ name: 'k', ...run, sshKeys: [mine.id] });
         expect(created(fake)[0].body.env).toEqual({ PUBLIC_KEY: mine.publicKey });
-        await expect(p.createServer({ name: 'k2', ...run, sshKeyIds: ['SHA256:not-on-the-account'] })).rejects.toBeInstanceOf(NotFoundError);
-        await expect(p.createServer({ name: 'k3', ...run, sshKeyIds: [mine.id], env: { PUBLIC_KEY: 'x' } })).rejects.toThrow(/not both/);
+        await expect(p.createServer({ name: 'k2', ...run, sshKeys: ['SHA256:not-on-the-account'] })).rejects.toBeInstanceOf(NotFoundError);
+        await expect(p.createServer({ name: 'k3', ...run, sshKeys: [mine.id], container: { ...run.container, env: { PUBLIC_KEY: 'x' } } })).rejects.toThrow('runpod: pass sshKeys or container.env.PUBLIC_KEY, not both');
         expect(created(fake)).toHaveLength(1);
         // Several keys: one a line, as authorized_keys holds them.
         const other = await p.addSSHKey(testPublicKey('ci2'), 'ci2');
-        await p.createServer({ name: 'k4', ...run, sshKeyIds: [mine.id, other.id] });
+        await p.createServer({ name: 'k4', ...run, sshKeys: [mine.id, other.id] });
         expect(last(created(fake))?.body.env).toEqual({ PUBLIC_KEY: `${mine.publicKey}\n${other.publicKey}` });
     });
 
     it('a pod that keys log in to starts an SSH server before its command: RunPod gives a container none, so its entrypoint is the library\'s, and its command what that hands over to', async () => {
         const { p, fake } = make();
         const [a, b] = [await p.addSSHKey(testPublicKey('a'), 'a'), await p.addSSHKey(testPublicKey('b'), 'b')];
-        const s = await p.createServer({ name: 'ssh', offer: 'NVIDIA RTX A5000', image: 'ghcr.io/acme/app:1', command: ['python', 'serve.py'], sshKeyIds: [a.id, b.id] });
+        const s = await p.createServer({ name: 'ssh', offer: 'NVIDIA RTX A5000', container: { image: 'ghcr.io/acme/app:1', command: ['python', 'serve.py'] }, sshKeys: [a.id, b.id] });
         const body = last(created(fake))?.body;
         expect(body.entrypoint).toEqual(['sh', '-c', `${sshdBootScript([a.publicKey, b.publicKey])}exec "$@"`, 'asap-vps']);
         expect(body.cmd).toEqual(['python', 'serve.py']);
@@ -408,7 +414,7 @@ describe('RunPod API facts', () => {
         const running = await p.waitUntilRunning(s.id, fast);
         expect(fake.machine!(running.ssh!.host, running.ssh!.port)?.keys).toEqual([a.publicKey, b.publicKey]);
         // A pod without keys keeps the image's own entrypoint, and nothing answers there.
-        const plain = await p.waitUntilRunning((await p.createServer({ name: 'plain', offer: 'NVIDIA RTX A5000', image: 'ghcr.io/acme/app:1', ports: ['22/tcp'] })).id, fast);
+        const plain = await p.waitUntilRunning((await p.createServer({ name: 'plain', offer: 'NVIDIA RTX A5000', container: { image: 'ghcr.io/acme/app:1', ports: ['22/tcp'] } })).id, fast);
         expect(last(created(fake))?.body.entrypoint).toBeUndefined();
         expect(fake.machine!(plain.ssh!.host, plain.ssh!.port)).toBeUndefined();
     });
@@ -416,27 +422,48 @@ describe('RunPod API facts', () => {
     it('an image named by the library\'s enums is logged in to as it is: kept up after its SSH server; an image of the caller\'s own with no command is refused before anything is read or rented', async () => {
         const { p, fake } = make();
         const key = await p.addSSHKey(testPublicKey('ci'), 'ci');
-        await p.createServer({ name: 'ubuntu', offer: 'NVIDIA RTX A5000', image: MACHINE_TYPES.UBUNTU_24, sshKeyIds: [key.id] });
+        await p.createServer({ name: 'ubuntu', offer: 'NVIDIA RTX A5000', image: MACHINE_TYPES.UBUNTU_24, sshKeys: [key.id] });
         expect(last(created(fake))?.body).toMatchObject({ image: 'ubuntu:24.04', entrypoint: ['sh', '-c', `${sshdBootScript([key.publicKey])}exec "$@"`, 'asap-vps'], cmd: ['sleep', 'infinity'] });
         const asked = fake.calls.length;
-        await expect(p.createServer({ name: 'own', offer: 'NVIDIA RTX A5000', image: 'ghcr.io/acme/app:1', sshKeyIds: [key.id] })).rejects.toMatchObject({
+        await expect(p.createServer({ name: 'own', offer: 'NVIDIA RTX A5000', container: { image: 'ghcr.io/acme/app:1' }, sshKeys: [key.id] })).rejects.toMatchObject({
             name: 'NotSupportedError',
-            message: 'runpod: createServer option "sshKeyIds" without "command" on an image of your own (the SSH server is started before the command, which replaces the image\'s own start: say what it runs) is not supported',
+            message: 'runpod: createServer option "sshKeys" without "container.command" on an image of your own (an SSH server is started before the command, which replaces the image\'s own start: say what it runs) is not supported',
         });
         expect(fake.calls).toHaveLength(asked);
         // An image that starts sshd itself from PUBLIC_KEY (RunPod's own do) is given the key the way it reads it.
-        await p.createServer({ name: 'runpod-image', offer: 'NVIDIA RTX A5000', image: 'runpod/base:1', env: { PUBLIC_KEY: key.publicKey }, ports: ['22/tcp'] });
+        await p.createServer({ name: 'runpod-image', offer: 'NVIDIA RTX A5000', container: { image: 'runpod/base:1', env: { PUBLIC_KEY: key.publicKey }, ports: ['22/tcp'] } });
         expect(last(created(fake))?.body).toMatchObject({ env: { PUBLIC_KEY: key.publicKey }, ports: ['22/tcp'] });
         expect(last(created(fake))?.body.entrypoint).toBeUndefined();
     });
 
+    it('tags ride in the pod\'s environment, which its record gives back, each as it was given; a pod nobody tagged has none', async () => {
+        const { p, fake } = make();
+        const tags = ['prod', 'team:a b', "it's 100%", 'x,y'];
+        const s = await p.createServer({ name: 'tagged', offer: 'NVIDIA RTX A5000', container: { image: 'img', env: { MODE: 'serve' } }, tags });
+        expect(created(fake)[0].body.env).toEqual({ MODE: 'serve', ASAP_VPS_TAGS: 'prod,team%3Aa%20b,it%27s%20100%25,x%2Cy' });
+        expect([s.tags, (await p.getServer(s))?.tags]).toEqual([tags, tags]);
+        expect((await p.listServers()).map((x) => [x.name, x.tags])).toEqual([['tagged', tags], ['jupyter', []], ['comfy-dev', []]]);
+    });
+
+    it('userData runs at the pod\'s start, after its SSH server and before its command', async () => {
+        const { p, fake } = make();
+        const key = await p.addSSHKey(testPublicKey('ci'), 'ci');
+        const script = '#!/bin/bash\necho "it\'s up" > /root/up\n';
+        await p.createServer({ name: 'both', offer: 'NVIDIA RTX A5000', container: { image: 'img', command: ['serve'] }, sshKeys: [key], userData: script });
+        expect(last(created(fake))?.body).toMatchObject({ entrypoint: ['sh', '-c', `${sshdBootScript([key.publicKey])}${userDataScript(script)}exec "$@"`, 'asap-vps'], cmd: ['serve'] });
+        // Without keys, the script alone, and no SSH server asked of RunPod.
+        await p.createServer({ name: 'script', offer: 'NVIDIA RTX A5000', userData: script });
+        expect(last(created(fake))?.body).toMatchObject({ image: 'ubuntu:24.04', entrypoint: ['sh', '-c', `${userDataScript(script)}exec "$@"`, 'asap-vps'], cmd: ['sleep', 'infinity'] });
+        expect(last(created(fake))?.body.startSsh).toBeUndefined();
+    });
+
     it('an http port\'s address is RunPod\'s proxy network, never the server\'s ip', async () => {
         const { p } = make();
-        const web = await p.createServer({ name: 'web', offer: 'NVIDIA RTX A5000', image: 'img', ports: ['8888/http'] });
+        const web = await p.createServer({ name: 'web', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: ['8888/http'] } });
         const w = await p.waitUntilRunning(web.id, fast);
         expect(w.ports?.[0]).toMatchObject({ privatePort: 8888, protocol: 'http', ip: '100.65.0.101' });
         expect(w.ip).toBeUndefined();
-        const both = await p.createServer({ name: 'both', offer: 'NVIDIA RTX A5000', image: 'img', ports: ['8888/http', '8080/tcp'] });
+        const both = await p.createServer({ name: 'both', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: ['8888/http', '8080/tcp'] } });
         expect((await p.waitUntilRunning(both.id, fast)).ip).toBe('194.68.245.10');
     });
 
@@ -451,7 +478,7 @@ describe('RunPod API facts', () => {
         it('one made to be logged in to: with its SSH endpoint and every port it exposes, no sooner and not a read later', async () => {
             const { p, fake } = slow(3);
             const key = await p.addSSHKey(testPublicKey('laptop'), 'laptop');
-            const pod = await p.createServer({ name: 'ssh', offer: 'NVIDIA RTX A5000', image: 'img', command: ['sleep', 'infinity'], ports: ['8080/tcp'], sshKeyIds: [key.id] });
+            const pod = await p.createServer({ name: 'ssh', offer: 'NVIDIA RTX A5000', container: { image: 'img', command: ['sleep', 'infinity'], ports: ['8080/tcp'] }, sshKeys: [key.id] });
             // What RunPod says of a pod that has just come up: it runs, and is nowhere yet. Its record says what it was made to expose.
             const early = await p.waitForServer(pod.id, (s) => s?.status === 'running', fast);
             expect([early?.status, early?.ssh, early?.ports, early?.raw.ports]).toEqual(['running', undefined, [], ['8080/tcp', '22/tcp']]);
@@ -463,7 +490,7 @@ describe('RunPod API facts', () => {
 
         it('one that only exposes ports: with each of them, http and tcp; one that exposes none is returned as soon as it runs', async () => {
             const { p, fake } = slow(2);
-            const web = await p.createServer({ name: 'web', offer: 'NVIDIA RTX A5000', image: 'img', ports: ['8888/http', '8080/tcp'] });
+            const web = await p.createServer({ name: 'web', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: ['8888/http', '8080/tcp'] } });
             expect((await p.waitForServer(web.id, (s) => s?.status === 'running', fast))?.ports).toEqual([]);
             let before = readsOf(fake);
             expect(shown(await p.waitUntilRunning(web.id, fast))).toEqual(['8080/tcp', '8888/http']);
@@ -480,14 +507,14 @@ describe('RunPod API facts', () => {
                 if (read === 2) pod.runtime.ports = pod.runtime.ports.map((x: { type: string }) => (x.type === 'tcp' ? { ...x, public: null } : x));
                 return answer(r.status, pod);
             });
-            const two = await partly.p.createServer({ name: 'two', offer: 'NVIDIA RTX A5000', image: 'img', ports: ['8888/http', '8080/tcp'] });
+            const two = await partly.p.createServer({ name: 'two', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: ['8888/http', '8080/tcp'] } });
             await partly.p.waitForServer(two.id, (s) => s?.status === 'running', fast);
             before = readsOf(partly.fake);
             const whole = await partly.p.waitUntilRunning(two.id, fast);
             expect([whole.ports?.map((x) => [`${x.privatePort}/${x.protocol}`, typeof x.publicPort]).sort(), readsOf(partly.fake) - before]).toEqual([[['8080/tcp', 'number'], ['8888/http', 'number']], 3]);
             // Nothing to publish: nothing to wait for, however long RunPod would take.
             const never = slow(Infinity);
-            const bare = await never.p.createServer({ name: 'bare', offer: 'NVIDIA RTX A5000', image: 'img' });
+            const bare = await never.p.createServer({ name: 'bare', offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
             await never.p.waitForServer(bare.id, (s) => s?.status === 'running', fast);
             before = readsOf(never.fake);
             const s = await never.p.waitUntilRunning(bare.id, fast);
@@ -513,7 +540,7 @@ describe('RunPod API facts', () => {
                     if (pod.runtime?.ports?.length) pod.runtime.ports = listed(pod.runtime.ports);
                     return answer(r.status, pod);
                 });
-                const made = await p.createServer({ name: 'web', offer: 'NVIDIA RTX A5000', image: 'img', ports: ['8888/http', '8080/tcp'] });
+                const made = await p.createServer({ name: 'web', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: ['8888/http', '8080/tcp'] } });
                 expect([what, (await p.waitForServer(made.id, (s) => s?.status === 'running', fast))?.ports]).toEqual([what, []]);
                 const before = readsOf(fake);
                 const s = await p.waitUntilRunning(made.id, fast);
@@ -536,7 +563,7 @@ describe('RunPod API facts', () => {
                 return answer(r.status, pod);
             });
             const key = await p.addSSHKey(testPublicKey('laptop'), 'laptop');
-            const pod = await p.createServer({ name: 'ssh', offer: 'NVIDIA RTX A5000', image: 'img', command: ['sleep', 'infinity'], ports: ['8080/tcp'], sshKeyIds: [key.id] });
+            const pod = await p.createServer({ name: 'ssh', offer: 'NVIDIA RTX A5000', container: { image: 'img', command: ['sleep', 'infinity'], ports: ['8080/tcp'] }, sshKeys: [key.id] });
             await p.waitForServer(pod.id, (s) => s?.status === 'running', fast);
             const before = readsOf(fake);
             const s = await p.waitUntilRunning(pod.id, fast);
@@ -558,7 +585,7 @@ describe('RunPod API facts', () => {
                 return answer(r.status, pod);
             });
             const key = await p.addSSHKey(testPublicKey('laptop'), 'laptop');
-            const pod = await p.createServer({ name: 'ssh', offer: 'NVIDIA RTX A5000', image: 'img', command: ['sleep', 'infinity'], sshKeyIds: [key.id] });
+            const pod = await p.createServer({ name: 'ssh', offer: 'NVIDIA RTX A5000', container: { image: 'img', command: ['sleep', 'infinity'] }, sshKeys: [key.id] });
             await p.waitForServer(pod.id, (s) => s?.status === 'running', fast);
             const before = readsOf(fake);
             const s = await p.waitUntilRunning(pod.id, fast);
@@ -570,7 +597,7 @@ describe('RunPod API facts', () => {
                 const { ports, ...rest } = await r.json();
                 return answer(r.status, rest);
             });
-            const old = await other.p.createServer({ name: 'old', offer: 'NVIDIA RTX A5000', image: 'img', ports: ['8080/tcp'] });
+            const old = await other.p.createServer({ name: 'old', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: ['8080/tcp'] } });
             expect((await other.p.waitUntilRunning(old.id, fast)).status).toBe('running');
         });
 
@@ -578,7 +605,7 @@ describe('RunPod API facts', () => {
             const clock = waitingClock();
             try {
                 const { p } = slow(Infinity, undefined, clock.sleep);
-                const pod = await p.createServer({ name: 'nowhere', offer: 'NVIDIA RTX A5000', image: 'img', ports: ['8080/tcp'] });
+                const pod = await p.createServer({ name: 'nowhere', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: ['8080/tcp'] } });
                 await expect(p.waitUntilRunning(pod.id, { timeoutMs: 30_000, intervalMs: 10_000 })).rejects.toMatchObject({
                     name: 'ProviderError', code: 'timeout',
                     message: `runpod: timed out after 30 s waiting for server ${pod.id}: running (RUNNING), which has not said where it is reached yet (its SSH endpoint, its ports)`,
@@ -586,7 +613,7 @@ describe('RunPod API facts', () => {
                 // One that never came to run is reported as what it still was, and no more: where it is reached is no question yet.
                 const fake = fakeRunPod({ bootReads: Infinity });
                 const stuck = new RunPod({ apiKey: 'rp-test', fetchImpl: fake.fetchImpl, sleep: clock.sleep });
-                const starting = await stuck.createServer({ name: 'starting', offer: 'NVIDIA RTX A5000', image: 'img', ports: ['8080/tcp'] });
+                const starting = await stuck.createServer({ name: 'starting', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: ['8080/tcp'] } });
                 await expect(stuck.waitUntilRunning(starting.id, { timeoutMs: 30_000, intervalMs: 10_000 })).rejects.toMatchObject({
                     code: 'timeout', message: `runpod: timed out after 30 s waiting for server ${starting.id}: pending (STARTING)`,
                 });
@@ -598,7 +625,7 @@ describe('RunPod API facts', () => {
 
     it('a pod resumed without its GPU is stopped again and reported as no capacity', async () => {
         const { p, fake } = make({ resumeWithoutGpu: true });
-        const s = await p.createServer({ name: 'r', offer: 'NVIDIA RTX A5000', image: 'img' });
+        const s = await p.createServer({ name: 'r', offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
         await p.waitUntilRunning(s.id, fast);
         await p.stopServer(s.id);
         const e = await p.startServer(s.id).catch((x) => x);
@@ -615,7 +642,7 @@ describe('RunPod API facts', () => {
             }
             return f(url, init);
         }) as typeof fetch);
-        const s = await p.createServer({ name: 'r', offer: 'NVIDIA RTX A5000', image: 'img' });
+        const s = await p.createServer({ name: 'r', offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
         await p.waitUntilRunning(s.id, fast);
         await p.stopServer(s.id);
         refuse = true;
@@ -656,7 +683,7 @@ describe('RunPod API facts', () => {
             });
             return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
         }) as typeof fetch);
-        const s = await p.createServer({ name: 'logs', offer: 'NVIDIA RTX A5000', image: 'img' });
+        const s = await p.createServer({ name: 'logs', offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
         expect(await p.getServerLogs(s.id, { windowMs: 20 })).toBe('ready');
         breaks = true;
         const e = await p.getServerLogs(s.id, { windowMs: 5000 }).catch((x) => x);
@@ -668,7 +695,7 @@ describe('RunPod API facts', () => {
         let body: () => BodyInit = () => 'upstream connect error';
         const { p } = make({}, undefined, (f) => (async (url: string, init?: RequestInit) => (new URL(url).pathname.endsWith('/logs')
             ? new Response(body(), { status: 503, headers: { 'content-type': 'text/plain' } }) : f(url, init))) as typeof fetch);
-        const s = await p.createServer({ name: 'logs', offer: 'NVIDIA RTX A5000', image: 'img' });
+        const s = await p.createServer({ name: 'logs', offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
         const read = `runpod: GET /v2/pods/${s.id}/logs?source=container&tail=1000 -> 503`;
         const e = await p.getServerLogs(s.id).catch((x) => x);
         expect([e.constructor.name, e.message, e.status, e.retriable]).toEqual(['ProviderError', `${read} upstream connect error`, 503, true]);
@@ -680,7 +707,7 @@ describe('RunPod API facts', () => {
     it('a refusal is read by its status first: a rate limit or server error stays one (retriable when a read outlasts its retries), whatever its text says; a 403 means "this pool" only at a pod\'s create', async () => {
         let refuse: (method: string, path: string) => Response | undefined = () => undefined;
         const { p } = make({}, undefined, (f) => (async (url: string, init?: RequestInit) => refuse(init?.method ?? 'GET', new URL(url).pathname) ?? f(url, init)) as typeof fetch);
-        const s = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: 'img' });
+        const s = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
         const failure = async (what: Promise<unknown>) => {
             const e = await what.then(() => undefined, (x: ProviderError) => x);
             return [e?.constructor.name, e?.status, e?.retriable];
@@ -691,7 +718,7 @@ describe('RunPod API facts', () => {
         }
         // Words that read like "not found" or "no capacity", in a server error (one sent once: a create, an action), say nothing of either.
         refuse = (m, path) => (m === 'POST' && path === '/v2/pods' ? answer(500, { title: 'Error', status: 500, detail: 'dial tcp: lookup scheduler: no such host' }) : undefined);
-        expect(await failure(p.createServer({ name: 'y', offer: 'NVIDIA RTX A5000', image: 'img' }))).toEqual(['ProviderError', 500, false]);
+        expect(await failure(p.createServer({ name: 'y', offer: 'NVIDIA RTX A5000', container: { image: 'img' } }))).toEqual(['ProviderError', 500, false]);
         refuse = (m, path) => (m === 'POST' && path.endsWith('/action') ? answer(500, { title: 'Error', status: 500, detail: 'not enough free GPUs on the host machine' }) : undefined);
         expect(await failure(p.restartServer(s.id))).toEqual(['ProviderError', 500, false]);
         // A read-only key, refused a volume.
@@ -724,7 +751,7 @@ describe('RunPod API facts', () => {
 
     it('logs: the container\'s own lines (not RunPod\'s), the last `tail` of them, at most 5000; a refused key is an AuthError', async () => {
         const { p, fake } = make();
-        const s = await p.createServer({ name: 'logs', offer: 'NVIDIA RTX A5000', image: 'img', command: ['nvidia-smi', '-L'], gpuCount: 2 });
+        const s = await p.createServer({ name: 'logs', offer: '2x NVIDIA RTX A5000', container: { image: 'img', command: ['nvidia-smi', '-L'] } });
         expect(await p.getServerLogs(s.id, { tail: 100_000, windowMs: 200 })).toBe('GPU 0: NVIDIA RTX A5000 (UUID: GPU-0f1e2d30)\nGPU 1: NVIDIA RTX A5000 (UUID: GPU-0f1e2d31)');
         expect(fake.calls.find((c) => c.path.includes('/logs'))?.path).toMatch(/tail=5000$/);
         expect(await p.getServerLogs(s.id, { tail: 1, windowMs: 200 })).toBe('GPU 1: NVIDIA RTX A5000 (UUID: GPU-0f1e2d31)');
@@ -735,7 +762,7 @@ describe('RunPod API facts', () => {
     it('a log read RunPod refuses reads like any other refusal: a 422 with its reasons, a pod that is gone as not found', async () => {
         // RunPod is asked for a longer backfill than it gives, as if its limit were lower than the one this client keeps to.
         const { p } = make({}, undefined, (f) => ((url, init) => f(String(url).replace(/tail=\d+/, 'tail=6000'), init)) as typeof fetch);
-        const s = await p.createServer({ name: 'logs', offer: 'NVIDIA RTX A5000', image: 'img' });
+        const s = await p.createServer({ name: 'logs', offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
         const e = await p.getServerLogs(s.id, { windowMs: 200 }).catch((x) => x);
         expect(e).toBeInstanceOf(ProviderError);
         expect(e).toMatchObject({ status: 422, retriable: false });
@@ -747,27 +774,28 @@ describe('RunPod API facts', () => {
 
     it('a 422 says why (errors[]), and is not taken for no capacity', async () => {
         const { p } = make();
-        const e = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: 'img', providerOptions: { bogus: 1 } }).catch((x) => x);
+        const e = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', container: { image: 'img' }, providerOptions: { bogus: 1 } }).catch((x) => x);
         expect(e).toBeInstanceOf(ProviderError);
         expect(e).not.toBeInstanceOf(CapacityError);
         expect(e.message).toMatch(/additional properties 'bogus' not allowed/);
         // Every reason, in RunPod's order.
-        const two = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: 'img', providerOptions: { bogus: 1, other: 2 } }).catch((x) => x);
+        const two = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', container: { image: 'img' }, providerOptions: { bogus: 1, other: 2 } }).catch((x) => x);
         expect(two.message).toBe("runpod: POST /v2/pods -> 422 Request validation failed. ($: additional properties 'bogus' not allowed; $: additional properties 'other' not allowed)");
     });
 
     it('sizes go as whole GB (the API takes integers)', async () => {
         const { p, fake } = make();
-        await p.createServer({ name: 'd', offer: 'NVIDIA RTX A5000', image: 'img', diskGb: 20.5, volume: { sizeGb: 12.2, path: '/workspace' } });
-        expect(created(fake)[0].body).toMatchObject({ disk: 21, mounts: { persistent: { size: 13, path: '/workspace' } } });
+        await p.createServer({ name: 'd', offer: 'NVIDIA RTX A5000', container: { image: 'img' }, diskGb: 20.5 });
+        expect(created(fake)[0].body.disk).toBe(21);
+        expect((await p.createVolume({ name: 'v', region: 'US-TX-3', sizeGb: 12.2 })).sizeGb).toBe(13);
     });
 
     it('every pod gets a container disk: RunPod refuses one without, once it has found it a machine', async () => {
         const { p, fake } = make();
-        await p.createServer({ name: 'no-disk-asked', offer: 'NVIDIA RTX A5000', image: 'img' });
+        await p.createServer({ name: 'no-disk-asked', offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
         expect(created(fake)[0].body.disk).toBe(RunPod.DEFAULT_DISK_GB);
         // What RunPod answers a body without one (observed live): not a capacity problem, so no other offer is tried.
-        const e = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: 'img', providerOptions: { disk: undefined } }).catch((x) => x);
+        const e = await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', container: { image: 'img' }, providerOptions: { disk: undefined } }).catch((x) => x);
         expect(e).toBeInstanceOf(ProviderError);
         expect(e).not.toBeInstanceOf(CapacityError);
         expect(e.message).toMatch(/template id or pod configuration parameters/);
@@ -778,7 +806,7 @@ describe('RunPod API facts', () => {
             ? new Response(JSON.stringify({ title: 'Forbidden', status: 403, detail: 'your account cannot access the requested pool' }), { status: 403 })
             : f(url, init))) as typeof fetch;
         const { p } = make({}, undefined, forbid);
-        const e = await p.createServer({ name: 'f', offer: 'NVIDIA RTX A5000', image: 'img' }).catch((x) => x);
+        const e = await p.createServer({ name: 'f', offer: 'NVIDIA RTX A5000', container: { image: 'img' } }).catch((x) => x);
         expect(e).toBeInstanceOf(CapacityError);
         expect(e.code).toBe('forbidden');
     });
@@ -797,7 +825,7 @@ describe('RunPod API facts', () => {
     it('talks to REST v2 only (v1 at rest.runpod.io retires 2026-11-15)', async () => {
         const { p, fake } = make();
         await p.listOffers();
-        await p.createServer({ name: 'v2', offer: 'NVIDIA RTX A5000', image: 'img' });
+        await p.createServer({ name: 'v2', offer: 'NVIDIA RTX A5000', container: { image: 'img' } });
         await p.listServers();
         expect(new Set(fake.calls.map((c) => c.host))).toEqual(new Set(['api.runpod.io']));
         expect(fake.calls.every((c) => c.path.startsWith('/v2/'))).toBe(true);
@@ -824,8 +852,8 @@ describe('minCudaVersion on RunPod: the catalog scopes stock to hosts that run i
 
     it('a create carries the floor as major.minor and lands only where it holds', async () => {
         const { p, fake } = make();
-        await expect(p.createServer({ name: 'old', offer: 'NVIDIA GeForce RTX 4090', image: 'img', minCudaVersion: '12.8' })).rejects.toBeInstanceOf(CapacityError);
-        const s = await p.createServer({ name: 'new', offer: 'NVIDIA RTX A5000', image: 'img', minCudaVersion: '12' });
+        await expect(p.createServer({ name: 'old', offer: 'NVIDIA GeForce RTX 4090', container: { image: 'img', minCudaVersion: '12.8' } })).rejects.toBeInstanceOf(CapacityError);
+        const s = await p.createServer({ name: 'new', offer: 'NVIDIA RTX A5000', container: { image: 'img', minCudaVersion: '12' } });
         const body = last(fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/pods'))?.body;
         expect(body.gpu).toEqual({ id: 'NVIDIA RTX A5000', count: 1, minCudaVersion: '12.0' });
         expect(fake.state.pods.get(s.id)).toMatchObject({ dataCenterId: 'US-TX-3', cudaVersion: '12.8' });
@@ -850,7 +878,7 @@ describe('RunPod stop, start and restart return when it is done', () => {
         }) as typeof fetch;
         return { fake, slept, late, p: new RunPod({ apiKey: 'rp-test', fetchImpl, sleep: async (ms) => { slept.push(ms); onSleep(ms); } }) };
     };
-    const up = async (p: RunPod) => (await p.waitUntilRunning((await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: 'img' })).id, fast)).id;
+    const up = async (p: RunPod) => (await p.waitUntilRunning((await p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', container: { image: 'img' } })).id, fast)).id;
     const since = (fake: ReturnType<typeof fakeRunPod>, from: number) => fake.calls.slice(from).map((c) => `${c.method} ${c.path}`);
 
     it('a stop RunPod answers with the pod stopped is done: nothing more is read', async () => {
@@ -989,7 +1017,7 @@ describe('RunPod rents an offer in its first data center that can place the pod'
         const { p, fake } = make();
         const offer = await the4090(p);
         expect(offer.regions).toEqual(['EU-RO-1', 'US-TX-3']);
-        const plain = await p.createServer({ name: 'plain', offer, image: 'img' });
+        const plain = await p.createServer({ name: 'plain', offer, container: { image: 'img' } });
         expect(pods(fake).map((b) => b.dataCenterIds)).toEqual([['EU-RO-1']]);
         expect(fake.state.pods.get(plain.id)).toMatchObject({ dataCenterId: 'EU-RO-1' });
         expect(plain.region).toBe(offer.regions[0]);
@@ -1006,19 +1034,19 @@ describe('RunPod rents an offer in its first data center that can place the pod'
         ]);
         expect(fake.state.pods.get(cuda.id)).toMatchObject({ dataCenterId: 'US-TX-3', cudaVersion: '12.8' });
         expect(fake.state.pods.size).toBe(rented + 1);
-        const floor = await p.createServer({ name: 'floor', offer, image: 'img', minCudaVersion: '12.8' });
+        const floor = await p.createServer({ name: 'floor', offer, container: { image: 'img', minCudaVersion: '12.8' } });
         expect(fake.state.pods.get(floor.id)).toMatchObject({ dataCenterId: 'US-TX-3' });
     });
 
     it('where none of them can, the last one\'s refusal is the create\'s; a refusal that is not for want of room ends it at the first', async () => {
         const { p, fake } = make();
         const offer = await the4090(p);
-        const none = await p.createServer({ name: 'none', offer, image: 'img', minCudaVersion: '13.0' }).catch((e) => e);
+        const none = await p.createServer({ name: 'none', offer, container: { image: 'img', minCudaVersion: '13.0' } }).catch((e) => e);
         expect(none).toBeInstanceOf(CapacityError);
         expect(pods(fake).map((b) => b.dataCenterIds)).toEqual([['EU-RO-1'], ['US-TX-3']]);
         // A request RunPod refuses as it is (422) is not asked again elsewhere.
         const before = pods(fake).length;
-        const bad = await p.createServer({ name: 'bad', offer, image: 'img', providerOptions: { nope: true } }).catch((e) => e);
+        const bad = await p.createServer({ name: 'bad', offer, container: { image: 'img' }, providerOptions: { nope: true } }).catch((e) => e);
         expect([bad.name, bad.status]).toEqual(['ProviderError', 422]);
         expect(pods(fake)).toHaveLength(before + 1);
     });
@@ -1026,21 +1054,21 @@ describe('RunPod rents an offer in its first data center that can place the pod'
     it('a region asked for pins it there, with the offer or with its id alone; an id alone and no region names no data center; the caller\'s own dataCenterIds stand', async () => {
         const { p, fake } = make();
         const offer = await the4090(p);
-        await p.createServer({ name: 'tx', offer, region: 'US-TX-3', image: 'img' });
+        await p.createServer({ name: 'tx', offer, region: 'US-TX-3', container: { image: 'img' } });
         expect(pods(fake).pop().dataCenterIds).toEqual(['US-TX-3']);
-        await p.createServer({ name: 'ro', offer: offer.id, region: 'EU-RO-1', image: 'img' });
+        await p.createServer({ name: 'ro', offer: offer.id, region: 'EU-RO-1', container: { image: 'img' } });
         expect(pods(fake).pop().dataCenterIds).toEqual(['EU-RO-1']);
         // Pinned where the hosts are too old for it, there is no capacity for it: the caller's choice stands, and is asked once.
         const asked = pods(fake).length;
-        await expect(p.createServer({ name: 'old', offer, region: 'EU-RO-1', image: 'img', minCudaVersion: '12.8' })).rejects.toBeInstanceOf(CapacityError);
+        await expect(p.createServer({ name: 'old', offer, region: 'EU-RO-1', container: { image: 'img', minCudaVersion: '12.8' } })).rejects.toBeInstanceOf(CapacityError);
         expect(pods(fake)).toHaveLength(asked + 1);
-        await p.createServer({ name: 'any', offer: offer.id, image: 'img' });
+        await p.createServer({ name: 'any', offer: offer.id, container: { image: 'img' } });
         expect(pods(fake).pop().dataCenterIds).toBeUndefined();
-        await p.createServer({ name: 'own', offer, image: 'img', providerOptions: { dataCenterIds: ['US-TX-3', 'EU-RO-1'] } });
+        await p.createServer({ name: 'own', offer, container: { image: 'img' }, providerOptions: { dataCenterIds: ['US-TX-3', 'EU-RO-1'] } });
         expect(pods(fake).pop().dataCenterIds).toEqual(['US-TX-3', 'EU-RO-1']);
         expect(pods(fake)).toHaveLength(asked + 3);
         // Refused there, they are asked once: the same request is not sent again for each data center of the offer.
-        await expect(p.createServer({ name: 'own-old', offer, image: 'img', minCudaVersion: '12.8', providerOptions: { dataCenterIds: ['EU-RO-1'] } })).rejects.toBeInstanceOf(CapacityError);
+        await expect(p.createServer({ name: 'own-old', offer, container: { image: 'img', minCudaVersion: '12.8' }, providerOptions: { dataCenterIds: ['EU-RO-1'] } })).rejects.toBeInstanceOf(CapacityError);
         expect(pods(fake).slice(asked + 3).map((b) => b.dataCenterIds)).toEqual([['EU-RO-1']]);
     });
 
@@ -1048,7 +1076,7 @@ describe('RunPod rents an offer in its first data center that can place the pod'
         const { p, fake } = make();
         const offer = await the4090(p);
         const volume = await p.createVolume({ name: 'models', region: 'US-TX-3', sizeGb: 10 });
-        await p.createServer({ name: 'v', offer, image: 'img', mounts: [{ volume }] });
+        await p.createServer({ name: 'v', offer, container: { image: 'img' }, mounts: [{ volume }] });
         expect(pods(fake).map((b) => b.dataCenterIds)).toEqual([['US-TX-3']]);
     });
 });
@@ -1062,14 +1090,14 @@ describe('RunPod reads ports as every provider does', () => {
 
     it('each goes to RunPod as <port>/<protocol>: a bare port is tcp, either case is read, and what is no port is refused before anything is sent', async () => {
         const { p, fake } = make();
-        await p.createServer({ name: 'a', offer: 'NVIDIA RTX A5000', image: 'img', ports: ['8888/HTTP', '8000', ' 22/tcp '] });
+        await p.createServer({ name: 'a', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: ['8888/HTTP', '8000', ' 22/tcp '] } });
         expect(pods(fake).pop().ports).toEqual(['8888/http', '8000/tcp', '22/tcp']);
         for (const [ports, error] of [
             [['80:8080'], { name: 'ProviderError', message: 'runpod: bad port "80:8080": use <port>/<tcp|udp|http>, the port from 1 to 65535' }],
             [['70000/tcp'], { name: 'ProviderError', message: 'runpod: bad port "70000/tcp": use <port>/<tcp|udp|http>, the port from 1 to 65535' }],
-            [['53/UDP'], { name: 'NotSupportedError', message: 'runpod: createServer option "ports" with udp is not supported' }],
+            [['53/UDP'], { name: 'NotSupportedError', message: 'runpod: createServer option "container.ports" with udp is not supported' }],
         ] as const) {
-            await expect(p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: 'img', ports: [...ports] })).rejects.toMatchObject(error);
+            await expect(p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', container: { image: 'img', ports: [...ports] } })).rejects.toMatchObject(error);
         }
         expect(pods(fake)).toHaveLength(1);
     });
@@ -1077,9 +1105,9 @@ describe('RunPod reads ports as every provider does', () => {
     it('a key\'s port 22 is added once, however the caller wrote theirs', async () => {
         const { p, fake } = make();
         const key = await p.addSSHKey(testPublicKey('ports'), 'ports');
-        await p.createServer({ name: 'a', offer: 'NVIDIA RTX A5000', image: 'img', command: ['serve'], ports: ['22'], sshKeyIds: [key.id] });
+        await p.createServer({ name: 'a', offer: 'NVIDIA RTX A5000', container: { image: 'img', command: ['serve'], ports: ['22'] }, sshKeys: [key.id] });
         expect(pods(fake).pop().ports).toEqual(['22/tcp']);
-        await p.createServer({ name: 'b', offer: 'NVIDIA RTX A5000', image: 'img', command: ['serve'], ports: ['8000/tcp'], sshKeyIds: [key.id] });
+        await p.createServer({ name: 'b', offer: 'NVIDIA RTX A5000', container: { image: 'img', command: ['serve'], ports: ['8000/tcp'] }, sshKeys: [key.id] });
         expect(pods(fake).pop().ports).toEqual(['8000/tcp', '22/tcp']);
     });
 });
@@ -1103,27 +1131,31 @@ describe('images by the library\'s names on RunPod: Docker Hub\'s ubuntu and nvi
             ['ubuntu:20.04', { id: 'NVIDIA RTX A5000', count: 1 }, ['nvidia-smi', '-L']],
         ]);
         // An image of the caller's own runs its own command.
-        await p.createServer({ name: 'd', offer: 'NVIDIA RTX A5000', image: 'ubuntu:24.04' });
+        await p.createServer({ name: 'd', offer: 'NVIDIA RTX A5000', container: { image: 'ubuntu:24.04' } });
         expect(pods(fake).pop().cmd).toBeUndefined();
     });
 
     it('`{ os, cuda }` is NVIDIA\'s image of that CUDA, on a host whose driver runs it: placed by that version unless minCudaVersion names another', async () => {
         const { p, fake } = make();
         const image = { os: MACHINE_TYPES.UBUNTU_24, cuda: CUDA_TYPES.CUDA_12_8 };
-        const s = await p.createServer({ name: 'cuda', offer: 'NVIDIA RTX A5000', image });
+        const s = await p.createServer({ name: 'cuda', offer: 'NVIDIA RTX A5000', container: { image } });
         expect(pods(fake).pop()).toMatchObject({ image: 'nvidia/cuda:12.8.2-base-ubuntu24.04', gpu: { id: 'NVIDIA RTX A5000', count: 1, minCudaVersion: '12.8' } });
         expect(fake.state.pods.get(s.id)).toMatchObject({ cudaVersion: '12.8' });
         // The 4090's hosts run 12.4: no pod there for an image that needs 12.8.
         await expect(p.createServer({ name: 'old', offer: 'NVIDIA GeForce RTX 4090', container: { image } })).rejects.toBeInstanceOf(CapacityError);
-        await p.createServer({ name: 'floor', offer: 'NVIDIA RTX A5000', image: { os: 'ubuntu22', cuda: '12.1' }, minCudaVersion: '12.8' });
+        await p.createServer({ name: 'floor', offer: 'NVIDIA RTX A5000', container: { image: { os: 'ubuntu22', cuda: '12.1' }, minCudaVersion: '12.8' } });
         expect(pods(fake).pop()).toMatchObject({ image: 'nvidia/cuda:12.1.1-base-ubuntu22.04', gpu: { minCudaVersion: '12.8' } });
     });
 
-    it('a CPU pod runs it with no GPU to place by', async () => {
+    it('a pod with no NVIDIA GPU has no driver to run it: refused before anything is sent (a CPU pod was made of it once, the version asked for dropped); the image by its own name still runs there', async () => {
         const { p, fake } = make();
-        await p.createServer({ name: 'cpu', offer: 'cpu3c:2', image: { os: 'ubuntu24', cuda: '12.8' } });
+        const refusal = { name: 'NotSupportedError', message: 'runpod: a container that needs CUDA 12.8 on a machine without an NVIDIA GPU is not supported' };
+        await expect(p.createServer({ name: 'cpu', offer: 'cpu3c:2', image: { os: 'ubuntu24', cuda: '12.8' } })).rejects.toMatchObject(refusal);
+        await expect(p.createServer({ name: 'cpu', offer: 'cpu3c:2', container: { image: 'acme/app:1', minCudaVersion: '12.8' } })).rejects.toMatchObject(refusal);
+        await expect(p.createServer({ name: 'amd', offer: 'AMD Instinct MI300X OAM', image: { os: 'ubuntu24', cuda: '12.8' } })).rejects.toMatchObject(refusal);
+        expect(pods(fake)).toEqual([]);
+        await p.createServer({ name: 'cpu', offer: 'cpu3c:2', container: { image: 'nvidia/cuda:12.8.2-base-ubuntu24.04', command: ['sleep', 'infinity'] } });
         expect(pods(fake).pop()).toMatchObject({ image: 'nvidia/cuda:12.8.2-base-ubuntu24.04', cpu: { id: 'cpu3c', vcpuCount: 2 } });
-        expect(pods(fake).pop().gpu).toBeUndefined();
     });
 
     it('a CUDA version NVIDIA has no image of for that Ubuntu is refused before anything is sent', async () => {
@@ -1131,32 +1163,32 @@ describe('images by the library\'s names on RunPod: Docker Hub\'s ubuntu and nvi
         await expect(p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: { os: 'ubuntu24', cuda: '12.4' } })).rejects.toMatchObject({
             name: 'NotSupportedError', message: 'runpod: image "ubuntu24" with cuda "12.4" (NVIDIA publishes no CUDA 12.4 image of Ubuntu 24.04: it has 20.04, 22.04) is not supported',
         });
-        await expect(p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', image: { os: 'ubuntu24', cuda: '12.7' } as never })).rejects.toMatchObject({
+        await expect(p.createServer({ name: 'x', offer: 'NVIDIA RTX A5000', container: { image: { os: 'ubuntu24', cuda: '12.7' } as never } })).rejects.toMatchObject({
             name: 'ProviderError', message: expect.stringMatching(/^runpod: bad image cuda "12\.7": use a CUDA_TYPES member/),
         });
         expect(pods(fake)).toEqual([]);
     });
 
-    it('an endpoint\'s GPU workers go where the driver runs the image\'s CUDA, or the floor it is given; a CPU worker has none to place by', async () => {
+    it('an endpoint\'s GPU workers go where the driver runs the image\'s CUDA, or the floor it is given; a CPU worker has no driver, and is refused', async () => {
         const { p, fake } = make();
         const posts = () => fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/serverless').map((c) => c.body);
         const image = { os: MACHINE_TYPES.UBUNTU_24, cuda: CUDA_TYPES.CUDA_12_8 };
         const byImage = await p.createEndpoint({ name: 'cuda', offer: 'NVIDIA GeForce RTX 4090', container: { image } });
         expect(posts().pop()).toMatchObject({ image: 'nvidia/cuda:12.8.2-base-ubuntu24.04', gpu: { pools: ['ADA_24'], count: 1, minCudaVersion: '12.8' } });
         expect(byImage.raw.gpu).toMatchObject({ minCudaVersion: '12.8' });
-        await p.createEndpoint({ name: 'floor', offer: 'NVIDIA GeForce RTX 4090', container: { image: 'acme/app:1' }, minCudaVersion: '13' });
+        await p.createEndpoint({ name: 'floor', offer: 'NVIDIA GeForce RTX 4090', container: { image: 'acme/app:1', minCudaVersion: '13' } });
         expect(posts().pop().gpu).toEqual({ pools: ['ADA_24'], count: 1, minCudaVersion: '13.0' });
         // The floor given stands over the image's own.
-        await p.createEndpoint({ name: 'both', offer: 'NVIDIA GeForce RTX 4090', container: { image }, minCudaVersion: '12.9' });
+        await p.createEndpoint({ name: 'both', offer: 'NVIDIA GeForce RTX 4090', container: { image, minCudaVersion: '12.9' } });
         expect(posts().pop().gpu).toEqual({ pools: ['ADA_24'], count: 1, minCudaVersion: '12.9' });
         await p.createEndpoint({ name: 'none', offer: 'NVIDIA GeForce RTX 4090', container: { image: 'acme/app:1' } });
         expect(posts().pop().gpu).toEqual({ pools: ['ADA_24'], count: 1 });
-        await p.createEndpoint({ name: 'cpu', offer: 'cpu3c:2', container: { image }, minCudaVersion: '12.8' });
-        expect(posts().pop()).toMatchObject({ image: 'nvidia/cuda:12.8.2-base-ubuntu24.04', cpu: [{ id: 'cpu3c', vcpuCount: 2 }] });
-        expect(posts().pop().gpu).toBeUndefined();
-        // A floor that is no version is refused before the endpoint is made.
         const before = posts().length;
-        await expect(p.createEndpoint({ name: 'bad', offer: 'NVIDIA GeForce RTX 4090', container: { image: 'acme/app:1' }, minCudaVersion: 'twelve' })).rejects.toThrow(/bad CUDA version "twelve"/);
+        await expect(p.createEndpoint({ name: 'cpu', offer: 'cpu3c:2', container: { image } })).rejects.toMatchObject({
+            name: 'NotSupportedError', message: 'runpod: a container that needs CUDA 12.8 on a machine without an NVIDIA GPU is not supported',
+        });
+        // A floor that is no version is refused before the endpoint is made.
+        await expect(p.createEndpoint({ name: 'bad', offer: 'NVIDIA GeForce RTX 4090', container: { image: 'acme/app:1', minCudaVersion: 'twelve' } })).rejects.toThrow(/bad CUDA version "twelve"/);
         expect(posts()).toHaveLength(before);
     });
 
@@ -1187,24 +1219,43 @@ describe('RunPod network volumes and registry logins', () => {
         expect(offer.regions).toEqual(['US-TX-3', 'EU-RO-1']);
         const vol = await p.createVolume({ name: 'models', region: 'EU-RO-1', sizeGb: 10.2 });
         expect(vol).toMatchObject({ region: 'EU-RO-1', sizeGb: 11, status: 'available', mountPath: '/workspace', raw: { type: 'STANDARD' } });
-        const pod = await p.waitUntilRunning((await p.createServer({ name: 'a', offer, image: IMAGE, mounts: [{ volume: vol.id }] })).id, fast);
+        const pod = await p.waitUntilRunning((await p.createServer({ name: 'a', offer, container: { image: IMAGE }, mounts: [{ volume: vol.id }] })).id, fast);
         expect(pod).toMatchObject({ region: 'EU-RO-1', mounts: [{ volumeId: vol.id, path: '/workspace' }] });
         expect(last(podBodies(fake))).toMatchObject({ dataCenterIds: ['EU-RO-1'], mounts: { network: [{ volumeId: vol.id, path: '/workspace' }] } });
-        const custom = await p.createServer({ name: 'b', offer, image: IMAGE, mounts: [{ volume: vol, path: '/models' }] });
+        const custom = await p.createServer({ name: 'b', offer, container: { image: IMAGE }, mounts: [{ volume: vol, path: '/models' }] });
         expect(custom.mounts).toEqual([{ volumeId: vol.id, path: '/models' }]);
     });
 
-    it('refuses before anything is sent: two volumes, a volume and a disk of its own, a relative path, an unknown volume, a region the volume is not in', async () => {
+    it('a pod mounts up to four volumes of its data center, each at a path of its own; a fifth, two at one path, and volumes in two places are refused before anything is sent', async () => {
+        const { fake, p } = make();
+        inBoth(fake);
+        const offer = 'NVIDIA RTX A5000';
+        const vols = await Promise.all(['a', 'b', 'c', 'd', 'e'].map((name) => p.createVolume({ name, region: 'EU-RO-1', sizeGb: 10 })));
+        // The first at its own mountPath; the others where they are asked for. No region: the pod goes where they are.
+        const mounts = vols.slice(0, 4).map((volume, i) => (i ? { volume, path: `/data/${i}` } : { volume }));
+        const s = await p.createServer({ name: 'four', offer, container: { image: IMAGE }, mounts });
+        expect(s).toMatchObject({ region: 'EU-RO-1', mounts: [{ volumeId: vols[0].id, path: '/workspace' }, ...[1, 2, 3].map((i) => ({ volumeId: vols[i].id, path: `/data/${i}` }))] });
+        expect(last(podBodies(fake)).mounts.network).toHaveLength(4);
+        const sent = podBodies(fake).length;
+        await expect(p.createServer({ name: 'five', offer, container: { image: IMAGE }, mounts: [...mounts, { volume: vols[4], path: '/data/4' }] })).rejects.toMatchObject({
+            name: 'NotSupportedError', message: 'runpod: createServer option "mounts" with 5 volumes (a pod mounts 4 at most) is not supported',
+        });
+        // Both at the one place RunPod mounts a volume unless it is told.
+        await expect(p.createServer({ name: 'same', offer, container: { image: IMAGE }, mounts: [{ volume: vols[0] }, { volume: vols[1] }] }))
+            .rejects.toThrow('runpod: two volumes are mounted at /workspace: give each a path of its own');
+        const away = await p.createVolume({ name: 'away', region: 'US-TX-3', sizeGb: 10 });
+        await expect(p.createServer({ name: 'apart', offer, container: { image: IMAGE }, mounts: [{ volume: vols[0] }, { volume: away, path: '/away' }] }))
+            .rejects.toThrow(`runpod: network volume ${away.id} is in US-TX-3: a pod that mounts it is placed there, not in EU-RO-1`);
+        expect(podBodies(fake)).toHaveLength(sent);
+    });
+
+    it('refuses before anything is sent: a volume and a disk of its own, an unknown volume, a region the volume is not in', async () => {
         const { fake, p } = make();
         const [offer] = await p.listOffers({ kind: 'gpu' });
         const vol = await p.createVolume({ name: 'models', region: 'US-TX-3', sizeGb: 10 });
-        const other = await p.createVolume({ name: 'more', region: 'US-TX-3', sizeGb: 10 });
-        const o = { name: 'x', offer, image: IMAGE };
-        await expect(p.createServer({ ...o, mounts: [{ volume: vol }, { volume: other }] })).rejects.toThrow(NotSupportedError);
-        await expect(p.createServer({ ...o, mounts: [{ volume: vol }, { volume: other }] }))
-            .rejects.toThrow(/^runpod: createServer option "mounts" with more than one volume \(a pod mounts one network volume\) is not supported$/);
-        await expect(p.createServer({ ...o, mounts: [{ volume: vol }], volume: { sizeGb: 20, path: '/data' } })).rejects.toThrow(/"mounts" and "volume"/);
-        await expect(p.createServer({ ...o, mounts: [{ volume: vol, path: 'models' }] })).rejects.toThrow(/not absolute/);
+        const o = { name: 'x', offer, container: { image: IMAGE } };
+        await expect(p.createServer({ ...o, mounts: [{ volume: vol }], providerOptions: { mounts: { persistent: { size: 20, path: '/data' } } } }))
+            .rejects.toThrow('runpod: pass mounts or providerOptions.mounts, not both (a pod has network volumes or a disk of its own)');
         await expect(p.createServer({ ...o, mounts: [{ volume: 'vol_missing' }] })).rejects.toThrow(NotFoundError);
         await expect(p.createServer({ ...o, mounts: [{ volume: 'vol_missing' }] })).rejects.toThrow(/^runpod: no network volume vol_missing$/);
         await expect(p.createServer({ ...o, region: 'EU-RO-1', mounts: [{ volume: vol.id }] })).rejects.toThrow(/is in US-TX-3/);
@@ -1213,8 +1264,8 @@ describe('RunPod network volumes and registry logins', () => {
 
     it('a volume is 10-4096 GB (rounded up to whole GB), in a data center RunPod knows; providerOptions pick its tier', async () => {
         const { fake, p } = make();
-        await expect(p.createVolume({ name: 'v', region: 'US-TX-3', sizeGb: 9 })).rejects.toThrow(/10-4096 GB, not 9/);
-        await expect(p.createVolume({ name: 'v', region: 'US-TX-3', sizeGb: 4097 })).rejects.toThrow(/10-4096 GB/);
+        await expect(p.createVolume({ name: 'v', region: 'US-TX-3', sizeGb: 9 })).rejects.toThrow('runpod: a shared volume is 10-4096 GB (sizeGb), not 9');
+        await expect(p.createVolume({ name: 'v', region: 'US-TX-3', sizeGb: 4097 })).rejects.toThrow('runpod: a shared volume is 10-4096 GB (sizeGb), not 4097');
         // The bounds themselves are sizes RunPod takes.
         expect((await p.createVolume({ name: 'v', region: 'US-TX-3', sizeGb: 4096 })).sizeGb).toBe(4096);
         // @ts-expect-error XX-NOWHERE-1 is no data center of RunPod's
@@ -1231,15 +1282,15 @@ describe('RunPod network volumes and registry logins', () => {
         const { fake, p } = make();
         const [offer] = await p.listOffers();
         const auth = { username: 'puller', password: 'ghp_one' };
-        const a = await p.createServer({ name: 'a', offer, image: 'ghcr.io/acme/worker:1', registryAuth: auth });
-        const b = await p.createServer({ name: 'b', offer, image: 'ghcr.io/acme/worker:2', registryAuth: auth });
+        const a = await p.createServer({ name: 'a', offer, container: { image: 'ghcr.io/acme/worker:1', registryAuth: auth } });
+        const b = await p.createServer({ name: 'b', offer, container: { image: 'ghcr.io/acme/worker:2', registryAuth: auth } });
         const stored = [...fake.state.registries.values()];
         expect(stored).toHaveLength(1);
         expect(stored[0]).toMatchObject({ username: 'puller', password: 'ghp_one' });
         expect(stored[0].name).toMatch(/^asap-vps:puller@ghcr\.io:[0-9a-f]{16}$/);
         expect(podBodies(fake).map((x) => x.registry)).toEqual([stored[0].id, stored[0].id]);
         expect([a.raw.registry, b.raw.registry]).toEqual([stored[0].id, stored[0].id]);
-        await p.createServer({ name: 'c', offer, image: 'ghcr.io/acme/worker:2', registryAuth: { ...auth, password: 'ghp_two' } });
+        await p.createServer({ name: 'c', offer, container: { image: 'ghcr.io/acme/worker:2', registryAuth: { ...auth, password: 'ghp_two' } } });
         expect(fake.state.registries.size).toBe(2);
         expect([...fake.state.registries.values()].map((r) => r.name).join()).not.toMatch(/ghp_/);
     });
@@ -1248,9 +1299,9 @@ describe('RunPod network volumes and registry logins', () => {
         const { fake, p } = make();
         const [offer] = await p.listOffers();
         const login = { image: 'ghcr.io/acme/worker:1', registryAuth: { username: 'puller', password: 'ghp_one' } };
-        await expect(p.createServer({ name: 'a', offer, ...login, minCudaVersion: 'twelve' })).rejects.toThrow(/bad CUDA version/);
-        await expect(p.createServer({ name: 'a', offer, ...login, sshKeyIds: ['no-such-key'] })).rejects.toBeInstanceOf(ProviderError);
-        await expect(p.createServer({ name: 'a', offer, ...login, sshKeyIds: ['k'], env: { PUBLIC_KEY: 'ssh-ed25519 AAAA mine' } })).rejects.toThrow(/sshKeyIds or env.PUBLIC_KEY/);
+        await expect(p.createServer({ name: 'a', offer, container: { ...login, minCudaVersion: 'twelve' } })).rejects.toThrow(/bad CUDA version/);
+        await expect(p.createServer({ name: 'a', offer, container: { ...login, command: ['serve'] }, sshKeys: ['no-such-key'] })).rejects.toBeInstanceOf(NotFoundError);
+        await expect(p.createServer({ name: 'a', offer, container: { ...login, command: ['serve'], env: { PUBLIC_KEY: 'ssh-ed25519 AAAA mine' } }, sshKeys: ['k'] })).rejects.toThrow(/sshKeys or container.env.PUBLIC_KEY/);
         // A region RunPod has no data center for is refused before the catalog is read, and so before any login is stored.
         const asked = fake.calls.length;
         // @ts-expect-error RunPod has no Toronto
@@ -1275,14 +1326,14 @@ describe('RunPod network volumes and registry logins', () => {
         }) as typeof fetch;
         const p = new RunPod({ apiKey: 'rp-test', fetchImpl, sleep: noSleep });
         const [offer] = await p.listOffers();
-        const s = await p.createServer({ name: 'a', offer, image: 'ghcr.io/acme/worker:1', registryAuth: { username: 'u', password: 'p' } });
+        const s = await p.createServer({ name: 'a', offer, container: { image: 'ghcr.io/acme/worker:1', registryAuth: { username: 'u', password: 'p' } } });
         expect(s.raw.registry).toBe('reg_other');
         expect(fake.state.registries.size).toBe(1);
         // A refusal that is not that race (an invalid login) is thrown.
-        await expect(p.createServer({ name: 'b', offer, image: 'ghcr.io/acme/worker:1', registryAuth: { username: 'u', password: '' } })).rejects.toThrow(/username and a password/);
+        await expect(p.createServer({ name: 'b', offer, container: { image: 'ghcr.io/acme/worker:1', registryAuth: { username: 'u', password: '' } } })).rejects.toThrow(/username and a password/);
         const bad = new RunPod({ apiKey: 'rp-test', fetchImpl: (async (url: string, init?: RequestInit) => (init?.method === 'POST' && String(url).endsWith('/v2/registries')
             ? new Response(JSON.stringify({ title: 'Error', status: 400, detail: 'registry name taken by nobody' }), { status: 400 }) : fake.fetchImpl(url, init))) as typeof fetch, sleep: noSleep });
-        await expect(bad.createServer({ name: 'c', offer, image: 'ghcr.io/acme/worker:1', registryAuth: { username: 'v', password: 'w' } })).rejects.toThrow(/taken by nobody/);
+        await expect(bad.createServer({ name: 'c', offer, container: { image: 'ghcr.io/acme/worker:1', registryAuth: { username: 'v', password: 'w' } } })).rejects.toThrow(/taken by nobody/);
     });
 
     it('a 409 to storing a login is that race too; a server error is thrown, and the login it stored serves the next create', async () => {
@@ -1297,7 +1348,7 @@ describe('RunPod network volumes and registry logins', () => {
         }) as typeof fetch;
         const p = new RunPod({ apiKey: 'rp-test', fetchImpl, sleep: noSleep });
         const [offer] = await p.listOffers();
-        const create = (name: string, username: string) => p.createServer({ name, offer, image: 'ghcr.io/acme/worker:1', registryAuth: { username, password: 'p' } });
+        const create = (name: string, username: string) => p.createServer({ name, offer, container: { image: 'ghcr.io/acme/worker:1', registryAuth: { username, password: 'p' } } });
         expect((await create('a', 'u')).raw.registry).toBe('reg_409');
         status = 500;
         const e = await create('b', 'v').catch((x) => x);
@@ -1310,7 +1361,7 @@ describe('RunPod network volumes and registry logins', () => {
     it('registryAuth or providerOptions.registry, not both', async () => {
         const { fake, p } = make();
         const [offer] = await p.listOffers();
-        await expect(p.createServer({ name: 'a', offer, image: IMAGE, registryAuth: { username: 'u', password: 'p' }, providerOptions: { registry: 'reg_1' } }))
+        await expect(p.createServer({ name: 'a', offer, container: { image: IMAGE, registryAuth: { username: 'u', password: 'p' } }, providerOptions: { registry: 'reg_1' } }))
             .rejects.toThrow(/not both/);
         expect(podBodies(fake)).toEqual([]);
     });
@@ -1338,7 +1389,7 @@ describe('RunPod CPU pods (machines without GPUs)', () => {
     it('rents a CPU pod as `cpu: {id, vcpuCount}` on the secure cloud, whatever cloud GPUs are rented on; it lists as a CPU server', async () => {
         const { fake, p } = make('COMMUNITY');
         const offer = (await p.listOffers({ kind: 'cpu' })).find((o) => o.id === 'cpu5g:8')!;
-        const s = await p.createServer({ name: 'cpu', offer, image: 'busybox:1.36' });
+        const s = await p.createServer({ name: 'cpu', offer, container: { image: 'busybox:1.36' } });
         expect(last(fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/pods'))?.body).toMatchObject({ cpu: { id: 'cpu5g', vcpuCount: 8 }, cloud: 'SECURE', dataCenterIds: ['EU-RO-1'] });
         expect(last(fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/pods'))?.body.gpu).toBeUndefined();
         const running = await p.waitUntilRunning(s.id, fast);
@@ -1348,16 +1399,13 @@ describe('RunPod CPU pods (machines without GPUs)', () => {
         expect((await p.listServers({ kind: 'gpu' })).map((x) => x.id)).not.toContain(s.id);
     });
 
-    it('a CPU pod mounts a network volume, but takes no GPUs and no disk of its own', async () => {
-        const { fake, p } = make();
+    it('a CPU pod mounts a network volume, and is logged in to, like any other', async () => {
+        const { p } = make();
         const offer = (await p.listOffers({ kind: 'cpu' })).find((o) => o.id === 'cpu3c:2')!;
         const vol = await p.createVolume({ name: 'models', region: 'US-TX-3', sizeGb: 10 });
-        const s = await p.createServer({ name: 'cpu', offer, image: 'busybox:1.36', mounts: [{ volume: vol, path: '/models' }] });
-        expect(s.mounts).toEqual([{ volumeId: vol.id, path: '/models' }]);
-        const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/pods').length;
-        await expect(p.createServer({ name: 'x', offer: 'cpu3c:2', gpuCount: 1, image: 'busybox:1.36' })).rejects.toThrow(/a CPU pod has no GPUs/);
-        await expect(p.createServer({ name: 'x', offer: 'cpu3c:2', image: 'busybox:1.36', volume: { sizeGb: 10, path: '/data' } })).rejects.toThrow(/no disk of its own/);
-        expect(fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/pods')).toHaveLength(before);
+        const key = await p.addSSHKey(testPublicKey('cpu'), 'cpu');
+        const s = await p.waitUntilRunning(await p.createServer({ name: 'cpu', offer, sshKeys: [key], mounts: [{ volume: vol, path: '/models' }] }), fast);
+        expect(s).toMatchObject({ offerId: 'cpu3c:2', mounts: [{ volumeId: vol.id, path: '/models' }], ssh: { username: 'root' } });
     });
 });
 
@@ -1453,13 +1501,20 @@ describe('RunPod serverless: load-balancing endpoints (plain HTTP workers, no Ru
     it('a GPU offer pins the worker to that GPU type: its pool, the pool\'s other types left out', async () => {
         const { fake, p } = make();
         const [a5000] = await p.listEndpointOffers({ gpus: ['RTX A5000'] });
-        await p.createEndpoint({ name: 'gpu', container: WHOAMI, offer: a5000, port: 8000, minWorkers: 1, maxWorkers: 2 });
+        const e = await p.createEndpoint({ name: 'gpu', container: WHOAMI, offer: a5000, port: 8000, minWorkers: 1, maxWorkers: 2 });
         const body = posts(fake).pop();
         expect(body.gpu).toEqual({ pools: ['AMPERE_24'], excludedTypes: ['NVIDIA L4', 'NVIDIA RTX 3090'], count: 1 });
-        expect(body).toMatchObject({ workers: { min: 1, max: 2 }, env: { PORT: '8000', PORT_HEALTH: '8000' }, ports: ['8000/http'] });
+        // RunPod's record of it says only the pool: the type is kept in its environment, and read back from there.
+        expect(body).toMatchObject({ workers: { min: 1, max: 2 }, env: { PORT: '8000', PORT_HEALTH: '8000', ASAP_VPS_OFFER: 'NVIDIA RTX A5000' }, ports: ['8000/http'] });
+        expect([e.offerId, (await p.getEndpoint(e))?.offerId, (await p.listEndpoints()).map((x) => x.offerId)]).toEqual([a5000.id, a5000.id, [a5000.id]]);
         // No offer: the cheapest in stock.
         await p.createEndpoint({ name: 'cheapest', container: WHOAMI });
         expect(posts(fake).pop().cpu).toEqual([{ id: 'cpu3c', vcpuCount: 2 }]);
+        // Where the container needs CUDA, the cheapest with a GPU: the CPU worker, cheaper, has no driver (it was picked once).
+        const cuda = await p.createEndpoint({ name: 'cheapest-cuda', container: { image: { os: 'ubuntu24', cuda: '12.8' } } });
+        expect(cuda.offerId).toBe('NVIDIA RTX A4000');
+        expect(posts(fake).pop()).toMatchObject({ image: 'nvidia/cuda:12.8.2-base-ubuntu24.04', gpu: { pools: ['AMPERE_16'], count: 1, minCudaVersion: '12.8' } });
+        expect(posts(fake).pop().cpu).toBeUndefined();
     });
 
     it('a private image\'s login is stored once and named by the endpoint', async () => {
@@ -1486,20 +1541,21 @@ describe('RunPod serverless: load-balancing endpoints (plain HTTP workers, no Ru
             [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', port: 70000 }, /bad port/],
             [{ name: 'x', container: WHOAMI, offer: 'NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb' }, /in no serverless pool/],
             [{ name: 'x', container: WHOAMI, offer: 'NVIDIA H200' }, /no GPU type "NVIDIA H200"/],
-            [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', port: 0 }, /^runpod: bad port 0$/],
-            [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', port: 80.5 }, /^runpod: bad port 80\.5$/],
-            [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', port: 65536 }, /^runpod: bad port 65536$/],
+            [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', port: 0 }, /^runpod: bad port 0: a number from 1 to 65535$/],
+            [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', port: 80.5 }, /^runpod: bad port 80\.5: /],
+            [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', port: 65536 }, /^runpod: bad port 65536: /],
             [{ name: 'x', container: { ...WHOAMI, env: { PORT_HEALTH: '9000' } }, offer: 'cpu3c:2' }, /^runpod: env\.PORT_HEALTH is the endpoint's port: pass port \(9000\), not env\.PORT_HEALTH$/],
-            [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', minWorkers: -1 }, /^runpod: workers: 0 <= minWorkers <= maxWorkers, maxWorkers >= 1 \(not -1 and 1\)$/],
-            [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', minWorkers: 0.5 }, /^runpod: workers: 0 <= minWorkers <= maxWorkers, maxWorkers >= 1 \(not 0\.5 and 1\)$/],
+            [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', minWorkers: -1 }, /^runpod: workers: 0 <= minWorkers <= maxWorkers, maxWorkers >= 1, not -1 and 1$/],
+            [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', minWorkers: 0.5 }, /^runpod: workers: 0 <= minWorkers <= maxWorkers, maxWorkers >= 1, not 0\.5 and 1$/],
             [{ name: 'x', container: WHOAMI, offer: 'cpu3c:2', idleTimeoutSeconds: 3601 }, /^runpod: idleTimeoutSeconds is 1-3600, not 3601$/],
             [{ name: 'x', container: WHOAMI, offer: 'cpu3c:6' }, /^runpod: a serverless CPU worker has a power-of-two vCPU count from 2, not 6$/],
             [{ name: 'x', container: { ...WHOAMI, registryAuth: { username: 'u', password: 'p' } }, offer: 'cpu3c:2', providerOptions: { registry: 'reg_1' } },
-                /^runpod: pass registryAuth or providerOptions\.registry, not both$/],
+                /^runpod: pass container\.registryAuth or providerOptions\.registry, not both$/],
         ];
         for (const [o, why] of refused) await expect(p.createEndpoint(o)).rejects.toThrow(why);
         expect(fake.state.registries.size).toBe(0);
-        const theirs = { ...(await p.listEndpointOffers())[0], provider: 'vast' };
+        const theirs = { ...(await p.listEndpointOffers())[0], provider: 'vast' as const };
+        // @ts-expect-error another provider's offer
         await expect(p.createEndpoint({ name: 'x', container: WHOAMI, offer: theirs })).rejects.toThrow(/vast's, not runpod's/);
         expect(posts(fake)).toEqual([]);
     });
@@ -1523,6 +1579,7 @@ describe('RunPod serverless: load-balancing endpoints (plain HTTP workers, no Ru
         // An id that would put another host in the URL is refused before anything is sent.
         await expect(p.requestEndpoint('evil.example.com?', '/api')).rejects.toThrow(/^runpod: bad endpoint id "evil\.example\.com\?"$/);
         expect(fake.calls.some((c) => c.host === 'evil.example.com')).toBe(false);
+        // @ts-expect-error another provider's endpoint
         await expect(p.requestEndpoint({ ...e, provider: 'scaleway' }, '/api')).rejects.toThrow(/scaleway's, not runpod's/);
     });
 

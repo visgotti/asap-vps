@@ -7,12 +7,12 @@
 // dates, sizes, error text). Pure functions of the raw records, typed by
 // ScalewayTypes; the API client (api.ts) builds on them, never the other way.
 
-import type { EnumTranslations } from '../../Core/BaseProvider';
-import { asCountry, errorText, gpuName, gpuVendor, located, regionTable, sshKeyFingerprint } from '../../Core/utils';
+import type { EnumsOf } from '../../Core/BaseProvider';
+import { asCountry, errorText, gpuName, gpuVendor, located, regionTable, sshKeyFingerprint, VolumeMountSource } from '../../Core/utils';
 import { MACHINE_TYPES } from '../../constants';
 import type { COUNTRY_TYPES } from '../../constants';
 import type {
-    Billing, Endpoint, EndpointStatus, GpuVendor, ImageStatus, InitializedSSHKeyData, Offer, RefusableOption, Server, ServerImage, ServerStatus, Volume, VolumeStatus,
+    Billing, Endpoint, EndpointStatus, GpuVendor, ImageStatus, Offer, Server, ServerImage, ServerMount, ServerStatus, SSHKey, Volume, VolumeStatus,
 } from '../../types';
 import { SCALEWAY_PLACES } from './places';
 import { SCALEWAY_REGIONS, SCALEWAY_ZONES } from './types';
@@ -20,29 +20,65 @@ import type { ScalewayRegionName } from './types';
 import type {
     ScalewayBlockVolume, ScalewayBlockVolumeStatus, ScalewayContainer, ScalewayContainerSize, ScalewayContainerStatus, ScalewayErrorBody, ScalewayFileSystem,
     ScalewayFileSystemStatus, ScalewayImage, ScalewayImageState, ScalewayOfferRaw, ScalewayRegion, ScalewayServer, ScalewayServerState, ScalewayServerType,
-    ScalewaySSHKey, ScalewayVolumeSummary, ScalewayZone,
+    ScalewaySSHKey, ScalewayTypes, ScalewayVolumeSummary, ScalewayZone,
 } from './types';
 
-export const SCALEWAY_ID = 'scaleway';
+export const SCALEWAY_ID = 'scaleway' as const;
 
 /**
- * The createServer options Scaleway cannot honor: a container's (env,
- * command, ports, a registry login, a disk of its own). Left out of its
- * CreateServerOptions, refused at run time.
+ * The tag a server carries for each volume of the account's it holds:
+ * `<mark><uuid>`, and `=<path>` where the library mounts it, marked by the
+ * volume's kind. Such a volume is the caller's: kept when the server is
+ * deleted, and left out of its images. Every other Block Storage volume of the
+ * server is its own and goes with it.
  */
-export const SCALEWAY_REFUSED = ['env', 'command', 'ports', 'registryAuth', 'volume'] as const satisfies readonly RefusableOption[];
+export const BLOCK_TAG = 'asap-vps-volume:';
+export const FILE_TAG = 'asap-vps-fs:';
+const MOUNT_TAGS = [BLOCK_TAG, FILE_TAG];
 
-/**
- * The tag a server carries for each volume it was created with from
- * CreateServerOptions.mounts (`asap-vps-volume:<uuid>`): the caller's, kept
- * when the server is deleted, and left out of its images; every other Block
- * Storage volume of the server is its own and goes with it.
- */
-export const MOUNT_TAG = 'asap-vps-volume:';
+export function mountTag(mark: typeof BLOCK_TAG | typeof FILE_TAG, id: string, path?: string): string {
+    return `${mark}${id}${path ? `=${path}` : ''}`;
+}
 
-/** The volumes a server mounts from CreateServerOptions.mounts, by id: what its MOUNT_TAG tags name. */
+/** The volumes `mark`'s tags name, each with its path where the library mounts it. */
+function tagged(tags: readonly string[] | undefined, mark: string): Array<{ id: string, path?: string }> {
+    return (tags ?? []).filter((t) => t.startsWith(mark)).map((t) => {
+        const [id, ...path] = t.slice(mark.length).split('=');
+        return { id, ...(path.length ? { path: path.join('=') } : {}) };
+    });
+}
+
+/** The Block Storage volumes a server holds that are the caller's, by id. */
 export function mountedVolumeIds(s: Pick<ScalewayServer, 'tags'>): string[] {
-    return (s.tags ?? []).filter((t) => t.startsWith(MOUNT_TAG)).map((t) => t.slice(MOUNT_TAG.length));
+    return tagged(s.tags, BLOCK_TAG).map((v) => v.id);
+}
+
+/** The volumes of the account's a server holds, by the ids its volumes have (toVolume, toFileSystemVolume). */
+function mountsOf(s: Pick<ScalewayServer, 'tags' | 'zone'>): ServerMount[] {
+    const mounts = (mark: string, place: string) => tagged(s.tags, mark).map(({ id, ...at }) => ({ volumeId: `${place}/${id}`, ...at }));
+    return [...mounts(BLOCK_TAG, s.zone), ...mounts(FILE_TAG, regionOfZone(s.zone))];
+}
+
+/** The tag of a volume createVolume made: one the library may format, where there is nothing on it yet. */
+export const VOLUME_TAG = 'asap-vps';
+
+/**
+ * A Block Storage volume as a server mounts it: the disk its id names (the
+ * `scsi-0SCW_sbs_volume-<uuid>` link, as Scaleway's own CSI driver finds it,
+ * or `scsi-0SCW_b_ssd_volume-<uuid>` on an older image).
+ */
+export function blockMount(v: Pick<ScalewayBlockVolume, 'id' | 'tags'>, path: string): VolumeMountSource {
+    return { source: `/dev/disk/by-id/scsi-0SCW_*-${v.id}`, path, type: 'auto', options: 'defaults,nofail', format: v.tags.includes(VOLUME_TAG) };
+}
+
+/** A filesystem as a server mounts it, once it is attached: by its id. */
+export function fileSystemMount(f: Pick<ScalewayFileSystem, 'id'>, path: string): VolumeMountSource {
+    return { source: f.id, path, type: 'virtiofs', options: 'defaults,nofail' };
+}
+
+/** Where a server sees a volume unless its mount says otherwise: /mnt/<name>, what a path or /etc/fstab would not take as a dash. */
+function mountPathOf(name: string): string {
+    return `/mnt/${name.replace(/[^\w.-]+/g, '-')}`;
 }
 
 export const VOLUME_STATUS: Readonly<Record<ScalewayBlockVolumeStatus, VolumeStatus>> = {
@@ -119,13 +155,14 @@ export const SCALEWAY_CPU_IMAGE = 'ubuntu_noble';
 /**
  * The library's enums by Scaleway's names. The regions are its places' (SCALEWAY_PLACES): a city is its region
  * (FRANCE_PARIS: fr-par), which stands for its first zone where a call makes something in a zone (zoneOf), and a
- * zone its own (FRANCE_PARIS_2: fr-par-2). Each Ubuntu is its Marketplace label, and with `cuda` its GPU OS image's
- * (the NVIDIA driver and Docker with NVIDIA's runtime; none of Ubuntu 20.04). A plain label boots only types without
- * GPUs and a GPU OS one only GPU types (Marketplace: compatible_commercial_types).
+ * zone its own (FRANCE_PARIS_2: fr-par-2). Each Ubuntu is its Marketplace label, and on a GPU type its GPU OS image's
+ * (the NVIDIA driver and Docker with NVIDIA's runtime; none of Ubuntu 20.04 or 26.04, 2026-12-30). A plain label boots
+ * only types without GPUs and a GPU OS one only GPU types (Marketplace: compatible_commercial_types).
  */
 export const SCALEWAY_ENUMS = Object.freeze({
     regions: regionTable(SCALEWAY_PLACES, (p) => p.name),
     machines: {
+        [MACHINE_TYPES.UBUNTU_26]: 'ubuntu_resolute',
         [MACHINE_TYPES.UBUNTU_24]: SCALEWAY_CPU_IMAGE,
         [MACHINE_TYPES.UBUNTU_22]: 'ubuntu_jammy',
         [MACHINE_TYPES.UBUNTU_20]: 'ubuntu_focal',
@@ -134,7 +171,7 @@ export const SCALEWAY_ENUMS = Object.freeze({
         [MACHINE_TYPES.UBUNTU_24]: SCALEWAY_GPU_IMAGE,
         [MACHINE_TYPES.UBUNTU_22]: 'ubuntu_jammy_gpu_os_12',
     },
-} as const satisfies EnumTranslations);
+} as const satisfies EnumsOf<ScalewayTypes>);
 
 // ── records ──────────────────────────────────────────────────────────────
 
@@ -156,7 +193,7 @@ export function gpuOf(t?: ScalewayServerType): { count: number, name: string, ve
 }
 
 /** A type as an offer: priced in USD at `eurToUsd`, its regions the zones with stock now. */
-export function toOffer(name: string, raw: ScalewayOfferRaw, regions: ScalewayZone[], eurToUsd: number): Offer<ScalewayOfferRaw, ScalewayRegionName> {
+export function toOffer(name: string, raw: ScalewayOfferRaw, regions: ScalewayZone[], eurToUsd: number): Offer<ScalewayTypes> {
     const t = raw.serverType;
     const g = gpuOf(t);
     const local = t.volumes_constraint.max_size / GB;
@@ -179,9 +216,10 @@ export function toOffer(name: string, raw: ScalewayOfferRaw, regions: ScalewayZo
 }
 
 /** A server, with its type's record when the catalog has it (its GPUs, price and billing). */
-export function toServer(s: ScalewayServer, type: ScalewayServerType | undefined, eurToUsd: number): Server<ScalewayServer, ScalewayRegionName> {
+export function toServer(s: ScalewayServer, type: ScalewayServerType | undefined, eurToUsd: number): Server<ScalewayTypes> {
     const { ip, ipv6, privateIp } = serverAddresses(s);
     const g = gpuOf(type);
+    const mounts = mountsOf(s);
     return {
         provider: SCALEWAY_ID,
         id: zonedId(s.zone, s.id),
@@ -202,16 +240,15 @@ export function toServer(s: ScalewayServer, type: ScalewayServerType | undefined
         // apart), but also by any later edit to the record (a tag), so it can fall late and the estimate undercount. None while nothing bills.
         billingStartedAt: BILLED.includes(s.state) ? epochMs(s.modification_date) : undefined,
         billing: billingOf(s.commercial_type, type),
-        // The volumes it was created with from `mounts`: Block Storage attached as disks (no path), File Storage mounted at a path.
-        ...(mountedVolumeIds(s).length || fileSystemMounts(s).length
-            ? { mounts: [...mountedVolumeIds(s).map((id) => ({ volumeId: zonedId(s.zone, id) })), ...fileSystemMounts(s)] } : {}),
+        ...(mounts.length ? { mounts } : {}),
+        tags: (s.tags ?? []).filter((t) => !MOUNT_TAGS.some((mark) => t.startsWith(mark))),
         createdAt: epochMs(s.creation_date),
         raw: s,
     };
 }
 
 /** A Block Storage volume as a volume, named by its zone (`fr-par-2/<uuid>`): its servers are those it is attached to. */
-export function toVolume(v: ScalewayBlockVolume): Volume<ScalewayBlockVolume, ScalewayRegionName> {
+export function toVolume(v: ScalewayBlockVolume): Volume<ScalewayTypes, ScalewayBlockVolume> {
     const servers = (v.references ?? []).filter((r) => r.product_resource_type === 'instance_server' && (r.status === 'attached' || r.status === 'attaching'));
     return {
         provider: SCALEWAY_ID,
@@ -223,12 +260,13 @@ export function toVolume(v: ScalewayBlockVolume): Volume<ScalewayBlockVolume, Sc
         providerStatus: v.status,
         shared: false,
         serverIds: servers.map((r) => zonedId(v.zone, r.product_resource_id)),
+        mountPath: mountPathOf(v.name),
         createdAt: epochMs(v.created_at),
         raw: v,
     };
 }
 
-export function toImage(i: ScalewayImage): ServerImage<ScalewayImage, ScalewayRegionName> {
+export function toImage(i: ScalewayImage): ServerImage<ScalewayTypes> {
     const bytes = imageVolumes(i).reduce((sum, v) => sum + v.size, 0);
     return {
         provider: SCALEWAY_ID,
@@ -245,14 +283,14 @@ export function toImage(i: ScalewayImage): ServerImage<ScalewayImage, ScalewayRe
 }
 
 /** A key as asap-vps reports it: Scaleway's id (a UUID), and the SHA256 fingerprint. */
-export function toSSHKey(k: ScalewaySSHKey): InitializedSSHKeyData {
+export function toSSHKey(k: ScalewaySSHKey): SSHKey<ScalewayTypes> {
     let fingerprint = k.fingerprint;
     try {
         fingerprint = sshKeyFingerprint(k.public_key);
     } catch {
         // Keep Scaleway's own fingerprint for a key this parser does not read.
     }
-    return { id: k.id, name: k.name, publicKey: k.public_key.trim(), fingerprint };
+    return { provider: SCALEWAY_ID, id: k.id, name: k.name, publicKey: k.public_key.trim(), fingerprint };
 }
 
 // ── the wire format ──────────────────────────────────────────────────────
@@ -364,7 +402,7 @@ export function parseContainerSizeId(id: string): ScalewayContainerSize | null {
 }
 
 /** A container size as an endpoint offer: no GPU, billed per second while an instance runs, in every region. */
-export function toContainerOffer(s: ScalewayContainerSize, eurToUsd: number): Offer<ScalewayContainerSize, ScalewayRegionName> {
+export function toContainerOffer(s: ScalewayContainerSize, eurToUsd: number): Offer<ScalewayTypes, ScalewayContainerSize> {
     const eurPerHour = ((s.mvcpu / 1000) * CONTAINER_PRICE.vcpuSecond + (s.memoryBytes / 1e9) * CONTAINER_PRICE.gbSecond) * 3600;
     return {
         provider: SCALEWAY_ID, id: containerSizeId(s), gpu: '', vendor: null, gpuCount: 0, vramGb: 0, pricePerHour: eurPerHour * eurToUsd,
@@ -400,7 +438,7 @@ export function parseRegionalId(ref: string): { region?: ScalewayRegion, id: str
 }
 
 /** A serverless container as an endpoint, named `fr-par/<uuid>`. Scaleway stops an idle instance after 15 min. */
-export function toEndpoint(c: ScalewayContainer): Endpoint<ScalewayContainer, ScalewayRegionName> {
+export function toEndpoint(c: ScalewayContainer): Endpoint<ScalewayTypes> {
     return {
         provider: SCALEWAY_ID,
         id: `${c.region}/${c.id}`,
@@ -426,27 +464,12 @@ export function toEndpoint(c: ScalewayContainer): Endpoint<ScalewayContainer, Sc
 /** Where File Storage is (the API's region enum, 2026-10-06). */
 export const FILE_REGIONS: readonly ScalewayRegion[] = Object.freeze(['fr-par'] as const);
 
-/** The tag an Instance carries for each filesystem it mounts from `mounts`: `asap-vps-fs:<uuid>=<path>`. */
-export const FS_TAG = 'asap-vps-fs:';
-
-export function fileSystemTag(id: string, path: string): string {
-    return `${FS_TAG}${id}=${path}`;
-}
-
-/** The filesystems an Instance's tags say it mounts, by regional id, with their paths. */
-export function fileSystemMounts(s: Pick<ScalewayServer, 'tags' | 'zone'>): Array<{ volumeId: string, path: string }> {
-    return (s.tags ?? []).flatMap((t) => {
-        const m = /^asap-vps-fs:([0-9a-f-]{36})=(\/.*)$/.exec(t);
-        return m ? [{ volumeId: `${regionOfZone(s.zone)}/${m[1]}`, path: m[2] }] : [];
-    });
-}
-
 export const FILE_SYSTEM_STATUS: Readonly<Record<ScalewayFileSystemStatus, VolumeStatus>> = Object.freeze({
     unknown_status: 'unknown', creating: 'pending', updating: 'pending', available: 'available', error: 'error',
 });
 
-/** A filesystem as a volume, named `fr-par/<uuid>`: shared, mounted at a path (default /mnt/<name>); 'attached' while an Instance has it. */
-export function toFileSystemVolume(f: ScalewayFileSystem): Volume<ScalewayFileSystem, ScalewayRegionName> {
+/** A filesystem as a volume, named `fr-par/<uuid>`; 'attached' while an Instance has it. */
+export function toFileSystemVolume(f: ScalewayFileSystem): Volume<ScalewayTypes, ScalewayFileSystem> {
     const status = FILE_SYSTEM_STATUS[f.status] ?? 'unknown';
     return {
         provider: SCALEWAY_ID,
@@ -457,31 +480,10 @@ export function toFileSystemVolume(f: ScalewayFileSystem): Volume<ScalewayFileSy
         sizeGb: f.size / GB,
         status: status === 'available' && f.number_of_attachments > 0 ? 'attached' : status,
         providerStatus: f.status,
-        mountPath: `/mnt/${f.name}`,
+        mountPath: mountPathOf(f.name),
         createdAt: epochMs(f.created_at),
         raw: f,
     };
-}
-
-/**
- * The script (cloud-init user data, bash) that mounts an Instance's
- * filesystems with virtiofs at their paths, at once and at every boot (an
- * /etc/fstab line each); undefined when there is nothing to mount.
- */
-export function fileSystemMountScript(mounts: ReadonlyArray<{ id: string, path: string }>): string | undefined {
-    if (!mounts.length) return undefined;
-    const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-    return [
-        '#!/bin/bash',
-        '# asap-vps: mounts the Instance\'s filesystems (CreateServerOptions.mounts) with virtiofs, now and at every boot.',
-        'mount_fs() {',
-        '  mkdir -p "$2"',
-        '  grep -qs " $2 virtiofs " /etc/fstab || echo "$1 $2 virtiofs defaults,nofail 0 0" >> /etc/fstab',
-        '  for i in $(seq 1 30); do findmnt -n "$2" >/dev/null && break; mount "$2" && break; sleep 2; done',
-        '}',
-        ...mounts.map((m) => `mount_fs ${q(m.id)} ${q(m.path)}`),
-        '',
-    ].join('\n');
 }
 
 // ── image copies (across zones, through Object Storage) ─────────────────
@@ -502,6 +504,6 @@ export function isCopyOf(image: ScalewayImage, sourceId: string): boolean {
 }
 
 /** An image with every region createServer boots it in: its zone, and those of its copies among `images`. */
-export function toImageWithCopies(image: ScalewayImage, images: ScalewayImage[]): ServerImage<ScalewayImage, ScalewayRegionName> {
+export function toImageWithCopies(image: ScalewayImage, images: ScalewayImage[]): ServerImage<ScalewayTypes> {
     return { ...toImage(image), regions: [image.zone, ...images.filter((i) => isCopyOf(i, image.id)).map((i) => i.zone)] };
 }

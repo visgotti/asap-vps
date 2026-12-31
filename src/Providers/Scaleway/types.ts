@@ -17,10 +17,10 @@
 // Sizes are bytes. A GPU's memory and an Instance's RAM are binary (24 GiB:
 // 25769803776), volume sizes decimal (a 10 GB volume: 10000000000).
 
-import type { COUNTRY_TYPES } from '../../constants';
-import type { MountPath, ProviderParams, VolumeSize } from '../../types';
+import type { COUNTRY_TYPES, MACHINE_TYPES } from '../../constants';
+import type { ProviderParams, VolumeSize } from '../../types';
 import type { RegionPick } from '../../Core/utils/places';
-import type { SCALEWAY_REFUSED } from './mappers';
+import type { SCALEWAY_ID } from './mappers';
 import type { SCALEWAY_PLACES } from './places';
 
 // ── configuration ─────────────────────────────────────────────────────────
@@ -572,37 +572,35 @@ export type ScalewayOfferRaw = {
     availability: Partial<Record<ScalewayZone, ScalewayServerTypesAvailability>>,
 };
 
-/**
- * Scaleway's records, as the Scaleway provider's records carry them (`raw`),
- * and the options it takes. Its volumes are Block Storage: sized when made, and
- * attached as a disk the server formats and mounts itself (no path).
- */
+/** Scaleway as types: its records (`raw`), and what its options offer. */
 export type ScalewayTypes = {
+    id: typeof SCALEWAY_ID,
     server: ScalewayServer,
     offer: ScalewayOfferRaw,
     image: ScalewayImage,
     /** A Block Storage volume, or a File Storage filesystem (`shared`). */
     volume: ScalewayBlockVolume | ScalewayFileSystem,
-    createBody: ScalewayCreateServerBody,
-    volumeBody: ScalewayCreateBlockVolumeBody | ScalewayCreateFileSystemBody,
-    imageImportBody: ScalewayCreateImageBody,
     endpoint: ScalewayContainer,
     endpointOffer: ScalewayContainerSize,
-    endpointBody: ScalewayCreateContainerBody,
-    refused: (typeof SCALEWAY_REFUSED)[number],
-    volumeSize: VolumeSize,
-    /** Block Storage by default; `shared: true` makes a File Storage filesystem: each takes its own request's fields. */
-    volumeKind:
-        | { shared?: false, providerOptions?: Partial<ScalewayCreateBlockVolumeBody> & Record<string, unknown> }
-        | { shared: true, providerOptions?: Partial<ScalewayCreateFileSystemBody> & Record<string, unknown> },
-    /** A path for a shared volume (a filesystem); a block volume is a disk the server mounts itself. */
-    mount: MountPath,
-    /** Its pick of the library's regions: its regions' and zones' (SCALEWAY_ENUMS.regions: Paris, Amsterdam, Warsaw, Milan, and their zones). */
+    /** Its regions and its zones (SCALEWAY_ENUMS.regions: Paris, Amsterdam, Warsaw, Milan, and their zones). */
     region: RegionPick<(typeof SCALEWAY_PLACES)[number]>,
     /** Its own names for its places: a zone (servers, images, block volumes), or a region (filesystems, endpoints). */
     regionName: ScalewayRegionName,
-    /** The countries its regions are in. */
     country: ScalewayCountry,
+    /** Its Ubuntus (SCALEWAY_ENUMS.machines), and the ones its GPU OS is of (cudaMachines). */
+    machine: MACHINE_TYPES,
+    cudaMachine: MACHINE_TYPES.UBUNTU_22 | MACHINE_TYPES.UBUNTU_24,
+    needs: never,
+    serverBody: ScalewayCreateServerBody,
+    importBody: ScalewayCreateImageBody,
+    /** Block Storage unless `shared`, which makes a File Storage filesystem: each takes its own request's fields. */
+    volumeOptions: VolumeSize & (
+        | { shared?: false, providerOptions?: Partial<ScalewayCreateBlockVolumeBody> & Record<string, unknown> }
+        | { shared: true, providerOptions?: Partial<ScalewayCreateFileSystemBody> & Record<string, unknown> }),
+    /** It stops an idle worker after 15 minutes, always. */
+    endpointOptions: { providerOptions?: Partial<ScalewayCreateContainerBody> & Record<string, unknown> },
+    /** It pulls a public image, or one of the Project's own registry, and has no GPU. */
+    endpointLacks: 'registryAuth' | 'minCudaVersion',
 };
 
 // ── Serverless Containers API v1 (https://www.scaleway.com/en/developers/api/serverless-containers/v1) ──

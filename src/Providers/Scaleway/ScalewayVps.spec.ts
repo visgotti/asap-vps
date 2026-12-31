@@ -7,7 +7,7 @@
 
 import { MACHINE_TYPES, REGION_TYPES } from '../../constants';
 import { sshKeyFingerprint } from '../../Core/utils';
-import { NotFoundError, NotSupportedError, ProviderError, QuotaError } from '../../errors';
+import { NotFoundError, ProviderError, QuotaError } from '../../errors';
 import { FAKE_SCALEWAY_PROJECT, fakeScaleway, FakeScalewayOptions } from '../../testing/fakes/scaleway';
 import { testPublicKey } from '../../testing/fakes/util';
 import { countryOf, isScalewayZone, SCALEWAY_ENUMS } from './mappers';
@@ -48,7 +48,7 @@ describe('Scaleway as a VPS host: offers', () => {
 
     it('lists the Project\'s keys with SHA256 fingerprints, and refuses a wrong key', async () => {
         const { vps, fake } = made();
-        expect(await vps.listSSHKeys()).toEqual([{ id: expect.stringMatching(UUID), name: 'laptop', publicKey: expect.stringMatching(/^ssh-ed25519 /), fingerprint: expect.stringMatching(/^SHA256:/) }]);
+        expect(await vps.listSSHKeys()).toEqual([{ provider: 'scaleway', id: expect.stringMatching(UUID), name: 'laptop', publicKey: expect.stringMatching(/^ssh-ed25519 /), fingerprint: expect.stringMatching(/^SHA256:/) }]);
         await expect(new Scaleway({ apiKey: 'wrong', fetchImpl: fake.fetchImpl, sleep: noSleep }).listOffers()).rejects.toMatchObject({ name: 'AuthError' });
     });
 });
@@ -56,7 +56,7 @@ describe('Scaleway as a VPS host: offers', () => {
 describe('Scaleway as a VPS host: the library\'s enums', () => {
     it('names each Ubuntu by its Marketplace label', async () => {
         const { vps, fake } = made();
-        for (const [machine, label] of [[MACHINE_TYPES.UBUNTU_24, 'ubuntu_noble'], [MACHINE_TYPES.UBUNTU_22, 'ubuntu_jammy'], [MACHINE_TYPES.UBUNTU_20, 'ubuntu_focal']]) {
+        for (const [machine, label] of [[MACHINE_TYPES.UBUNTU_26, 'ubuntu_resolute'], [MACHINE_TYPES.UBUNTU_24, 'ubuntu_noble'], [MACHINE_TYPES.UBUNTU_22, 'ubuntu_jammy'], [MACHINE_TYPES.UBUNTU_20, 'ubuntu_focal']] as const) {
             await vps.deleteServer((await vps.createServer({ ...server, image: machine })).id);
             expect(creates(fake).pop()?.body.image).toBe(label);
         }
@@ -67,7 +67,7 @@ describe('Scaleway as a VPS host: the library\'s enums', () => {
     });
 
     it('names each Ubuntu asked for with cuda by its GPU OS image\'s label', () => {
-        expect(SCALEWAY_ENUMS.machines).toEqual({ ubuntu24: 'ubuntu_noble', ubuntu22: 'ubuntu_jammy', ubuntu20: 'ubuntu_focal' });
+        expect(SCALEWAY_ENUMS.machines).toEqual({ ubuntu26: 'ubuntu_resolute', ubuntu24: 'ubuntu_noble', ubuntu22: 'ubuntu_jammy', ubuntu20: 'ubuntu_focal' });
         expect(SCALEWAY_ENUMS.cudaMachines).toEqual({ ubuntu24: 'ubuntu_noble_gpu_os_13_nvidia', ubuntu22: 'ubuntu_jammy_gpu_os_12' });
     });
 
@@ -86,7 +86,7 @@ describe('Scaleway as a VPS host: the library\'s enums', () => {
         // DigitalOcean's regions are not Scaleway's.
         // A compile error on Scaleway's own type, and refused at run time where the compiler did not see it.
         // @ts-expect-error Scaleway has no New York
-        await expect(vps.createServer({ ...server, region: REGION_TYPES.US_NEW_YORK_1 })).rejects.toThrow(/region "us_new_york_1" \(REGION_TYPES has no scaleway region by that name\) is not supported/);
+        await expect(vps.createServer({ ...server, region: REGION_TYPES.US_NEW_YORK_1 })).rejects.toThrow(/region "us_new_york_1" \(scaleway has no place there\) is not supported/);
         expect(creates(fake)).toHaveLength(1);
     });
 });
@@ -96,7 +96,7 @@ describe('Scaleway as a VPS host: createServer', () => {
         const { fake, vps } = made({ bootReads: 3 });
         const key = await vps.addSSHKey(testPublicKey(), 'deploy');
         const before = fake.liveServers();
-        const created = await vps.createServer({ ...server, sshKeyIds: [key.id] });
+        const created = await vps.createServer({ ...server, sshKeys: [key.id] });
         expect(created).toMatchObject({ id: expect.stringMatching(/^fr-par-1\/[0-9a-f-]{36}$/), status: 'pending', gpu: undefined });
         const running = await vps.waitUntilRunning(created.id, fast);
         expect(running).toMatchObject({ ip: expect.stringMatching(/^51\.159\.0\.\d+$/), ssh: { port: 22, username: 'root' } });
@@ -111,17 +111,17 @@ describe('Scaleway as a VPS host: createServer', () => {
     it('boots plain Ubuntu on a type without GPUs unless told otherwise, and takes any zone, a label, an image of the Project\'s own, or a GPU type by id', async () => {
         const { fake, vps } = made();
         await vps.createServer({ name: 'default', offer: 'DEV1-S', region: 'fr-par-1' });
-        await vps.createServer({ name: 'gpu', region: REGION_TYPES.POLAND_WARSAW_2, offer: 'L4-1-24G', image: 'ubuntu_noble_gpu_os_13_nvidia' });
-        await vps.createServer({ name: 'by-zone', region: 'nl-ams-1', offer: 'PLAY2-NANO', image: 'debian_bookworm' });
+        await vps.createServer({ name: 'gpu', region: REGION_TYPES.POLAND_WARSAW_2, offer: 'L4-1-24G', image: { id: 'ubuntu_noble_gpu_os_13_nvidia' } });
+        await vps.createServer({ name: 'by-zone', region: 'nl-ams-1', offer: 'PLAY2-NANO', image: { id: 'debian_bookworm' } });
         expect(creates(fake).map((c) => [c.path.split('/')[4], c.body.commercial_type, c.body.image])).toEqual([
             ['fr-par-1', 'DEV1-S', Scaleway.CPU_IMAGE], ['pl-waw-2', 'L4-1-24G', 'ubuntu_noble_gpu_os_13_nvidia'], ['nl-ams-1', 'PLAY2-NANO', 'debian_bookworm'],
         ]);
         // An image of the account's own: by its zonal id (which fixes the zone) or by a bare id.
         const own = fake.backupImageId;
-        const zoned = await vps.createServer({ name: 'own', offer: 'DEV1-S', image: `fr-par-1/${own}` });
+        const zoned = await vps.createServer({ name: 'own', offer: 'DEV1-S', image: { id: `fr-par-1/${own}` } });
         expect(zoned.id).toMatch(/^fr-par-1\//);
         expect(creates(fake)[3].body.image).toBe(own);
-        await expect(vps.createServer({ name: 'x', region: 'fr-par-2', offer: 'DEV1-S', image: `fr-par-1/${own}` })).rejects.toThrow(/is in fr-par-1, not fr-par-2/);
+        await expect(vps.createServer({ name: 'x', region: 'fr-par-2', offer: 'DEV1-S', image: { id: `fr-par-1/${own}` } })).rejects.toThrow(/is in fr-par-1, not fr-par-2/);
         expect(creates(fake)).toHaveLength(4);
     });
 
@@ -129,19 +129,19 @@ describe('Scaleway as a VPS host: createServer', () => {
         const { fake, vps } = made();
         const pub = testPublicKey();
         const key = await vps.addSSHKey(pub, 'by-ref');
-        for (const ref of [String(key.id), 'by-ref', pub, `${pub} another-comment`, key.fingerprint, sshKeyFingerprint(pub)]) {
-            await vps.deleteServer((await vps.createServer({ ...server, sshKeyIds: [ref] })).id);
+        for (const ref of [key, key.id, 'by-ref', pub, `${pub} another-comment`, key.fingerprint, sshKeyFingerprint(pub)]) {
+            await vps.deleteServer((await vps.createServer({ ...server, sshKeys: [ref] })).id);
         }
         const before = creates(fake).length;
-        expect(before).toBe(6);
+        expect(before).toBe(7);
         // Another Project's key, an unknown one: refused, and Scaleway is not asked to create.
         const theirs = [...fake.state.keys.values()].find((k) => k.name === 'theirs');
-        for (const ref of ['nobody', theirs.id, 'theirs']) await expect(vps.createServer({ ...server, sshKeyIds: [ref] })).rejects.toBeInstanceOf(NotFoundError);
+        for (const ref of ['nobody', theirs.id, 'theirs']) await expect(vps.createServer({ ...server, sshKeys: [ref] })).rejects.toBeInstanceOf(NotFoundError);
         expect(creates(fake)).toHaveLength(before);
         // A key added elsewhere is found in the Project; no key asked for, none looked for.
         const elsewhere = new Scaleway({ apiKey: 'scw-test', projectId: FAKE_SCALEWAY_PROJECT, fetchImpl: fake.fetchImpl, sleep: noSleep });
         await elsewhere.addSSHKey(testPublicKey(), 'added-elsewhere');
-        await vps.deleteServer((await vps.createServer({ ...server, sshKeyIds: ['added-elsewhere'] })).id);
+        await vps.deleteServer((await vps.createServer({ ...server, sshKeys: ['added-elsewhere'] })).id);
         const listed = fake.calls.length;
         await vps.deleteServer((await vps.createServer(server)).id);
         expect(fake.calls.slice(listed).some((c) => c.path.startsWith('/iam/'))).toBe(false);
@@ -150,14 +150,13 @@ describe('Scaleway as a VPS host: createServer', () => {
     it('refuses what it cannot create from, and nothing is started', async () => {
         const { fake, vps } = made({}, { zones: 'fr-par,nl-ams-1' });
         await expect(vps.createServer({ ...server, offer: 'NOT-A-TYPE' })).rejects.toThrow(/NOT-A-TYPE is not offered in fr-par-1/);
-        await expect(vps.createServer({ ...server, offer: '' })).rejects.toThrow(/needs an offer/);
+        await expect(vps.createServer({ ...server, offer: '' })).rejects.toThrow('scaleway: no offer is named: pass one of scaleway\'s, or its id');
         // @ts-expect-error there is no zone fr-par-9: Scaleway's types know its zones
         await expect(vps.createServer({ ...server, region: 'fr-par-9' })).rejects.toThrow(/unknown Scaleway zone "fr-par-9"/);
         await expect(vps.createServer({ ...server, region: REGION_TYPES.POLAND_WARSAW_2 })).rejects.toThrow(/zone pl-waw-2 is not one of this provider's zones/);
-        await expect(vps.createServer({ ...server, gpuCount: 1 })).rejects.toBeInstanceOf(NotSupportedError);
         expect(creates(fake)).toHaveLength(0);
         // A label Scaleway does not have: refused by Scaleway at the create, so nothing exists to start.
-        await expect(vps.createServer({ ...server, image: 'ubuntu_noblee' })).rejects.toThrow(/unknown image label ubuntu_noblee/);
+        await expect(vps.createServer({ ...server, image: { id: 'ubuntu_noblee' } })).rejects.toThrow(/unknown image label ubuntu_noblee/);
         expect(fake.calls.filter((c) => c.body?.action)).toEqual([]);
         expect(fake.liveServers()).toBe(made().fake.liveServers());
     });
@@ -182,7 +181,7 @@ describe('Scaleway as a VPS host: createServer', () => {
         await expect(vps2.createServer(server)).rejects.toMatchObject({ status: 500, retriable: false });
         expect(posts).toBe(1);
         // The account's GPU quota: nothing will be created until it changes.
-        const gpu = { ...server, region: REGION_TYPES.POLAND_WARSAW_2 as const, offer: 'L4-1-24G', image: 'ubuntu_noble_gpu_os_13_nvidia' };
+        const gpu = { ...server, region: REGION_TYPES.POLAND_WARSAW_2 as const, offer: 'L4-1-24G', image: { id: 'ubuntu_noble_gpu_os_13_nvidia' } };
         await vps.createServer(gpu);
         await expect(vps.createServer(gpu)).rejects.toBeInstanceOf(QuotaError);
     });
@@ -236,7 +235,7 @@ describe('Scaleway as a VPS host: other operations', () => {
         await expect(vps.restartServer('00000000-0000-4000-8000-0000000000aa')).rejects.toThrow(/no server 00000000-0000-4000-8000-0000000000aa/);
     });
 
-    it('adds a key to the Project once and returns that registration for the same key again; deletes it: true, then false', async () => {
+    it('adds a key to the Project once and returns that registration for the same key again; deletes it, and again without error', async () => {
         const { fake, vps } = made();
         const pub = testPublicKey();
         const first = await vps.addSSHKey(pub, 'ci');
@@ -245,8 +244,8 @@ describe('Scaleway as a VPS host: other operations', () => {
         expect((await vps.addSSHKey(pub, 'ci-again')).id).toBe(first.id);
         expect((await vps.listSSHKeys()).filter((s) => s.id === first.id)).toHaveLength(1);
         expect(fake.calls.filter((c) => c.method === 'POST' && c.path === '/iam/v1alpha1/ssh-keys')).toHaveLength(1);
-        expect(await vps.deleteSSHKey(first.id)).toBe(true);
-        expect((await vps.listSSHKeys()).some((s) => s.id === first.id)).toBe(false);
-        expect(await vps.deleteSSHKey(first.id)).toBe(false);
+        await vps.deleteSSHKey(first);
+        expect((await vps.listSSHKeys()).map((k) => k.name)).toEqual(['laptop']);
+        await expect(vps.deleteSSHKey(first.id)).resolves.toBeUndefined();
     });
 });

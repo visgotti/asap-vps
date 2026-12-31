@@ -6,22 +6,21 @@
 // the cheapest GPU in stock under ASAP_VPS_LIVE_MAX_PRICE (default $1/h), for
 // about ten minutes. Runs only when asked, with the key in .env.test (or
 // ~/.config/asap-vps/credentials.env):
-//   ASAP_VPS_LIVE=lambda npx jest --config jest.live.config.js LambdaVolumes.live
+//   npm run test:live -- lambda LambdaVolumes
 // What the run creates is named after it and deleted at the end (the
 // filesystem after the instances, so none mounts it); the watchdog
 // (src/testing/live.ts) deletes it if the run dies.
 
 import { writeFileSync } from 'fs';
 import { ProvisionResult, ServerProvisioner } from '../../Core/ServerProvisioner';
-import { RunCommandStep } from '../../Core/steps';
 import { AuthError } from '../../errors';
 import {
-    deleteRunKeys, deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, startWatchdog, sweepLeftovers, teardown, trackSSHKeys,
+    deleteRunKeys, deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runAll, runMatcher, startWatchdog, sweepLeftovers, teardown, trackSSHKeys,
     trackVolumes,
 } from '../../testing/live';
-import type { Offer, Server, Volume } from '../../types';
+import type { Offer, Volume } from '../../types';
 import { LambdaCloud } from './LambdaCloud';
-import type { LambdaFilesystem, LambdaInstance, LambdaInstanceTypes, LambdaRegionName } from './types';
+import type { LambdaRegionName, LambdaTypes } from './types';
 
 const requested = liveRequested('lambda');
 const { freeOnly, maxPricePerHour } = liveOptions();
@@ -30,7 +29,7 @@ const WAIT = { intervalMs: 10_000, timeoutMs: 20 * 60_000 };
 const SSH_RETRY = { maxRetries: 30, retryTimeout: 10_000 };
 
 (requested ? describe : describe.skip)(`Lambda filesystems: one filesystem mounted by two instances at once, against the live API${
-    requested ? '' : ' (set ASAP_VPS_LIVE=lambda to run it: it creates a real filesystem and instances)'}`, () => {
+    requested ? '' : ' (npm run test:live -- lambda runs it: it creates a real filesystem and instances)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     let p: LambdaCloud;
@@ -38,11 +37,11 @@ const SSH_RETRY = { maxRetries: 30, retryTimeout: 10_000 };
     let refused = false;
     let volumeIds = new Set<string>();
     let keyIds = new Set<string>();
-    let offer: Offer<LambdaInstanceTypes[string], LambdaRegionName>;
+    let offer: Offer<LambdaTypes>;
     let region: LambdaRegionName;
-    let fs: Volume<LambdaFilesystem, LambdaRegionName>;
-    let writer: ProvisionResult<Server<LambdaInstance, LambdaRegionName>>;
-    let reader: ProvisionResult<Server<LambdaInstance, LambdaRegionName>>;
+    let fs: Volume<LambdaTypes>;
+    let writer: ProvisionResult<LambdaTypes>;
+    let reader: ProvisionResult<LambdaTypes>;
 
     /** A server mounting the filesystem, provisioned over SSH (the provisioner's own key), running `commands` as root. */
     const provision = (name: string, path: string | undefined, commands: string[]) => new ServerProvisioner(p).provision({
@@ -50,8 +49,8 @@ const SSH_RETRY = { maxRetries: 30, retryTimeout: 10_000 };
         sshKeyName: name,
         wait: WAIT,
         sshRetry: SSH_RETRY,
-    }, (pipeline) => void pipeline.addStep(new RunCommandStep(commands, 'filesystem'))) as Promise<ProvisionResult<Server<LambdaInstance, LambdaRegionName>>>;
-    const output = (r: ProvisionResult) => r.setupResults.map((x) => `${x.output ?? ''}${x.message ?? ''}`).join('\n');
+    }, (pipeline) => void pipeline.addStep('filesystem', runAll(commands)));
+    const output = (r: ProvisionResult) => r.setupResults.map((x) => x.output ?? '').join('\n');
 
     beforeAll(async () => {
         loadCredentials();
@@ -113,9 +112,9 @@ const SSH_RETRY = { maxRetries: 30, retryTimeout: 10_000 };
     }, 30 * 60_000);
 
     paid('the instances go; the filesystem stays until deleteVolume, which is idempotent', async () => {
-        expect(await p.deleteServerAndWait(writer.server.id, WAIT)).toBe(true);
-        expect(await p.deleteServerAndWait(reader.server.id, WAIT)).toBe(true);
-        // The instances are gone; the filesystem is not, and deleteServerAndWait has waited until Lambda let go of it
+        await p.deleteServer(writer.server.id, WAIT);
+        await p.deleteServer(reader.server.id, WAIT);
+        // The instances are gone; the filesystem is not, and deleteServer has waited until Lambda let go of it
         // (it clears `in use` a while after the instances are gone): a delete is taken at once.
         expect(await p.getVolume(fs.id)).toMatchObject({ id: fs.id, status: 'available' });
         await p.deleteVolume(fs.id);

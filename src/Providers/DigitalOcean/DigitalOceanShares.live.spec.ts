@@ -6,21 +6,20 @@
 // by a second droplet that reads it; then the share deleted, verified. Two
 // droplets mounting it at once is held to the contract against the fake. Runs only when asked, with
 // the key in .env.test (or ~/.config/asap-vps/credentials.env):
-//   ASAP_VPS_LIVE=digitalocean-cpu npx jest --config jest.live.config.js DigitalOceanShares.live
+//   npm run test:live -- digitalocean-cpu DigitalOceanShares
 // What the run creates is named after it and deleted at the end (the share
 // after the droplets); the watchdog (src/testing/live.ts) deletes it if the run dies.
 
 import { writeFileSync } from 'fs';
 import { ProvisionResult, ServerProvisioner } from '../../Core/ServerProvisioner';
-import { RunCommandStep } from '../../Core/steps';
 import { AuthError } from '../../errors';
 import {
-    deleteRunKeys, deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, startWatchdog, sweepLeftovers, teardown, trackSSHKeys, trackVolumes,
+    deleteRunKeys, deleteRunVolumes, liveOptions, liveRequested, loadCredentials, newRunName, runAll, runMatcher, startWatchdog, sweepLeftovers, teardown, trackSSHKeys, trackVolumes,
 } from '../../testing/live';
 import { DO_NFS_REGIONS as NFS_REGIONS } from '../../testing/fakes/digitalocean';
-import type { Offer, Server, Volume } from '../../types';
+import type { Offer, Volume } from '../../types';
 import { DigitalOcean } from './DigitalOcean';
-import type { DigitalOceanDropletData, DigitalOceanRegionName, DigitalOceanNfsShare, DigitalOceanSizeData } from './types';
+import type { DigitalOceanNfsShare, DigitalOceanRegionName, DigitalOceanTypes } from './types';
 
 const requested = liveRequested('digitalocean-cpu');
 const { freeOnly, maxPricePerHour } = liveOptions();
@@ -29,7 +28,7 @@ const WAIT = { intervalMs: 5000, timeoutMs: 15 * 60_000 };
 const PATH = '/mnt/shared';
 
 (requested ? describe : describe.skip)(`DigitalOcean shared volumes: an NFS share droplets mount over NFS, against the live API${
-    requested ? '' : ' (set ASAP_VPS_LIVE=digitalocean-cpu to run it: it creates a real share and droplets)'}`, () => {
+    requested ? '' : ' (npm run test:live -- digitalocean-cpu runs it: it creates a real share and droplets)'}`, () => {
     const runName = newRunName();
     const run = runMatcher(runName);
     let p: DigitalOcean;
@@ -37,20 +36,20 @@ const PATH = '/mnt/shared';
     let refused = false;
     let volumeIds = new Set<string>();
     let keyIds = new Set<string>();
-    let offer: Offer<DigitalOceanSizeData, DigitalOceanRegionName>;
+    let offer: Offer<DigitalOceanTypes>;
     let region: DigitalOceanRegionName;
-    let share: Volume<DigitalOceanNfsShare, DigitalOceanRegionName>;
-    const droplets: Array<ProvisionResult<Server<DigitalOceanDropletData, DigitalOceanRegionName>>> = [];
+    let share: Volume<DigitalOceanTypes, DigitalOceanNfsShare>;
+    const droplets: Array<ProvisionResult<DigitalOceanTypes>> = [];
     const provision = (name: string, commands: string[]) => new ServerProvisioner(p).provision({
         serverOptions: { name, offer, region, mounts: [{ volume: share, path: PATH }] },
         sshKeyName: name,
         wait: WAIT,
         sshRetry: { maxRetries: 30, retryTimeout: 10_000 },
-    }, (pipeline) => void pipeline.addStep(new RunCommandStep(commands, 'share'))) as Promise<ProvisionResult<Server<DigitalOceanDropletData, DigitalOceanRegionName>>>;
+    }, (pipeline) => void pipeline.addStep('share', runAll(commands)));
     /** Until cloud-init is done and the share is mounted: its filesystem type, or a failure on stderr. */
     const mounted = `cloud-init status --wait >/dev/null 2>&1 || true; for i in $(seq 1 60); do findmnt -n ${PATH} >/dev/null && break; sleep 2; done; `
         + `findmnt -n -o FSTYPE ${PATH} || { echo "nothing is mounted at ${PATH}: $(tail -5 /var/log/cloud-init-output.log)" >&2; exit 1; }`;
-    const output = (r: ProvisionResult) => r.setupResults.map((x) => `${x.output ?? ''}${x.message ?? ''}`).join('\n');
+    const output = (r: ProvisionResult) => r.setupResults.map((x) => x.output ?? '').join('\n');
 
     beforeAll(async () => {
         loadCredentials();
@@ -105,7 +104,7 @@ const PATH = '/mnt/shared';
     }, 25 * 60_000);
 
     paid('that droplet goes; a second droplet mounts the share, and reads the file', async () => {
-        expect(await p.deleteServerAndWait(droplets[0].server.id, WAIT)).toBe(true);
+        await p.deleteServer(droplets[0].server.id, WAIT);
         const b = await provision(`${runName}-b`, [mounted, `cat ${PATH}/marker`]);
         droplets.push(b);
         expect(output(b)).toContain(`asap-vps-shared=${runName}`);
@@ -113,7 +112,7 @@ const PATH = '/mnt/shared';
     }, 25 * 60_000);
 
     paid('the droplet goes; the share stays until deleteVolume, then it is gone', async () => {
-        expect(await p.deleteServerAndWait(droplets[1].server.id, WAIT)).toBe(true);
+        await p.deleteServer(droplets[1].server.id, WAIT);
         expect(await p.getVolume(share.id)).toMatchObject({ status: 'available' });
         await p.deleteVolume(share.id);
         expect(await p.getVolume(share.id)).toBeNull();

@@ -4,9 +4,9 @@
 // has none (and, on a machine with an NVIDIA GPU, the NVIDIA container toolkit
 // where it is missing), logs in to the image's registry, and runs the image as
 // the container `asap-vps` (restarted with the machine), with its environment
-// from a root-only env file, its ports published on the host's, and the GPUs
-// passed through. The caller's own user data still runs: both go to cloud-init
-// as one multipart document.
+// from a root-only env file, its ports published on the host's, the server's
+// volumes at the paths they are mounted at, and the GPUs passed through. The
+// caller's own user data still runs: both go to cloud-init as one multipart document.
 
 import type { ContainerSpec, PortProtocol, ResolvedContainer } from '../../types';
 import { containerImageOf, imageSpecOf } from './images';
@@ -32,13 +32,66 @@ export const CONTAINER_KEEP_ALIVE: readonly string[] = Object.freeze(['sleep', '
 /**
  * A container as it runs: its image as a registry reference (one named by
  * the library's enums is Docker Hub's image for it: containerImageOf), and,
- * for such an image given no command, the command that keeps it up
- * (CONTAINER_KEEP_ALIVE). One whose image is the caller's own is as it is.
+ * for such an image, the command that keeps it up where it is given none
+ * (CONTAINER_KEEP_ALIVE) and the CUDA version it was asked for by as the one
+ * its host must run (NVIDIA's CUDA image does not start on an older driver).
+ * One whose image is the caller's own is as it is.
  */
 export function resolveContainer(c: ContainerSpec): ResolvedContainer {
     const spec = imageSpecOf(c.image);
     if (!spec) return c as ResolvedContainer;
-    return { ...c, image: containerImageOf(spec), ...(c.command?.length ? {} : { command: [...CONTAINER_KEEP_ALIVE] }) };
+    const minCudaVersion = c.minCudaVersion ?? spec.cuda;
+    return {
+        ...c, image: containerImageOf(spec), ...(c.command?.length ? {} : { command: [...CONTAINER_KEEP_ALIVE] }), ...(minCudaVersion !== undefined ? { minCudaVersion } : {}),
+    };
+}
+
+/**
+ * The shell that runs a server's userData in a container, which has no
+ * cloud-init to: as root, by what its `#!` line names (sh where it has none),
+ * and once, as cloud-init does. What it did is on the container's own disk, and
+ * so is the mark that it ran: a disk that a stop wipes has neither, and a new
+ * container from an image of this one is another (its HOSTNAME). A script
+ * that fails is said so in the log, and the container starts all the same.
+ */
+export function userDataScript(userData: string): string {
+    return [
+        '# asap-vps: the server\'s userData (CreateServerOptions.userData), run once.',
+        'asap_vps_user_data() (',
+        '    set -u',
+        '    dir=/var/lib/asap-vps/$1',
+        '    [ ! -e "$dir" ] || exit 0',
+        // For root alone before the script, which may hold a secret, is in it.
+        '    mkdir -p "$dir" && chmod 700 "$dir" || exit 1',
+        `    printf '%s\\n' ${shellQuote(userData)} > "$dir/user-data" || exit 1`,
+        '    chmod 700 "$dir/user-data" || exit 1',
+        userData.startsWith('#!') ? '    "$dir/user-data"' : '    sh "$dir/user-data"',
+        ')',
+        'asap_vps_user_data "${HOSTNAME:-server}" || echo "asap-vps: the server\'s userData failed (exit $?)" >&2',
+        '',
+    ].join('\n');
+}
+
+/** Where a container's tags are kept on a platform that has no tags of its own: an environment variable of it. */
+export const CONTAINER_TAGS_ENV = 'ASAP_VPS_TAGS';
+
+/** Tags as CONTAINER_TAGS_ENV holds them: each URI-encoded (no space, comma or quote is left), comma-separated. */
+export function tagsEnv(tags: readonly string[] | undefined): Record<string, string> {
+    return tags?.length ? { [CONTAINER_TAGS_ENV]: tags.map((t) => encodeURIComponent(t).replace(/'/g, '%27')).join(',') } : {};
+}
+
+/** tagsEnv's tags, read back from a container's environment; [] where it has none of the library's. */
+export function tagsOfEnv(env: Readonly<Record<string, unknown>> | null | undefined): string[] {
+    const value = env?.[CONTAINER_TAGS_ENV];
+    if (typeof value !== 'string' || !value) return [];
+    return value.split(',').map((t) => {
+        try {
+            return decodeURIComponent(t);
+        } catch {
+            // Set by hand: as it is.
+            return t;
+        }
+    });
 }
 
 /**
@@ -61,7 +114,10 @@ function publish(port: string): string {
 
 /**
  * The first-boot script that runs a container on a VM (bash, as root), `gpu`
- * passing its NVIDIA GPUs through. An image named by the library's enums is
+ * passing its NVIDIA GPUs through, and each of `paths` (where the server's
+ * volumes are mounted) the container's too, so that it sees them where it would
+ * as the server itself; Docker starts after them at every boot, or it would
+ * give the container the empty directory under one. An image named by the library's enums is
  * the registry reference it stands for, kept up when it is given no command
  * (resolveContainer). Env values are written to a root-only file, one per
  * line (so a value cannot hold a line break); a registry login goes to
@@ -69,7 +125,7 @@ function publish(port: string): string {
  * Docker config. The login also rides in the server's user data, which the
  * account and the server itself can read: give a token that can only pull.
  */
-export function containerBootScript(container: ContainerSpec, o: { gpu: boolean }): string {
+export function containerBootScript(container: ContainerSpec, o: { gpu: boolean, paths?: readonly string[] }): string {
     const c = resolveContainer(container);
     for (const [k, v] of Object.entries(c.env ?? {})) {
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new Error(`bad env name "${k}"`);
@@ -78,8 +134,9 @@ export function containerBootScript(container: ContainerSpec, o: { gpu: boolean 
     const env = Object.entries(c.env ?? {}).map(([k, v]) => `${k}=${v}`).join('\n');
     const { image } = c;
     const login = c.registryAuth ? { host: registryOf(c.registryAuth, image), ...c.registryAuth } : undefined;
+    const paths = o.paths ?? [];
     const run = ['docker', 'run', '-d', '--name', VM_CONTAINER_NAME, '--restart', 'unless-stopped', '--env-file', VM_CONTAINER_ENV_FILE,
-        ...(c.ports ?? []).flatMap((p) => ['-p', publish(p)])].map(shellQuote).join(' ');
+        ...(c.ports ?? []).flatMap((p) => ['-p', publish(p)]), ...paths.flatMap((p) => ['--mount', `type=bind,source=${p},target=${p}`])].map(shellQuote).join(' ');
     const tail = [image, ...(c.command ?? [])].map(shellQuote).join(' ');
     return [
         '#!/bin/bash',
@@ -93,6 +150,11 @@ export function containerBootScript(container: ContainerSpec, o: { gpu: boolean 
         '  apt_get install -y docker.io',
         'fi',
         'systemctl enable --now docker',
+        ...(paths.length ? [
+            'mkdir -p /etc/systemd/system/docker.service.d',
+            `printf '[Unit]\\nAfter=%s\\n' "$(systemd-escape -p --suffix=mount ${paths.map(shellQuote).join(' ')})" > /etc/systemd/system/docker.service.d/asap-vps-mounts.conf`,
+            'systemctl daemon-reload',
+        ] : []),
         'GPUS=""',
         ...(o.gpu ? [
             'if command -v nvidia-smi >/dev/null 2>&1; then',
@@ -120,16 +182,6 @@ export function containerBootScript(container: ContainerSpec, o: { gpu: boolean 
         `${run} $GPUS ${tail}`,
         '',
     ].join('\n');
-}
-
-/**
- * The user data of a VM that runs a container: the caller's own (a shell
- * script, a cloud-config, anything cloud-init reads) and the container's
- * script, as one multipart document cloud-init runs part by part; just the
- * script when the caller has none.
- */
-export function withUserData(script: string, userData?: string): string {
-    return cloudInitParts([userData, script]) ?? script;
 }
 
 /**

@@ -24,7 +24,7 @@
 import { generateKeyPairSync } from 'crypto';
 import { writeFileSync } from 'fs';
 
-import { CapacityError, Offer, PROVIDERS, Server, supports, toOpenSSHPublicKey } from '../src';
+import { CapacityError, CreateServerOptions, Offer, PROVIDERS, Server, SSHKey, supports, toOpenSSHPublicKey } from '../src';
 import {
     ComputeSubject, deleteRunKeys, loadCredentials, newRunName, providerFromEnv, RUN_PREFIX, runMatcher, startWatchdog, sweepLeftovers, teardown, TEST_IMAGE,
     TEST_IMAGE_CUDA,
@@ -77,19 +77,19 @@ export async function runSmoke(p: ComputeSubject, o: SmokeOptions = {}): Promise
     const runName = o.runName ?? newRunName();
     const result: SmokeResult = { ok: false, runName, leftovers: [] };
     const t0 = Date.now();
-    let keyId: string | number | undefined;
+    let key: SSHKey | undefined;
     try {
         const max = o.maxPricePerHour ?? 1;
         // A container host brings its own driver: only those that run the image. (A VM boots its image's.)
         const offers = await p.listOffers({ vendor: 'nvidia', gpuCount: 1, maxPricePerHour: max, minCudaVersion: SMOKE_CUDA });
         if (!offers.length) throw new Error(`no single NVIDIA GPU in stock under $${max}/h`);
-        const extra: Record<string, unknown> = {};
+        const extra: Partial<CreateServerOptions> = {};
         if (p.capabilities.compute?.kind === 'container') {
-            Object.assign(extra, { image: SMOKE_IMAGE, command: ['bash', '-c', 'nvidia-smi -L; sleep 3600'], minCudaVersion: SMOKE_CUDA });
+            extra.container = { image: SMOKE_IMAGE, command: ['bash', '-c', 'nvidia-smi -L; sleep 3600'], minCudaVersion: SMOKE_CUDA };
         } else if (supports(p, 'sshKeys')) {
             // A VM provider may insist on a key (Lambda does); this run's own is deleted with it.
-            keyId = (await p.addSSHKey(throwawayPublicKey(runName), runName)).id;
-            extra.sshKeyIds = [keyId];
+            key = await p.addSSHKey(throwawayPublicKey(runName), runName);
+            extra.sshKeys = [key];
         }
         for (const offer of offers.slice(0, 5)) {
             try {
@@ -103,14 +103,14 @@ export async function runSmoke(p: ComputeSubject, o: SmokeOptions = {}): Promise
             }
         }
         if (!result.server) throw new Error('every offer tried had no stock');
-        const running = await p.waitUntilRunning(result.server.id, { intervalMs, timeoutMs: o.readyTimeoutMs ?? 15 * 60_000 });
+        const running = await p.waitUntilRunning(result.server, { intervalMs, timeoutMs: o.readyTimeoutMs ?? 15 * 60_000 });
         result.server = running;
         result.runningAfterSec = Math.round((Date.now() - t0) / 1000);
         log(`running after ${result.runningAfterSec} s${running.ip ? ` at ${running.ip}` : ''}`);
         if (supports(p, 'logs')) {
             const end = Date.now() + (o.logTimeoutMs ?? 2 * 60_000);
             while (!result.gpuLine && Date.now() < end) {
-                const logs = await p.getServerLogs(running.id).catch(() => '');
+                const logs = await p.getServerLogs(running).catch(() => '');
                 result.gpuLine = /^GPU \d+: .*$/m.exec(logs)?.[0];
                 if (!result.gpuLine) await sleep(intervalMs);
             }
@@ -123,7 +123,7 @@ export async function runSmoke(p: ComputeSubject, o: SmokeOptions = {}): Promise
     } finally {
         result.leftovers = await teardown(p, runName, { knownId: result.server?.id, log, sleep, intervalMs });
         // Its key by id as well as by name, read until two lists agree: the account's list may lag its writes.
-        result.leftovers.push(...await deleteRunKeys(p, runMatcher(runName), { ids: keyId ? [keyId] : [], log, sleep, intervalMs, rounds: 10 }));
+        result.leftovers.push(...await deleteRunKeys(p, runMatcher(runName), { ids: key ? [key.id] : [], log, sleep, intervalMs, rounds: 10 }));
         if (result.leftovers.length) result.ok = false;
     }
     return result;

@@ -5,20 +5,18 @@
 // with ?type=gpus; an action locks the droplet until it completes; stop is a
 // clean shutdown first; 8-GPU sizes take the 8-GPU image; "no stock" has more
 // than one wording. Images are droplet snapshots: region-bound, copied to more
-// regions by transfer, and listed with the account's other images. CPU sizes
-// come only with `includeCpu`: prepare a GPU image on a cheap machine, then
-// boot it on GPUs.
+// regions by transfer, and listed with the account's other images.
 
 import { execFileSync } from 'child_process';
-import type { ICompute } from '../../capabilities';
 import { CUDA_TYPES, MACHINE_TYPES, REGION_TYPES } from '../../constants';
-import { containerBootScript } from '../../Core/utils';
-import { CapacityError, NotFoundError, NotSupportedError, ProviderError, QuotaError } from '../../errors';
+import { containerBootScript, mountScript } from '../../Core/utils';
+import { CapacityError, NotFoundError, ProviderError, QuotaError } from '../../errors';
 import { fakeDigitalOcean } from '../../testing/fakes/digitalocean';
 import { json } from '../../testing/fakes/util';
 import { DigitalOcean } from './DigitalOcean';
 import { DIGITALOCEAN_ENUMS } from './mappers';
 import type { RegionChoice } from '../../types';
+import type { Provider } from '../registry';
 import type { DigitalOceanTypes } from './types';
 
 const noSleep = async () => {};
@@ -80,27 +78,10 @@ describe('DigitalOcean', () => {
         let { p } = make({ dropletLimit: 2 });
         await expect(p.createServer({ name: 'x', offer: 'gpu-4000adax1-20gb', region: 'tor1' })).rejects.toBeInstanceOf(QuotaError);
         ({ p } = make());
-        const e = await p.createServer({ name: 'x', offer: 'gpu-4000adax1-20gb', region: 'tor1', image: '12345' }).catch((x) => x);
+        const e = await p.createServer({ name: 'x', offer: 'gpu-4000adax1-20gb', region: 'tor1', image: { id: '12345' } }).catch((x) => x);
         expect(e).toBeInstanceOf(ProviderError);
         expect(e).not.toBeInstanceOf(CapacityError);
         expect(e.message).toMatch(/image is not available/);
-    });
-
-    it('reads a GPU count from a size id\'s "x<count>" (gpuCountOf); an id that is not a GPU size\'s, or names no count, has none', () => {
-        expect(['gpu-h100x8-640gb', 'gpu-mi300x1-192gb', 'gpu-4000adax1-20gb', 'gpu-b300x16-4608gb'].map((id) => DigitalOcean.gpuCountOf(id))).toEqual([8, 1, 1, 16]);
-        expect(['s-8vcpu-16gb', 'gpu-b300-288gb', 'eu-gpu-h100x8-640gb'].map((id) => DigitalOcean.gpuCountOf(id))).toEqual([undefined, undefined, undefined]);
-    });
-
-    it('gpuCount with an offer id is held to the count the id names: a plain size has none, and a GPU size whose id names no count cannot be checked; nothing is sent', async () => {
-        const { p, fake } = make();
-        await expect(p.createServer({ name: 'x8', offer: 'gpu-h100x8-640gb', region: 'nyc2', gpuCount: 1 }))
-            .rejects.toThrow('digitalocean: createServer option "gpuCount" 1: this offer has 8 GPU(s); pick an offer with 1');
-        await expect(p.createServer({ name: 'cpu', offer: 's-8vcpu-16gb', region: 'nyc1', gpuCount: 1 }))
-            .rejects.toThrow('digitalocean: createServer option "gpuCount" 1: this offer has 0 GPU(s); pick an offer with 1');
-        await expect(p.createServer({ name: 'b300', offer: 'gpu-b300-288gb', region: 'nyc2', gpuCount: 1 }))
-            .rejects.toThrow('digitalocean: createServer option "gpuCount" with an offer id (pass the offer itself, whose GPU count is fixed)');
-        expect(fake.calls).toEqual([]);
-        await expect(p.createServer({ name: 'x8', offer: 'gpu-h100x8-640gb', region: 'nyc2', gpuCount: 8 })).resolves.toMatchObject({ name: 'x8', offerId: 'gpu-h100x8-640gb' });
     });
 
     it('a container on a size named by its id gets the GPUs where the id is a GPU size\'s, its count named or not, and none on a plain size', async () => {
@@ -115,11 +96,29 @@ describe('DigitalOcean', () => {
         }
     });
 
-    it('a droplet needs a region, and a provider needs a key: nothing is sent without them', async () => {
+    it('a size named by its slug goes where its offer would, its first datacenter with stock; one there is no such size of is not found, and nothing is made', async () => {
         const { p, fake } = make();
-        await expect(p.createServer({ name: 'x', offer: 'gpu-4000adax1-20gb' })).rejects.toThrow(/needs a region/);
-        expect(fake.calls).toHaveLength(0);
+        const [offer] = await p.listOffers({ kind: 'cpu' });
+        expect(offer.regions).toEqual(['nyc1', 'tor1']);
+        expect((await p.createServer({ name: 'by-slug', offer: offer.id })).region).toBe('nyc1');
+        await expect(p.createServer({ name: 'x', offer: 's-1000vcpu-1tb' })).rejects.toMatchObject({ name: 'NotFoundError', message: 'digitalocean: no offer "s-1000vcpu-1tb" (listOffers lists them)' });
+        expect(fake.calls.filter((c) => c.method === 'POST')).toHaveLength(1);
         expect(() => new DigitalOcean('')).toThrow(/API key is required/);
+    });
+
+    it('a droplet\'s tags are the ones it was given; the library\'s notes of where it mounts its volumes, tags too, are not among them', async () => {
+        const { p, fake } = make();
+        const vol = await p.createVolume({ name: 'models-v2', region: 'tor1', sizeGb: 10 });
+        const s = await p.createServer({ name: 'tagged', offer: 'gpu-4000adax1-20gb', tags: ['prod', 'team:infra'], mounts: [{ volume: vol, path: '/srv/models' }] });
+        const note = `asap-vps-mount:${vol.id}:${Buffer.from('/srv/models').toString('hex')}`;
+        const creates = () => fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/droplets').map((c) => c.body);
+        expect(creates()[0].tags).toEqual(['prod', 'team:infra', note]);
+        expect(await p.getServer(s)).toMatchObject({ tags: ['prod', 'team:infra'], mounts: [{ volumeId: vol.id, path: '/srv/models' }], raw: { tags: ['prod', 'team:infra', note] } });
+        // A tag is 255 characters at most: a path too long to note in one is refused before anything is made.
+        const far = await p.createVolume({ name: 'far', region: 'tor1', sizeGb: 10 });
+        await expect(p.createServer({ name: 'long', offer: 'gpu-4000adax1-20gb', mounts: [{ volume: far, path: `/${'x'.repeat(120)}` }] }))
+            .rejects.toThrow(`digitalocean: tag "${`asap-vps-mount:${far.id}`.slice(0, 40)}...": a tag is at most 255 characters (a mount path, which is kept in one, about 100)`);
+        expect(creates()).toHaveLength(1);
     });
 });
 
@@ -391,22 +390,26 @@ describe('DigitalOcean API facts', () => {
 
     it('`{ os, cuda }` is its NVIDIA image for the size, Ubuntu 24.04 only: the 8-GPU one for an x8 size; refused for another Ubuntu and on an AMD size, before anything is created', async () => {
         const { p, fake } = make();
-        const image = { os: MACHINE_TYPES.UBUNTU_24, cuda: CUDA_TYPES.CUDA_12_8 };
+        const image = { os: MACHINE_TYPES.UBUNTU_24, cuda: CUDA_TYPES.CUDA_12_8 } as const;
         await p.createServer({ name: 'x1', offer: 'gpu-4000adax1-20gb', region: 'tor1', image });
         await p.createServer({ name: 'x8', offer: 'gpu-h100x8-640gb', region: 'nyc2', image });
         // Without cuda it is the plain Ubuntu, on a GPU size too.
         await p.createServer({ name: 'plain', offer: 'gpu-4000adax1-20gb', region: 'tor1', image: { os: 'ubuntu24' } });
         const creates = () => fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/droplets');
         expect(creates().map((c) => c.body.image)).toEqual(['gpu-h100x1-base', 'gpu-h100x8-base', 'ubuntu-24-04-x64']);
-        // No image, however it is said (a caller's null, from JSON or a config), is the default for the size: an AMD size's too.
+        // No image is the default for the size: an AMD size's too.
         for (const [offer, region, image] of [['gpu-4000adax1-20gb', 'tor1', 'gpu-h100x1-base'], ['gpu-mi300x1-192gb', 'atl1', 'gpu-amd-base']] as const) {
-            await p.deleteServer((await p.createServer({ name: 'none', offer, region, image: null as never })).id);
+            await p.deleteServer((await p.createServer({ name: 'none', offer, region })).id);
             expect(creates().pop()?.body.image).toBe(image);
         }
-        await expect(p.createServer({ name: 'jammy', offer: 'gpu-4000adax1-20gb', region: 'tor1', image: { os: 'ubuntu22', cuda: '12.8' } }))
-            .rejects.toMatchObject({ name: 'NotSupportedError', message: 'digitalocean: image "ubuntu22" with cuda (digitalocean has no GPU image of that Ubuntu) is not supported' });
+        // Its own types have no such image; code typed for any provider can ask for one.
+        await expect((p as Provider).createServer({ name: 'jammy', offer: 'gpu-4000adax1-20gb', region: 'tor1', image: { os: 'ubuntu22', cuda: '12.8' } }))
+            .rejects.toMatchObject({ name: 'NotSupportedError', message: 'digitalocean: image "ubuntu22" (digitalocean has no GPU image of that Ubuntu) is not supported' });
         await expect(p.createServer({ name: 'amd', offer: 'gpu-mi300x1-192gb', region: 'atl1', image }))
             .rejects.toMatchObject({ name: 'NotSupportedError', message: 'digitalocean: image with cuda on gpu-mi300x1-192gb (an AMD GPU: its image, the default, has ROCm) is not supported' });
+        // Nor does a container on it have an NVIDIA driver to run CUDA with.
+        await expect(p.createServer({ name: 'amd', offer: 'gpu-mi300x1-192gb', region: 'atl1', container: { image } }))
+            .rejects.toMatchObject({ name: 'NotSupportedError', message: 'digitalocean: a container that needs CUDA 12.8 on a machine without an NVIDIA GPU is not supported' });
         // An AMD size still boots an Ubuntu asked for without cuda.
         await p.createServer({ name: 'amd-plain', offer: 'gpu-mi300x1-192gb', region: 'atl1', image: MACHINE_TYPES.UBUNTU_24 });
         expect(creates().map((c) => c.body.image)).toEqual(['gpu-h100x1-base', 'gpu-h100x8-base', 'ubuntu-24-04-x64', 'gpu-h100x1-base', 'gpu-amd-base', 'ubuntu-24-04-x64']);
@@ -417,7 +420,7 @@ describe('DigitalOcean API facts', () => {
 
     it('`{ os, cuda }` on a size without GPUs is refused before anything is created: the NVIDIA images boot the GPU sizes only (a droplet with no GPU was sent one before)', async () => {
         const { p, fake } = make();
-        const image = { os: MACHINE_TYPES.UBUNTU_24, cuda: CUDA_TYPES.CUDA_12_8 };
+        const image = { os: MACHINE_TYPES.UBUNTU_24, cuda: CUDA_TYPES.CUDA_12_8 } as const;
         const creates = () => fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/droplets');
         const refusal = (size: string) => ({ name: 'NotSupportedError', message: `digitalocean: image with cuda on ${size} (it has no GPU: DigitalOcean's NVIDIA images boot its GPU sizes only) is not supported` });
         // By the size's slug, and by an offer of it (whose GPU count says so, whatever it is called).
@@ -448,8 +451,8 @@ describe('DigitalOcean API facts', () => {
         const { p, fake } = make();
         await p.createServer({ name: 'x8', offer: 'gpu-h100x8-640gb', region: 'nyc2' });
         expect(fake.calls.find((c) => c.method === 'POST' && c.path === '/v2/droplets')?.body.image).toBe('gpu-h100x8-base');
-        expect(DigitalOcean.defaultImage('gpu-4000adax1-20gb')).toBe('gpu-h100x1-base');
-        expect(DigitalOcean.defaultImage('gpu-mi300x1-192gb')).toBe('gpu-amd-base');
+        expect([DigitalOcean.defaultImage('gpu-4000adax1-20gb', true), DigitalOcean.defaultImage('gpu-mi300x1-192gb', true), DigitalOcean.defaultImage('s-8vcpu-16gb', false)])
+            .toEqual(['gpu-h100x1-base', 'gpu-amd-base', 'ubuntu-24-04-x64']);
     });
 
     it('reads every known "no stock" wording as a capacity refusal, and a missing image as not one', async () => {
@@ -459,7 +462,7 @@ describe('DigitalOcean API facts', () => {
             await expect(p.createServer({ name: 'x', offer: 'gpu-4000adax1-20gb', region: 'tor1' })).rejects.toBeInstanceOf(CapacityError);
         }
         const img = new DigitalOcean({ apiKey: 'k', fetchImpl: answer('The image is not available in the requested region.'), sleep: noSleep });
-        const e = await img.createServer({ name: 'x', offer: 'gpu-4000adax1-20gb', region: 'tor1', image: '1' }).catch((x) => x);
+        const e = await img.createServer({ name: 'x', offer: 'gpu-4000adax1-20gb', region: 'tor1', image: { id: '1' } }).catch((x) => x);
         expect(e).toBeInstanceOf(ProviderError);
         expect(e).not.toBeInstanceOf(CapacityError);
     });
@@ -492,10 +495,10 @@ describe('DigitalOcean images (droplet snapshots)', () => {
         const { p, fake } = make();
         const { s, img } = await baked(p);
         await p.deleteServer(s.id);
-        const boot = await p.createServer({ name: 'from-image', offer: 'gpu-4000adax1-20gb', region: 'tor1', image: img.id });
+        const boot = await p.createServer({ name: 'from-image', offer: 'gpu-4000adax1-20gb', region: 'tor1', image: img });
         expect(boot.name).toBe('from-image');
         expect(fake.calls.find((c) => c.method === 'POST' && c.path === '/v2/droplets' && c.body.name === 'from-image')?.body.image).toBe(Number(img.id));
-        const e = await p.createServer({ name: 'elsewhere', offer: 'gpu-6000adax1-48gb', region: 'nyc2', image: img.id }).catch((x) => x);
+        const e = await p.createServer({ name: 'elsewhere', offer: 'gpu-6000adax1-48gb', region: 'nyc2', image: { id: img.id } }).catch((x) => x);
         expect(e).toBeInstanceOf(ProviderError);
         expect(e).not.toBeInstanceOf(CapacityError);
         expect(e.message).toMatch(/image is not available/);
@@ -508,7 +511,7 @@ describe('DigitalOcean images (droplet snapshots)', () => {
         expect([...copied.regions].sort()).toEqual(['nyc2', 'tor1']);
         const transfers = fake.calls.filter((c) => c.method === 'POST' && c.path === `/v2/images/${img.id}/actions`);
         expect(transfers.map((c) => c.body)).toEqual([{ type: 'transfer', region: 'nyc2' }]);
-        await expect(p.createServer({ name: 'in-nyc2', offer: 'gpu-6000adax1-48gb', region: 'nyc2', image: img.id })).resolves.toMatchObject({ name: 'in-nyc2' });
+        await expect(p.createServer({ name: 'in-nyc2', offer: 'gpu-6000adax1-48gb', region: 'nyc2', image: { id: img.id } })).resolves.toMatchObject({ name: 'in-nyc2' });
         // Already everywhere asked: no transfer at all.
         await p.copyImage(img.id, ['tor1'], fast);
         expect(fake.calls.filter((c) => c.method === 'POST' && c.path === `/v2/images/${img.id}/actions`)).toHaveLength(1);
@@ -522,7 +525,7 @@ describe('DigitalOcean images (droplet snapshots)', () => {
         // A region of the library's DigitalOcean has none of is refused before the image is read, as it is for one that is not there.
         const asked = fake.calls.length;
         // @ts-expect-error DigitalOcean has no Paris
-        await expect(p.copyImage('999999', [REGION_TYPES.FRANCE_PARIS], fast)).rejects.toThrow('digitalocean: region "france_paris" (REGION_TYPES has no digitalocean region by that name) is not supported');
+        await expect(p.copyImage('999999', [REGION_TYPES.FRANCE_PARIS], fast)).rejects.toThrow('digitalocean: region "france_paris" (digitalocean has no place there) is not supported');
         expect(fake.calls).toHaveLength(asked);
     });
 
@@ -687,7 +690,7 @@ describe('DigitalOcean image import (a custom image from a URL)', () => {
         expect(img).toMatchObject({ provider: 'digitalocean', name: 'noble-min', status: 'available', providerStatus: 'available', regions: ['tor1'], sizeGb: 2.36 });
         expect(img.raw).toMatchObject({ type: 'custom', distribution: 'Ubuntu' });
         expect((await p.listImages()).map((i) => i.id)).toContain(img.id);
-        const s = await p.createServer({ name: 'from-import', offer: 's-8vcpu-16gb', region: 'tor1', image: img.id });
+        const s = await p.createServer({ name: 'from-import', offer: 's-8vcpu-16gb', region: 'tor1', image: img });
         expect((await p.waitUntilRunning(s.id, fast)).status).toBe('running');
     });
 
@@ -768,19 +771,19 @@ describe('DigitalOcean machines without GPUs (kind)', () => {
         await p.stopServer(prep.id);
         const img = await p.createImage(prep.id, { name: 'gpu-ready', ...fast });
         await p.deleteServer(prep.id);
-        await expect(p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', region: 'tor1', image: img.id })).resolves.toMatchObject({ name: 'gpu-1' });
+        await expect(p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', image: img })).resolves.toMatchObject({ name: 'gpu-1' });
     });
 });
 
 describe('minCudaVersion on a VM provider: the image brings the driver', () => {
-    it('offers are not filtered by it (AMD aside), and a create is not refused for it', async () => {
+    it('offers are not filtered by it (AMD aside), and a container that asks for one is run', async () => {
         const fake = fakeDigitalOcean();
         const p = new DigitalOcean({ apiKey: 'do-test', fetchImpl: fake.fetchImpl, sleep: noSleep });
         const all = await p.listOffers({ includeUnavailable: true });
         const cuda = await p.listOffers({ includeUnavailable: true, minCudaVersion: '12.8' });
         // A CUDA floor is a question about GPUs: the plain sizes are left out, the GPU ones kept (AMD aside).
         expect(cuda.map((o) => o.id)).toEqual(all.filter((o) => o.gpuCount > 0 && o.vendor !== 'amd').map((o) => o.id));
-        await expect(p.createServer({ name: 'vm', offer: 'gpu-4000adax1-20gb', region: 'tor1', minCudaVersion: '12.8' })).resolves.toMatchObject({ name: 'vm' });
+        await expect(p.createServer({ name: 'vm', offer: 'gpu-4000adax1-20gb', region: 'tor1', container: { image: 'acme/cuda:1', minCudaVersion: '12.8' } })).resolves.toMatchObject({ name: 'vm' });
     });
 });
 
@@ -791,36 +794,23 @@ describe('DigitalOcean Block Storage volumes', () => {
     };
     const creates = (fake: ReturnType<typeof fakeDigitalOcean>) => fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/droplets').map((c) => c.body);
 
-    it('made formatted ext4, so a droplet mounts it at /mnt/<name> (dashes as underscores); a name and size DigitalOcean takes, refused before anything is sent otherwise', async () => {
+    it('made formatted ext4, to be mounted at /mnt/<name> (dashes as underscores, as DigitalOcean itself does); a name and size DigitalOcean takes, refused before anything is sent otherwise', async () => {
         const { fake, p } = make();
         await expect(p.createVolume({ name: 'Models', region: 'tor1', sizeGb: 10 })).rejects.toThrow(/lowercase letters/);
-        await expect(p.createVolume({ name: 'models', region: 'tor1', sizeGb: 0 })).rejects.toThrow(/1-16384 GiB/);
-        await expect(p.createVolume({ name: 'models', region: 'tor1', sizeGb: 16385 })).rejects.toThrow(/1-16384 GiB/);
+        await expect(p.createVolume({ name: 'models', region: 'tor1', sizeGb: 0 })).rejects.toThrow('digitalocean: a volume is 1-16384 GB (sizeGb), not 0');
+        await expect(p.createVolume({ name: 'models', region: 'tor1', sizeGb: 16385 })).rejects.toThrow('digitalocean: a volume is 1-16384 GB (sizeGb), not 16385');
         expect(fake.calls.filter((c) => c.path === '/v2/volumes')).toEqual([]);
-        const vol = await p.createVolume({ name: 'models', region: 'tor1', sizeGb: 49.5 });
-        expect(fake.calls.filter((c) => c.path === '/v2/volumes').pop()?.body).toEqual({ name: 'models', size_gigabytes: 50, region: 'tor1', filesystem_type: 'ext4', tags: ['asap-vps-fs:ext4'] });
-        // DigitalOcean says the filesystem only in the create's answer: a read finds it by the tag, and the mountPath with it.
-        expect(await p.getVolume(vol.id)).toMatchObject({ raw: { filesystem_type: '', tags: ['asap-vps-fs:ext4'] }, mountPath: '/mnt/models' });
-        expect(vol).toMatchObject({ name: 'models', region: 'tor1', sizeGb: 50, status: 'available', providerStatus: 'detached', serverIds: [], mountPath: '/mnt/models' });
-        // providerOptions are the request's own fields: an xfs volume, still mounted by DigitalOcean.
-        const xfs = await p.createVolume({ name: 'scratch-v2-a', region: 'tor1', sizeGb: 10, providerOptions: { filesystem_type: 'xfs' } });
-        expect(xfs.raw.filesystem_type).toBe('xfs');
-        // A dash is an underscore in the mount point (systemd's mount unit naming).
-        expect(xfs.mountPath).toBe('/mnt/scratch_v2_a');
-    });
-
-    it('a filesystem option given but unset is the default: formatted ext4, as its tag says; the tag and the request never disagree', async () => {
-        const { fake, p } = make();
         const sent = () => fake.calls.filter((c) => c.path === '/v2/volumes').pop()?.body;
-        // As code passes a setting it may not have: `{ filesystem_type: config.fs }`.
-        const unset: { filesystem_type?: 'ext4' | 'xfs' } = { filesystem_type: undefined };
-        const vol = await p.createVolume({ name: 'models', region: 'tor1', sizeGb: 10, providerOptions: unset });
-        expect(sent()).toEqual({ name: 'models', size_gigabytes: 10, region: 'tor1', filesystem_type: 'ext4', tags: ['asap-vps-fs:ext4'] });
-        expect([vol.raw.filesystem_type, vol.mountPath]).toEqual(['ext4', '/mnt/models']);
-        // Code that is not typed and asks for no filesystem gets a bare disk: nothing formats it, nothing tags it, nothing mounts it.
-        const bare = await p.createVolume({ name: 'raw-disk', region: 'tor1', sizeGb: 10, providerOptions: { filesystem_type: '' } as unknown as typeof unset });
-        expect(sent()).toEqual({ name: 'raw-disk', size_gigabytes: 10, region: 'tor1', tags: [] });
-        expect(bare.mountPath).toBeUndefined();
+        const vol = await p.createVolume({ name: 'models', region: 'tor1', sizeGb: 49.5 });
+        expect(sent()).toEqual({ name: 'models', size_gigabytes: 50, region: 'tor1', filesystem_type: 'ext4' });
+        expect(vol).toMatchObject({ name: 'models', region: 'tor1', sizeGb: 50, status: 'available', providerStatus: 'detached', serverIds: [], mountPath: '/mnt/models' });
+        expect(await p.getVolume(vol)).toMatchObject({ id: vol.id, mountPath: '/mnt/models' });
+        // providerOptions are the request's own fields: an xfs volume, mounted like any other.
+        const xfs = await p.createVolume({ name: 'scratch-v2-a', region: 'tor1', sizeGb: 10, providerOptions: { filesystem_type: 'xfs' } });
+        expect([sent().filesystem_type, xfs.raw.filesystem_type, xfs.mountPath]).toEqual(['xfs', 'xfs', '/mnt/scratch_v2_a']);
+        // Named but unset, as code passes a setting it may not have (`{ filesystem_type: config.fs }`), is the default: a volume nothing formatted could not be mounted.
+        await p.createVolume({ name: 'unset', region: 'tor1', sizeGb: 10, providerOptions: { filesystem_type: undefined } });
+        expect(sent()).toEqual({ name: 'unset', size_gigabytes: 10, region: 'tor1', filesystem_type: 'ext4' });
     });
 
     it('a name of up to 64 characters and a size of 1 to 16384 GiB are taken; a longer name, or one with a character DigitalOcean refuses after a valid start, is refused before anything is sent', async () => {
@@ -874,11 +864,11 @@ describe('DigitalOcean Block Storage volumes', () => {
         expect(fake.calls.slice(before).map(asked)).toEqual([`GET /v2/volumes/${vol.id}`]);
         const t = await p.createServer({ name: 'gpu-2', offer: 'gpu-4000adax1-20gb', region: 'tor1', mounts: [{ volume: vol.id }] });
         expect(creates(fake).pop()?.volumes).toEqual([vol.id]);
-        expect(await p.deleteServerAndWait(t.id, fast)).toBe(true);
+        await p.deleteServer(t.id, fast);
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'available', serverIds: [] });
     });
 
-    it('deleteServerAndWait: false for a droplet still there when the wait ends; one that cannot be read first is still deleted, and no volume waited for; a volume deleted meanwhile is not waited for', async () => {
+    it('a droplet still there when the wait for its delete ends is an error that says so; one that cannot be read first is still deleted, and no volume waited for; a volume deleted meanwhile is not waited for', async () => {
         const fake = fakeDigitalOcean();
         let mode: 'kept' | 'unreadable' | 'volume deleted' | undefined;
         let volumeId = '';
@@ -900,12 +890,14 @@ describe('DigitalOcean Block Storage volumes', () => {
 
         const kept = await p.createServer({ name: 'kept', ...o });
         mode = 'kept';
-        expect(await p.deleteServerAndWait(kept.id, { intervalMs: 0, timeoutMs: 20 })).toBe(false);
+        await expect(p.deleteServer(kept, { intervalMs: 0, timeoutMs: 20 })).rejects.toMatchObject({
+            code: 'timeout', message: expect.stringMatching(new RegExp(`^digitalocean: server ${kept.id} is not deleted after 0 s \\(still .+ after its delete was accepted\\): it may still bill$`)),
+        });
 
         mode = 'unreadable';
         const unreadable = await p.createServer({ name: 'unreadable', ...o });
         const before = fake.calls.length;
-        expect(await p.deleteServerAndWait(unreadable.id, fast)).toBe(true);
+        await p.deleteServer(unreadable.id, fast);
         expect(fake.calls.slice(before).filter((c) => c.path.startsWith('/v2/volumes'))).toEqual([]);
 
         mode = undefined;
@@ -913,7 +905,7 @@ describe('DigitalOcean Block Storage volumes', () => {
         volumeId = vol.id;
         const holder = await p.createServer({ name: 'holder', ...o, mounts: [{ volume: vol.id }] });
         mode = 'volume deleted';
-        expect(await p.deleteServerAndWait(holder.id, fast)).toBe(true);
+        await p.deleteServer(holder.id, fast);
         expect(fake.state.droplets.has(holder.id)).toBe(false);
     });
 
@@ -928,7 +920,8 @@ describe('DigitalOcean Block Storage volumes', () => {
         }) as typeof fetch;
         const p = new DigitalOcean({ apiKey: 'do-test', fetchImpl: wrapped, sleep: noSleep });
         const vol = await p.createVolume({ name: 'models', region: 'tor1', sizeGb: 10 });
-        await p.deleteServer((await p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', region: 'tor1', mounts: [{ volume: vol.id }] })).id);
+        // Deleted by someone else: nothing waited for the volume.
+        await p.api.deleteDroplet((await p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', region: 'tor1', mounts: [{ volume: vol.id }] })).id);
         const s = await p.waitUntilRunning((await p.createServer({ name: 'gpu-2', offer: 'gpu-4000adax1-20gb', region: 'tor1' })).id, fast);
         watched = vol.id;
         const e = await p.attachVolume(vol.id, s.id, fast).catch((x) => x);
@@ -942,58 +935,52 @@ describe('DigitalOcean Block Storage volumes', () => {
         const vol = await p.createVolume({ name: 'models', region: 'tor1', sizeGb: 10 });
         const s = await p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', region: 'tor1', mounts: [{ volume: vol.id }] });
         expect(creates(fake).pop()?.volumes).toEqual([vol.id]);
-        expect((await p.waitUntilRunning(s.id, fast)).mounts).toEqual([{ volumeId: vol.id }]);
+        expect((await p.waitUntilRunning(s.id, fast)).mounts).toEqual([{ volumeId: vol.id, path: '/mnt/models' }]);
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'attached', providerStatus: 'attached', serverIds: [s.id] });
         await expect(p.deleteVolume(vol.id)).rejects.toThrow(/Attached volumes cannot be deleted/);
-        expect(await p.deleteServerAndWait(s.id, fast)).toBe(true);
+        await p.deleteServer(s.id, fast);
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'available', serverIds: [] });
         await p.deleteVolume(vol.id);
         expect(await p.listVolumes()).toEqual([]);
     });
 
-    it('a droplet created with volumes mounts each formatted one at its mountPath, at once and at every boot (DigitalOcean does only on the first droplet), after the caller\'s user data and before a container', async () => {
+    it('a droplet mounts its volumes from its first boot, each at the path asked for or its own, before the caller\'s user data runs and the container that sees them starts', async () => {
         const { fake, p } = make();
-        const models = await p.createVolume({ name: 'models-v2', region: 'tor1', sizeGb: 10 });
-        await p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', region: 'tor1', mounts: [{ volume: models }] });
+        const [models, data] = [await p.createVolume({ name: 'models-v2', region: 'tor1', sizeGb: 10 }), await p.createVolume({ name: 'data', region: 'tor1', sizeGb: 10 })];
+        const disk = (name: string, path: string) => ({ source: `/dev/disk/by-id/scsi-0DO_Volume_${name}`, path, type: 'auto', options: 'defaults,nofail,discard,noatime' });
+        const s = await p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', mounts: [{ volume: models }, { volume: data, path: '/srv/data' }] });
         const script = creates(fake).pop()?.user_data as string;
-        expect(script).toMatch(/^#!\/bin\/bash\n/);
-        expect(script).toContain("mount_volume 'models-v2' '/mnt/models_v2'");
-        expect(script).toContain('/var/lib/cloud/scripts/per-boot/asap-vps-volumes.sh');
-        expect(script).toContain('findmnt -n "$2" >/dev/null || mount -o defaults,nofail,discard,noatime "$device" "$2"');
+        expect(script).toBe(mountScript([disk('models-v2', '/mnt/models_v2'), disk('data', '/srv/data')]));
         expect(() => execFileSync('/bin/bash', ['-n'], { input: script })).not.toThrow();
-        // With user data of the caller's own and a container: the caller's first, then the mounts, then the container.
-        await p.deleteServerAndWait((await p.listServers()).find((s) => s.name === 'gpu-1')!.id, fast);
-        await p.createServer({ name: 'gpu-2', offer: 'gpu-4000adax1-20gb', region: 'tor1', mounts: [{ volume: models.id }], userData: '#!/bin/bash\necho mine\n', container: { image: 'busybox' } });
+        expect((await p.waitUntilRunning(s, fast)).mounts).toEqual([{ volumeId: models.id, path: '/mnt/models_v2' }, { volumeId: data.id, path: '/srv/data' }]);
+        await p.deleteServer(s, fast);
+        // With user data of the caller's own and a container: the mounts, the caller's, the container with the volume where the droplet has it.
+        const container = { image: 'busybox' };
+        await p.createServer({ name: 'gpu-2', offer: 'gpu-4000adax1-20gb', mounts: [{ volume: models.id, path: '/models' }], userData: '#!/bin/bash\necho mine\n', container });
         const doc = creates(fake).pop()?.user_data as string;
-        const order = ['echo mine', 'mount_volume', 'asap-vps: the server\'s container'].map((x) => doc.indexOf(x));
+        const order = [mountScript([disk('models-v2', '/models')])!, '#!/bin/bash\necho mine\n', containerBootScript(container, { gpu: true, paths: ['/models'] })].map((x) => doc.indexOf(x));
         expect(order.every((i) => i > 0)).toBe(true);
         expect(order).toEqual([...order].sort((a, b) => a - b));
-        // An unformatted volume is a bare disk: attached, not mounted.
-        const bare = await p.createVolume({ name: 'raw', region: 'tor1', sizeGb: 10 });
-        Object.assign(fake.state.volumes.get(bare.id), { filesystem_type: undefined, tags: [] });
-        expect((await p.getVolume(bare.id))?.mountPath).toBeUndefined();
-        await p.createServer({ name: 'gpu-3', offer: 'gpu-4000adax1-20gb', region: 'tor1', mounts: [{ volume: bare.id }] });
-        expect(creates(fake).pop()?.user_data).toBeUndefined();
     });
 
-    it('a deleted droplet lets go of its volumes late (seen live): deleteServerAndWait waits for it, and so does a create or an attach that takes one', async () => {
+    it('a deleted droplet lets go of its volumes late (seen live): its delete waits for it, and so does a create or an attach that takes one', async () => {
         const fake = fakeDigitalOcean({ releaseReads: 4 });
         const p = new DigitalOcean({ apiKey: 'do-test', fetchImpl: fake.fetchImpl, sleep: noSleep });
         const vol = await p.createVolume({ name: 'models', region: 'tor1', sizeGb: 10 });
         const first = await p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', region: 'tor1', mounts: [{ volume: vol.id }] });
         // Waited for: free the moment it returns.
-        expect(await p.deleteServerAndWait(first.id, fast)).toBe(true);
+        await p.deleteServer(first.id, fast);
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'available', serverIds: [] });
 
-        // A plain delete returns at once: the volume still reads as the gone droplet's, and a create that mounts it waits.
+        // Deleted by someone else, a droplet is gone while the volume still reads as its: a create that mounts it waits.
         const second = await p.createServer({ name: 'gpu-2', offer: 'gpu-4000adax1-20gb', region: 'tor1', mounts: [{ volume: vol.id }] });
-        await p.deleteServer(second.id);
+        await p.api.deleteDroplet(second.id);
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'attached', serverIds: [second.id] });
         const third = await p.createServer({ name: 'gpu-3', offer: 'gpu-4000adax1-20gb', region: 'tor1', mounts: [{ volume: vol.id }] });
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'attached', serverIds: [third.id] });
 
         // So does an attach to a droplet that runs.
-        await p.deleteServer(third.id);
+        await p.api.deleteDroplet(third.id);
         const fourth = await p.waitUntilRunning((await p.createServer({ name: 'gpu-4', offer: 'gpu-4000adax1-20gb', region: 'tor1' })).id, fast);
         await p.attachVolume(vol.id, fourth.id, fast);
         expect(await p.getVolume(vol.id)).toMatchObject({ status: 'attached', serverIds: [fourth.id] });
@@ -1009,20 +996,19 @@ describe('DigitalOcean Block Storage volumes', () => {
         const p = new DigitalOcean({ apiKey: 'do-test', fetchImpl: fake.fetchImpl, sleep: noSleep });
         const vol = await p.createVolume({ name: 'models', region: 'tor1', sizeGb: 10 });
         const s = await p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', region: 'tor1', mounts: [{ volume: vol.id }] });
-        await expect(p.deleteServerAndWait(s.id, { intervalMs: 0, timeoutMs: 50 })).rejects.toThrow(/volume models.*attached to droplet .*which is gone/);
+        await expect(p.deleteServer(s, { intervalMs: 0, timeoutMs: 50 })).rejects.toThrow(/volume models.*attached to droplet .*which is gone/);
     });
 
-    it('refuses before any droplet is asked for: a path (DigitalOcean picks it), an unknown volume, one elsewhere, one already attached', async () => {
+    it('refuses before any droplet is asked for: an unknown volume, one elsewhere, one already attached', async () => {
         const { fake, p } = make();
         const vol = await p.createVolume({ name: 'models', region: 'tor1', sizeGb: 10 });
         const far = await p.createVolume({ name: 'far', region: 'nyc1', sizeGb: 10 });
         const o = { name: 'gpu-1', offer: 'gpu-4000adax1-20gb', region: 'tor1' as const };
-        // Not in its type even through a cast; code typed for any provider (ICompute) may still pass it.
-        const generic: ICompute = p;
-        await expect(generic.createServer({ ...o, mounts: [{ volume: vol, path: '/models' }] })).rejects.toThrow(NotSupportedError);
         await expect(p.createServer({ ...o, mounts: [{ volume: '00000000-0000-4000-8000-00000000beef' }] })).rejects.toThrow(NotFoundError);
         await expect(p.createServer({ ...o, mounts: [{ volume: '00000000-0000-4000-8000-00000000beef' }] })).rejects.toThrow('digitalocean: no volume 00000000-0000-4000-8000-00000000beef');
-        await expect(p.createServer({ ...o, mounts: [{ volume: far }] })).rejects.toThrow(/is in nyc1/);
+        await expect(p.createServer({ ...o, mounts: [{ volume: far }] })).rejects.toThrow('digitalocean: volume far is in nyc1: a droplet in tor1 cannot mount it');
+        // With no region asked for the droplet goes where its first volume is, which the second must be in too.
+        await expect(p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', mounts: [{ volume: vol }, { volume: far }] })).rejects.toThrow('digitalocean: volume far is in nyc1: a droplet in tor1 cannot mount it');
         expect(creates(fake)).toEqual([]);
         await p.createServer({ ...o, mounts: [{ volume: vol }] });
         // The volume object says it is free: it is read again, and found attached.
@@ -1054,34 +1040,37 @@ describe('DigitalOcean shared volumes: Network File Storage shares, mounted over
         expect(fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/nfs').pop()?.body).toMatchObject({ vpc_ids: [vpc], performance_tier: 'high' });
     });
 
-    it('a droplet created with a share joins its VPC, carries a tag for it, and mounts it over NFS at its path, now and at every boot', async () => {
+    it('a droplet created with a share joins its VPC, carries a tag for it, and mounts it over NFS at its path', async () => {
         const { fake, p } = make();
         const share = await p.createVolume({ name: 'models', region: 'nyc2', sizeGb: 50, shared: true });
         const s = await p.createServer({ name: 'gpu-1', offer: 'gpu-6000adax1-48gb', region: 'nyc2', mounts: [{ volume: share, path: '/data/models' }] });
         const body = creates(fake).pop();
         expect(body.vpc_uuid).toBe(share.raw.vpc_ids[0]);
         expect(body.tags).toEqual([`asap-vps-nfs:${share.id}:${Buffer.from('/data/models').toString('hex')}`]);
-        expect(body.user_data).toContain(`mount_share '10.10.0.5:/2559851/${share.id}' '/data/models'`);
-        expect(body.user_data).toContain('_netdev,nofail,nconnect=8,vers=4.1');
-        expect(body.user_data).toContain('apt_get install -y nfs-common');
+        const nfs = (path: string) => ({ source: `10.10.0.5:/2559851/${share.id}`, path, type: 'nfs', options: '_netdev,nofail,nconnect=8,vers=4.1' });
+        expect(body.user_data).toBe(mountScript([nfs('/data/models')]));
         expect(() => execFileSync('/bin/bash', ['-n'], { input: body.user_data })).not.toThrow();
         expect((await p.waitUntilRunning(s.id, fast)).mounts).toEqual([{ volumeId: share.id, path: '/data/models' }]);
         // By id, at its mountPath; with a block volume and the caller's tags too: all of it in one droplet.
         const block = await p.createVolume({ name: 'scratch', region: 'nyc2', sizeGb: 10 });
         const t = await p.createServer({ name: 'gpu-2', offer: 'gpu-6000adax1-48gb', region: 'nyc2', tags: ['team-a'], mounts: [{ volume: block.id }, { volume: share.id }] });
-        expect(creates(fake).pop()).toMatchObject({ volumes: [block.id], tags: ['team-a', `asap-vps-nfs:${share.id}:${Buffer.from('/mnt/models').toString('hex')}`] });
-        expect((await p.waitUntilRunning(t.id, fast)).mounts).toEqual([{ volumeId: block.id }, { volumeId: share.id, path: '/mnt/models' }]);
+        const hex = (path: string) => Buffer.from(path).toString('hex');
+        expect(creates(fake).pop()).toMatchObject({
+            volumes: [block.id], tags: ['team-a', `asap-vps-mount:${block.id}:${hex('/mnt/scratch')}`, `asap-vps-nfs:${share.id}:${hex('/mnt/models')}`],
+            user_data: mountScript([{ source: '/dev/disk/by-id/scsi-0DO_Volume_scratch', path: '/mnt/scratch', type: 'auto', options: 'defaults,nofail,discard,noatime' }, nfs('/mnt/models')]),
+        });
+        expect((await p.waitUntilRunning(t.id, fast)).mounts).toEqual([{ volumeId: block.id, path: '/mnt/scratch' }, { volumeId: share.id, path: '/mnt/models' }]);
     });
 
-    it('refuses before any droplet is asked for: a path for a block volume, a share elsewhere or not ACTIVE, a VPC no share is in', async () => {
+    it('refuses before any droplet is asked for: a share elsewhere or not ACTIVE, one where another volume is mounted, a VPC no share is in', async () => {
         const { fake, p } = make();
         const block = await p.createVolume({ name: 'scratch', region: 'nyc2', sizeGb: 10 });
         const share = await p.createVolume({ name: 'models', region: 'nyc2', sizeGb: 50, shared: true });
         const far = await p.createVolume({ name: 'far', region: 'atl1', sizeGb: 50, shared: true });
         const o = { name: 'x', offer: 'gpu-6000adax1-48gb', region: 'nyc2' as const };
-        await expect(p.createServer({ ...o, mounts: [{ volume: block, path: '/data' }] })).rejects.toThrow(/a mount path for a Block Storage volume/);
-        await expect(p.createServer({ ...o, mounts: [{ volume: far.id }] })).rejects.toThrow(/share far is in atl1: a droplet in nyc2 cannot mount it/);
-        await expect(p.createServer({ ...o, mounts: [{ volume: share.id, path: 'data' }] })).rejects.toThrow(/mount path "data" is not absolute/);
+        await expect(p.createServer({ ...o, mounts: [{ volume: far.id }] })).rejects.toThrow('digitalocean: volume far is in atl1: a droplet in nyc2 cannot mount it');
+        // Where the block volume is mounted by itself.
+        await expect(p.createServer({ ...o, mounts: [{ volume: block }, { volume: share, path: '/mnt/scratch' }] })).rejects.toThrow('digitalocean: two volumes are mounted at /mnt/scratch: give each a path of its own');
         await expect(p.createServer({ ...o, mounts: [{ volume: share.id }], providerOptions: { vpc_uuid: 'elsewhere' } })).rejects.toThrow(/vpc_uuid elsewhere is not a VPC of every share/);
         await expect(p.createServer({ ...o, mounts: [{ volume: share.id }], providerOptions: { vpc_uuid: 'elsewhere' } }))
             .rejects.toThrow(`digitalocean: vpc_uuid elsewhere is not a VPC of every share the droplet mounts (${share.raw.vpc_ids[0]})`);
@@ -1188,8 +1177,8 @@ describe('DigitalOcean shared volumes: Network File Storage shares, mounted over
 
     it('a size out of bounds, or a region with no default VPC, is refused before anything is made; one that fails to become ACTIVE is deleted, and its failure thrown', async () => {
         const { fake, p } = make();
-        await expect(p.createVolume({ name: 'tiny', region: 'nyc2', sizeGb: 49, shared: true })).rejects.toThrow(/50-32768 GB, not 49/);
-        await expect(p.createVolume({ name: 'huge', region: 'nyc2', sizeGb: 40000, shared: true })).rejects.toThrow(/50-32768 GB/);
+        await expect(p.createVolume({ name: 'tiny', region: 'nyc2', sizeGb: 49, shared: true })).rejects.toThrow('digitalocean: a shared volume is 50-32768 GB (sizeGb), not 49');
+        await expect(p.createVolume({ name: 'huge', region: 'nyc2', sizeGb: 40000, shared: true })).rejects.toThrow('digitalocean: a shared volume is 50-32768 GB (sizeGb), not 40000');
         fake.state.vpcs = fake.state.vpcs.filter((v) => v.region !== 'atl1');
         await expect(p.createVolume({ name: 'novpc', region: 'atl1', sizeGb: 50, shared: true })).rejects.toThrow(/region atl1 has no default VPC yet/);
         expect(fake.calls.filter((c) => c.method === 'POST' && c.path === '/v2/nfs')).toEqual([]);

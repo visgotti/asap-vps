@@ -14,13 +14,13 @@
 //     Block Storage volumes (`sbs_volume`, what every GPU type boots from), and
 //     a detached volume still bills: deleteServer deletes them too, all but the
 //     volumes the server was created with from CreateServerOptions.mounts (its
-//     MOUNT_TAG tags name them), which are the caller's.
+//     BLOCK_TAG tags name them), which are the caller's.
 //   - SSH keys belong to a Project (IAM), and Scaleway applies every key of a
 //     Project at boot to every server created in it.
 
 import { ApiClient, HttpResult, pollUntil, RequestInfo, S3Client, waitOf } from '../../Core/utils';
 import { AuthError, CapacityError, falseIfNotFound, isRetriable, NotFoundError, nullIfNotFound, ProviderError, QuotaError, quotedMessage } from '../../errors';
-import type { InitializedSSHKeyData, WaitOptions } from '../../types';
+import type { SSHKey, WaitOptions } from '../../types';
 import { fillPath, queryString, SCALEWAY_ENDPOINTS, ScalewayEndpoint } from './endpoints';
 import { imageVolumes, isUuid, mountedVolumeIds, parseZonedId, parseZones, SCALEWAY_ID, scalewayErrorText, toSSHKey, zonedId } from './mappers';
 import { SCALEWAY_EUR_USD } from './types';
@@ -29,7 +29,7 @@ import type {
     ScalewayCreateContainerBody, ScalewayCreateContainerNamespaceBody, ScalewayCreateFileSystemBody, ScalewayCreateImageBody, ScalewayCreateServerBody,
     ScalewayCreateSSHKeyBody, ScalewayDetachServerVolumeBody, ScalewayErrorBody, ScalewayExportBlockSnapshotBody, ScalewayFileSystem, ScalewayImage,
     ScalewayImportBlockSnapshotBody, ScalewayInstanceSnapshot, ScalewayMarketplaceImage, ScalewayParams, ScalewayRegion, ScalewayServer,
-    ScalewayServerActionBody, ScalewayServerType, ScalewayServerTypesAvailability, ScalewaySSHKey, ScalewayTask, ScalewayUpdateServerBody,
+    ScalewayServerActionBody, ScalewayServerType, ScalewayServerTypesAvailability, ScalewaySSHKey, ScalewayTask, ScalewayTypes, ScalewayUpdateServerBody,
     ScalewayVolumeSummary, ScalewayZone,
 } from './types';
 
@@ -304,7 +304,7 @@ export class ScalewayApi extends ApiClient {
      * volume: so the Block Storage volumes (`sbs_volume`) and, of a stopped
      * server, the local ones (`l_ssd`, `b_ssd`) are deleted here too, as they bill
      * until they are. The volumes it was created with from `mounts` (its
-     * MOUNT_TAG tags) are the caller's: they are detached, and kept, by both
+     * BLOCK_TAG tags) are the caller's: they are detached, and kept, by both
      * paths (checked live 2026-10-06: after a running server's `terminate` and
      * after a stopped server's plain DELETE, a mounted volume was `available`
      * with no references, and the root volume was deleted). Each volume is
@@ -635,7 +635,7 @@ export class ScalewayApi extends ApiClient {
     // ── SSH keys (IAM) ───────────────────────────────────────────────────
 
     /** The Project's SSH keys (disabled ones are not applied to servers, so they are not listed). */
-    async listSSHKeys(): Promise<InitializedSSHKeyData[]> {
+    async listSSHKeys(): Promise<SSHKey<ScalewayTypes>[]> {
         const project = this.requireProject('list its SSH keys');
         const keys = await this.pages<ScalewaySSHKey>(SCALEWAY_ENDPOINTS.listSSHKeys, { query: { project_id: project }, size: 'page_size' }, (b) => listOf(b, 'ssh_keys'));
         return keys.filter((k) => !k.disabled).map(toSSHKey);
@@ -646,14 +646,13 @@ export class ScalewayApi extends ApiClient {
      * registrations (checked live): the one that must not add a copy looks first
      * (addSSHKey), and deleting one leaves the other, which still authorizes it.
      */
-    async registerSSHKey(publicKey: string, keyName: string): Promise<InitializedSSHKeyData> {
+    async registerSSHKey(publicKey: string, keyName: string): Promise<SSHKey<ScalewayTypes>> {
         const project = this.requireProject('add an SSH key');
         return toSSHKey(await this.call<ScalewaySSHKey>(SCALEWAY_ENDPOINTS.createSSHKey, { json: { name: keyName, public_key: publicKey, project_id: project } satisfies ScalewayCreateSSHKeyBody }));
     }
 
-    /** true when it was deleted, false when the Project did not hold it. */
-    async deleteSSHKey(id: string | number): Promise<boolean> {
-        return isUuid(String(id)) && this.deleted(SCALEWAY_ENDPOINTS.deleteSSHKey, { path: { ssh_key_id: String(id) } });
+    async deleteSSHKey(id: string): Promise<void> {
+        if (isUuid(id)) await this.deleted(SCALEWAY_ENDPOINTS.deleteSSHKey, { path: { ssh_key_id: id } });
     }
 
     // ── Marketplace ──────────────────────────────────────────────────────

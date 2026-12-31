@@ -81,6 +81,11 @@ describe('Lambda instances', () => {
         for (const k of ['offerId', 'gpu', 'gpuCount', 'ip', 'privateIp', 'ssh', 'pricePerHour', 'billingStartedAt', 'mounts'] as const) expect(s[k]).toBeUndefined();
     });
 
+    it('its tags: a key with its value, or alone; none where Lambda gives none', () => {
+        expect(toServer(instance({ tags: [{ key: 'team', value: 'infra' }, { key: 'prod', value: '' }] })).tags).toEqual(['team=infra', 'prod']);
+        expect(toServer(instance()).tags).toEqual([]);
+    });
+
     it('its GPU: the model its type names, else its type\'s description; billed from its first passed health check, a date Lambda garbles being none', () => {
         const at = '2026-10-01T00:00:00Z';
         expect(toServer(instance({ instance_type: type(), first_healthy: at, ip: '203.0.113.5' }))).toMatchObject({

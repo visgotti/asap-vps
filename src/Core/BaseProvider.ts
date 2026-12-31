@@ -1,38 +1,37 @@
 // What every provider shares: its id, its capabilities, the platform's API
-// client they are built on, and the compute capability's shared logic
-// (ICompute), as every provider rents servers, with or without GPUs: waiting,
-// deleting until verified gone, cost, and reading a create's options the same
-// way everywhere (the offer, its region, the library's region and OS enums in
-// the platform's own names, and options the platform cannot honor). A provider
-// extends this with its platform's types (PlatformTypes) and its API client,
-// and implements the five calls only its API can make: listOffers,
-// createServer, getServer, listServers, deleteServer.
+// client they are built on, and the one reading of what a caller asks for: a
+// record or its id, an offer, a region and an image by the library's names or
+// the platform's own, a container and how it starts, mounts, a volume's kind
+// and size, an endpoint's port and workers. A provider extends this with its
+// platform's types (PlatformTypes) and its API client, and implements the calls
+// only its API can make (listOffers, createServer, getServer, listServers, and
+// removeServer, the delete deleteServer waits on; the account's SSH keys), then
+// the methods of each other capability its platform has.
 
-import type { CapabilityDescriptor, CapabilityName, Capable, ComputeTraits, ICompute, With } from '../capabilities';
+import type { CapabilityDescriptor, Capable, ComputeTraits, ICompute, ISSHKeys, SSHKeyTraits, VolumeKindTraits } from '../capabilities';
 import { MACHINE_TYPES, REGION_TYPES } from '../constants';
 import { CapacityError, isRetriable, NotFoundError, NotSupportedError, ProviderError } from '../errors';
 import type {
-    ContainerSpec, CostEstimate, CreateServerOptions, EndpointRequestInit, ImageChoice, ImageSpec, Offer, OfferQuery, PlatformTypes, PortProtocol, RefusableOption, RegistryAuth,
-    ResolvedContainer, Server, ServerListOptions, ServerStatus, Volume, VolumeMount, WaitOptions,
+    ContainerSpec, CostEstimate, CreateServerOptions, EndpointRequestInit, ImageChoice, ImageSpec, Offer, OfferQuery, PlatformTypes, PortProtocol, Ref, ResolvedContainer,
+    Server, ServerListOptions, ServerStatus, SSHKey, Volume, VolumeMount, VolumeOptions, WaitOptions,
 } from '../types';
 import {
-    ApiClient, cloudInitParts, containerBootScript, containerImageOf, Deadline, estimateServerCost, imageSpecOf, NoSuchImageError, parsePort, pollUntil,
-    refuseRetiredRegion, resolveContainer, restartWatch, Sleep, sshdBootScript, waitOf,
+    ApiClient, cloudInitParts, containerBootScript, cudaVersion, Deadline, estimateServerCost, imageSpecOf, NoSuchImageError, parsePort, pollUntil, resolveContainer,
+    restartWatch, Sleep, sshdBootScript, timeLeft, userDataScript, waitOf,
 } from './utils';
 
-/** What a createServer call rents, resolved from its `offer` (an offer object or an id), its places by the platform's own names (`TRegion`). */
-export type ResolvedOffer<TRaw = unknown, TRegion extends string = string> = {
+/** What a create rents, read from its `offer`: the offer's id, the offer itself where the caller passed it, and a way to have it either way. */
+export type AskedOffer<T extends PlatformTypes = PlatformTypes> = {
     id: string,
-    /** The offer object, when the caller passed one: this provider's own. */
-    offer?: Offer<TRaw, TRegion>,
-    /** The caller's region (in the platform's own name), else the offer's first region with stock. */
-    region?: TRegion,
+    offer?: Offer<T>,
+    /** The offer: as it was passed, or looked up by its id (once). */
+    read(): Promise<Offer<T>>,
 };
 
-/** A mount of createServer's `mounts`, read: the volume's id, the volume itself when the caller passed it, and the path asked for. */
-export type ResolvedMount<TRaw = unknown> = {
+/** One of a create's `mounts`, read: the volume's id, the volume itself where the caller passed it, and the path asked for. */
+export type AskedMount<T extends PlatformTypes = PlatformTypes> = {
     id: string,
-    volume?: Volume<TRaw>,
+    volume?: Volume<T>,
     path?: string,
 };
 
@@ -49,9 +48,22 @@ export type EnumTranslations = {
     cudaMachines?: Readonly<Partial<Record<MACHINE_TYPES, string>>>,
 };
 
+/**
+ * EnumTranslations, held to a platform's types: a name for each region and each
+ * Ubuntu its options offer, and for no other. The types name its Ubuntus
+ * themselves, rather than take them from its table's keys: a declaration file
+ * writes an enum's key in a table as a string, and what a package user compiles
+ * against would then be no MACHINE_TYPES at all.
+ */
+export type EnumsOf<T extends PlatformTypes> = {
+    regions?: Readonly<Record<T['region'], string>>,
+    machines?: Readonly<Record<T['machine'], string>>,
+    cudaMachines?: Readonly<Record<T['cudaMachine'], string>>,
+};
+
 const REGION_MEMBERS = new Set<string>(Object.values(REGION_TYPES));
 
-export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi extends ApiClient = ApiClient> implements Capable, ICompute<T> {
+export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi extends ApiClient = ApiClient> implements Capable, ICompute<T>, ISSHKeys<T> {
     /** How far apart a poll's reads are unless its options say. */
     static readonly POLL_INTERVAL_MS = 10_000;
     /**
@@ -74,9 +86,9 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
     }
 
     /** The provider's id: what its records and errors report. */
-    abstract readonly id: string;
-    /** What it can do and how (src/capabilities.ts): each key a capability whose interface the class implements, `compute` on every provider. */
-    abstract readonly capabilities: CapabilityDescriptor & { readonly compute: Readonly<ComputeTraits> };
+    abstract readonly id: T['id'];
+    /** What it can do and how (src/capabilities.ts): each key a capability whose interface the class implements. Every provider has `compute` and `sshKeys`: servers, and the keys that log in to them. */
+    abstract readonly capabilities: CapabilityDescriptor & { readonly compute: Readonly<ComputeTraits>, readonly sshKeys: Readonly<SSHKeyTraits> };
     /**
      * The platform's REST API, for an endpoint the capabilities do not cover:
      * `api.request('GET', '/path')` sends the key and returns the raw answer.
@@ -88,15 +100,6 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
     constructor(api: TApi) {
         this.api = api;
         this.enums = {};
-    }
-
-    get apiKey(): string {
-        return this.api.apiKey;
-    }
-
-    /** Whether it has capability `c`; when it does, it is typed with that capability's methods and traits. */
-    supports<C extends CapabilityName>(c: C): this is With<this, C> {
-        return this.capabilities[c] !== undefined;
     }
 
     protected get sleep(): Sleep {
@@ -122,17 +125,22 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
         });
     }
 
-    public abstract listOffers(query?: OfferQuery): Promise<Offer<T['offer'], T['regionName']>[]>;
-    public abstract createServer(options: CreateServerOptions<T>): Promise<Server<T['server'], T['regionName']>>;
-    public abstract getServer(id: string): Promise<Server<T['server'], T['regionName']> | null>;
-    public abstract listServers(options?: ServerListOptions): Promise<Server<T['server'], T['regionName']>[]>;
-    public abstract deleteServer(id: string, o?: WaitOptions): Promise<void>;
+    public abstract listOffers(query?: OfferQuery): Promise<Offer<T>[]>;
+    public abstract createServer(options: CreateServerOptions<T>): Promise<Server<T>>;
+    public abstract getServer(server: Ref<Server<T>>): Promise<Server<T> | null>;
+    public abstract listServers(options?: ServerListOptions): Promise<Server<T>[]>;
+    /** Asks the platform to delete a server, within `o`; one it does not have is no error. deleteServer asks, and sees that it is gone. */
+    protected abstract removeServer(id: string, o: WaitOptions): Promise<void>;
+    public abstract listSSHKeys(): Promise<SSHKey<T>[]>;
+    public abstract addSSHKey(publicKey: string, name: string): Promise<SSHKey<T>>;
+    public abstract deleteSSHKey(key: Ref<SSHKey<T>>): Promise<void>;
 
     /**
-     * Poll getServer until `done` accepts what it read (a server, or null once
+     * Polls getServer until `done` accepts what it read (a server, or null once
      * it is gone). A failed read that may be transient is polled through.
      */
-    public async waitForServer(id: string, done: (s: Server<T['server'], T['regionName']> | null) => boolean, o: WaitOptions = {}): Promise<Server<T['server'], T['regionName']> | null> {
+    public async waitForServer(server: Ref<Server<T>>, done: (s: Server<T> | null) => boolean, o: WaitOptions = {}): Promise<Server<T> | null> {
+        const id = this.idOf(server, 'server');
         return this.poll(() => this.getServer(id), done, {
             ...o,
             what: `server ${id}`,
@@ -147,10 +155,14 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
      * server this returns is one RemoteMachine.connect can take.
      * Throws when it errors, or disappears (NotFoundError) instead.
      */
-    public async waitUntilRunning(id: string, o: WaitOptions & { requireIp?: boolean } = {}): Promise<Server<T['server'], T['regionName']>> {
-        const requireIp = o.requireIp ?? this.capabilities.compute.kind === 'vm';
+    public async waitUntilRunning(server: Ref<Server<T>>, o: WaitOptions = {}): Promise<Server<T>> {
+        return this.untilRunning(this.idOf(server, 'server'), o, this.capabilities.compute.kind === 'vm');
+    }
+
+    /** waitUntilRunning; without `address`, a VM that runs is running before it has its public address. */
+    protected async untilRunning(id: string, o: WaitOptions, address: boolean): Promise<Server<T>> {
         const s = await this.poll(() => this.getServer(id), (x) => !x || ['error', 'terminating', 'terminated'].includes(x.status)
-            || (x.status === 'running' && (!requireIp || !!x.ip) && !this.comingUp(x)), {
+            || (x.status === 'running' && (!address || !!x.ip) && !this.comingUp(x)), {
             ...o,
             what: `server ${id}`,
             // A wait that runs out on a server that runs says what it was still waiting for.
@@ -168,7 +180,7 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
      * that names them later (it maps a container's ports only after the
      * container reads as running) says so here, and waitUntilRunning waits.
      */
-    protected comingUp(_server: Server<T['server'], T['regionName']>): boolean {
+    protected comingUp(_server: Server<T>): boolean {
         return false;
     }
 
@@ -177,7 +189,7 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
      * every five seconds, unless `o` says. Throws when it is gone
      * (NotFoundError), or errors or is deleted instead of stopping.
      */
-    protected async waitUntilStopped(id: string, o: WaitOptions = {}): Promise<Server<T['server'], T['regionName']>> {
+    protected async waitUntilStopped(id: string, o: WaitOptions = {}): Promise<Server<T>> {
         const s = await this.waitForServer(id, (x) => !x || ['stopped', 'error', 'terminating', 'terminated'].includes(x.status),
             waitOf(o, { timeoutMs: 10 * 60_000, intervalMs: 5000 }));
         if (!s) throw new NotFoundError(this.id, `server ${id} disappeared while it was stopping`);
@@ -194,7 +206,7 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
      * shows of a server that is rebooting (a Lambda instance reads as
      * unhealthy, a RunPod pod as stopped), which is waited through.
      */
-    protected async waitUntilRestarted(id: string, o: WaitOptions = {}, passing: readonly ServerStatus[] = []): Promise<Server<T['server'], T['regionName']>> {
+    protected async waitUntilRestarted(id: string, o: WaitOptions = {}, passing: readonly ServerStatus[] = []): Promise<Server<T>> {
         const back = restartWatch(BaseProvider.settleReads(waitOf(o, { intervalMs: BaseProvider.POLL_INTERVAL_MS }).intervalMs));
         const failed = (['error', 'stopped', 'terminating', 'terminated'] as const).filter((x) => !passing.includes(x));
         const s = await this.waitForServer(id, (x) => !x || (failed as readonly ServerStatus[]).includes(x.status) || back(x.status === 'running'), o);
@@ -209,47 +221,56 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
     }
 
     /**
-     * Delete, and keep asking (and deleting again) until the provider says it is
-     * gone. true only when verified; false when the deletes were accepted but the
-     * server is still there at the timeout. When the provider kept refusing the
-     * delete, the timeout throws, its last refusal as the cause. A server that is
-     * gone after a delete that failed for good (not isRetriable: what it deletes
-     * with the server, such as Scaleway's volumes, is left) throws that failure.
-     * `o.timeoutMs` bounds the whole of it, the provider's own waits included.
+     * Deletes the server, and keeps asking (and deleting again) until the
+     * provider says it is gone and what it held is let go of (`letGo`): for five
+     * minutes, read every five seconds, unless `o` says. A wait that runs out is
+     * a ProviderError with code 'timeout', the provider's last refusal as its
+     * cause where it kept refusing. A server that is gone after a delete that
+     * failed for good (not isRetriable: what it deletes with the server, such as
+     * Scaleway's volumes, is left) throws that failure.
      */
-    public async deleteServerAndWait(id: string, o: WaitOptions = {}): Promise<boolean> {
-        const { timeoutMs, intervalMs } = waitOf(o, { timeoutMs: 5 * 60_000, intervalMs: 5000 });
-        const end = Date.now() + timeoutMs;
+    public async deleteServer(server: Ref<Server<T>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(server, 'server');
+        const wait = waitOf(o, { timeoutMs: 5 * 60_000, intervalMs: 5000 });
+        const left = timeLeft(wait);
+        const letGo = await this.letGo(id);
         let refused: unknown;
         for (;;) {
             try {
                 // The time left is the delete's too: a provider whose delete waits waits no longer.
-                await this.deleteServer(id, { timeoutMs: Math.max(0, end - Date.now()), ...(o.intervalMs !== undefined ? { intervalMs: o.intervalMs } : {}) });
+                await this.removeServer(id, { timeoutMs: left().timeoutMs, ...(o.intervalMs !== undefined ? { intervalMs: o.intervalMs } : {}) });
                 refused = undefined;
             } catch (e) {
                 // Only the read below may say gone: a failed delete is retried, and remembered.
                 refused = e;
             }
-            let gone = false;
+            let now: Server<T> | null | undefined;
             try {
-                const s = await this.getServer(id);
-                gone = !s || s.status === 'terminated';
+                now = await this.getServer(id);
             } catch (e) {
                 if (!isRetriable(e)) throw e;
             }
-            if (gone) {
+            if (now === null || now?.status === 'terminated') {
                 // Gone, but the delete failed for good at what it does besides (the volumes Scaleway deletes with
                 // the server): not a verified delete. A failure that may be transient is one the server outlived.
                 if (refused !== undefined && !isRetriable(refused)) throw refused;
-                return true;
+                return letGo(left());
             }
-            if (Date.now() >= end) {
-                if (refused === undefined) return false;
-                throw new ProviderError(this.id, `server ${id} is not deleted after ${Math.round(timeoutMs / 1000)} s: the delete kept failing (${(refused as Error).message})`,
-                    { code: 'timeout', cause: refused });
+            if (left().timeoutMs === 0) {
+                const why = refused === undefined ? `still ${now ? `${now.status} (${now.providerStatus})` : 'there'} after its delete was accepted` : `the delete kept failing: ${(refused as Error).message}`;
+                throw new ProviderError(this.id, `server ${id} is not deleted after ${Math.round(wait.timeoutMs / 1000)} s (${why}): it may still bill`, { code: 'timeout', cause: refused });
             }
-            await this.sleep(intervalMs);
+            await this.sleep(wait.intervalMs);
         }
+    }
+
+    /**
+     * Read before a delete: what the server holds that outlives it (its
+     * volumes), as a wait until the platform has let go of it, run once the
+     * server is gone. Nothing, on a platform that lets go at once.
+     */
+    protected async letGo(_id: string): Promise<(o: WaitOptions) => Promise<void>> {
+        return async () => {};
     }
 
     /**
@@ -259,99 +280,119 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
      * provider reports no rate or start for it (a stopped server that bills only
      * its disk has no current run).
      */
-    public async getServerCost(id: string, at = Date.now()): Promise<CostEstimate | null> {
-        const s = await this.getServer(id);
+    public async getServerCost(server: Ref<Server<T>>, at = Date.now()): Promise<CostEstimate | null> {
+        const s = await this.getServer(server);
         return s ? estimateServerCost(s, at) : null;
     }
 
-    /**
-     * The offer a create names: its id, the offer object when one was passed
-     * (which must be this provider's), and the region: the caller's (a
-     * REGION_TYPES member in the platform's name), else the offer's first with stock.
-     */
-    protected resolveOffer(o: CreateServerOptions<T>): ResolvedOffer<T['offer'], T['regionName']> {
-        const asked = o.region !== undefined ? this.regionName(o.region) : undefined;
-        if (typeof o.offer === 'string') {
-            if (!o.offer) throw new ProviderError(this.id, 'createServer needs an offer (an offer from listOffers, or its id)');
-            return { id: o.offer, ...(asked ? { region: asked } : {}) };
+    // ── reading what a caller asks for ───────────────────────────────────
+
+    /** The id `ref` names, itself or its record's; `what` it is a reference to. A record of another provider's, and an empty id, are refused. */
+    protected idOf(ref: Ref<{ id: string, provider?: string }>, what: string): string {
+        if (typeof ref === 'object' && ref?.provider !== undefined && ref.provider !== this.id) {
+            throw new ProviderError(this.id, `${what} ${ref.id} is ${ref.provider}'s, not ${this.id}'s`);
         }
-        if (!o.offer?.id) throw new ProviderError(this.id, 'createServer needs an offer (an offer from listOffers, or its id)');
-        if (o.offer.provider !== this.id) throw new ProviderError(this.id, `offer ${o.offer.id} is ${o.offer.provider}'s, not ${this.id}'s`);
-        // An offer with stock nowhere (listOffers({ includeUnavailable: true }) lists them) and no region asked for is no capacity, on every provider.
-        if (asked === undefined && !o.offer.regions.length) {
-            throw new CapacityError(this.id, `offer ${o.offer.id} has no stock anywhere right now: pick an offer with regions, or ask for a region`);
-        }
-        // This provider's own offer (checked above): its regions are its own names for its places.
-        const offer = o.offer as Offer<T['offer'], T['regionName']>;
-        const region = asked ?? offer.regions[0];
-        return { id: offer.id, offer, ...(region ? { region } : {}) };
+        const id = typeof ref === 'object' ? ref?.id : ref;
+        if (typeof id !== 'string' || !id.trim()) throw new ProviderError(this.id, `no ${what} is named: pass one of ${this.id}'s, or its id`);
+        return id;
     }
 
-    /** A region as the platform names it: a REGION_TYPES member it maps, or the caller's own name (one of its own, as its types take it). */
-    protected regionName(region: string): T['regionName'] {
-        refuseRetiredRegion(region);
-        if (!REGION_MEMBERS.has(region)) return region as T['regionName'];
+    /** The offer a create names. An id is looked up only when something asks for what the offer says (`read`). */
+    protected offerOf(o: { offer: Ref<Offer<T>> }): AskedOffer<T> {
+        const id = this.idOf(o.offer, 'offer');
+        if (typeof o.offer === 'object') return { id, offer: o.offer, read: async () => o.offer as Offer<T> };
+        let found: Promise<Offer<T>> | undefined;
+        return {
+            id,
+            read: () => found ??= this.listOffers({ includeUnavailable: true, includeInterruptible: true }).then((all) => {
+                const offer = all.find((x) => x.id === id);
+                if (!offer) throw new NotFoundError(this.id, `no offer "${id}" (listOffers lists them)`);
+                return offer;
+            }),
+        };
+    }
+
+    /**
+     * The region a create goes to: the one asked for (as regionName read it),
+     * else one its volumes, or else its image, are in (`bound`, the first that
+     * says any; the offer's own first with stock where they leave a choice).
+     * An offer with no stock, and nothing else to say where, is no capacity, on
+     * every provider.
+     */
+    protected async placeOf(asked: T['regionName'] | undefined, rented: AskedOffer<T>, ...bound: Array<readonly T['regionName'][] | undefined>): Promise<T['regionName']> {
+        if (asked) return asked;
+        const among = bound.find((x) => x?.length);
+        if (among?.length === 1) return among[0];
+        const { regions } = await rented.read();
+        const first = among ? regions.find((r) => among.includes(r)) ?? among[0] : regions[0];
+        if (!first) throw new CapacityError(this.id, `offer ${rented.id} has no stock anywhere right now: pick an offer with regions, or ask for a region`);
+        return first;
+    }
+
+    /** Where an image passed as its record boots; undefined for any other `image`, which does not say. */
+    protected regionsOf(image: ImageChoice<T> | undefined): readonly T['regionName'][] | undefined {
+        return typeof image === 'object' && 'regions' in image ? image.regions : undefined;
+    }
+
+    /** `region` as the platform names it: a REGION_TYPES member it maps, or its own name for a place; undefined where none is asked for. */
+    protected regionName(region: string): T['regionName'];
+    protected regionName(region: string | undefined): T['regionName'] | undefined;
+    protected regionName(region: string | undefined): T['regionName'] | undefined {
+        if (region === undefined || !REGION_MEMBERS.has(region)) return region;
         const mapped = this.enums.regions?.[region as REGION_TYPES];
-        if (!mapped) throw new NotSupportedError(this.id, `region "${region}" (REGION_TYPES has no ${this.id} region by that name)`);
-        return mapped as T['regionName'];
-    }
-
-    /**
-     * A VM's image as the platform names it: the caller's own name for one, as
-     * it is; a MACHINE_TYPES member (or `{ os }`), the platform's image of that
-     * Ubuntu; `{ os, cuda }`, its GPU image of it (`cudaMachines`: the
-     * platform's, or the caller's where it depends on what is rented).
-     * undefined stays undefined.
-     */
-    protected imageName(image: ImageChoice | undefined, cudaMachines: EnumTranslations['cudaMachines'] = this.enums.cudaMachines): string | undefined {
-        const spec = this.imageSpec(image);
-        if (!spec) return image as string | undefined;
-        const mapped = (spec.cuda === undefined ? this.enums.machines : cudaMachines)?.[spec.os as MACHINE_TYPES];
-        if (!mapped) {
-            throw new NotSupportedError(this.id, spec.cuda === undefined
-                ? `image "${spec.os}" (MACHINE_TYPES has no ${this.id} image by that name)`
-                : `image "${spec.os}" with cuda (${this.id} has no GPU image of that Ubuntu)`);
-        }
+        if (!mapped) throw new NotSupportedError(this.id, `region "${region}" (${this.id} has no place there)`);
         return mapped;
     }
 
-    /**
-     * A container's image as a registry reference: the caller's own, as it is;
-     * a MACHINE_TYPES member or `{ os, cuda }`, the image Docker Hub has for it
-     * (`ubuntu`, `nvidia/cuda`), the same on every platform. undefined stays
-     * undefined. A combination no image exists for is refused as a VM's is
-     * (NotSupportedError).
-     */
-    protected containerImageName(image: ImageChoice | undefined): string | undefined {
-        const spec = this.imageSpec(image);
-        return spec ? this.checked(() => containerImageOf(spec)) : image as string | undefined;
+    /** The keys a create names, each as pickSSHKeys takes one: its id, its name, its fingerprint or its public key. */
+    protected keysOf(o: { sshKeys?: Array<Ref<SSHKey<T>>> }): string[] {
+        return (o.sshKeys ?? []).map((k) => this.idOf(k, 'SSH key'));
+    }
+
+    /** The least disk a create asks for, in GB; one that is no size is refused. */
+    protected diskOf(o: { diskGb?: number }): number | undefined {
+        if (o.diskGb !== undefined && !(o.diskGb > 0 && o.diskGb < Infinity)) throw new ProviderError(this.id, `diskGb is a size in GB above 0, not ${o.diskGb}`);
+        return o.diskGb;
+    }
+
+    /** For a platform whose servers have the disk their offer says: refuses an offer with less than the create asks for. */
+    protected async checkFixedDisk(o: { diskGb?: number }, read: () => Promise<Offer<T>>): Promise<void> {
+        const least = this.diskOf(o);
+        if (least === undefined) return;
+        const { id, diskGb = 0 } = await read();
+        if (diskGb < least) throw new CapacityError(this.id, `offer ${id} has a ${diskGb} GB disk, less than the ${least} GB asked for (diskGb): pick one with more`);
     }
 
     /**
-     * The CUDA version a container's host must run: `minCudaVersion`, else the
-     * version its image is asked for by (`{ os, cuda }`: NVIDIA's CUDA image
-     * does not start on an older driver). undefined when neither says.
+     * What a server's `image` names: `spec`, by the library's names
+     * (imageSpecOf); `own`, by the platform's, a record of the account's or
+     * `{ id }`; neither, when it names none. A string that is no name of the
+     * library's is refused, with how to say what it may have meant.
      */
-    protected minCudaOf(o: { minCudaVersion?: string, image?: ImageChoice, container?: ContainerSpec }): string | undefined {
-        return o.minCudaVersion ?? this.imageSpec(o.container ? o.container.image : o.image)?.cuda;
+    protected imageOf(image: ImageChoice<T> | undefined): { spec?: ImageSpec, own?: string } {
+        if (image === undefined) return {};
+        if (typeof image === 'object' && 'id' in image) return { own: this.idOf(image, 'image') };
+        const spec = this.checked(() => imageSpecOf(image as string | ImageSpec));
+        if (spec) return { spec };
+        throw new ProviderError(this.id, `image ${JSON.stringify(image)} is no name of the library's (MACHINE_TYPES): a name of ${this.id}'s own is { id: ${JSON.stringify(image)} }, and a registry image runs as container: { image: ${JSON.stringify(image)} }`);
     }
 
     /**
-     * An image named by the library's enums, as a spec (imageSpecOf), for a
-     * provider to check against what is rented; undefined for a name of the
-     * platform's own, and for none. One that names what the enums do not have
-     * is refused.
+     * The platform's name for its image of an Ubuntu: its plain one, or (`gpu`)
+     * the one with the NVIDIA driver, `gpuImages` where which that is depends on
+     * what is rented. One it has none of is refused.
      */
-    protected imageSpec(image: ImageChoice | undefined): ImageSpec | undefined {
-        return this.checked(() => imageSpecOf(image));
+    protected imageName(os: string, gpu: boolean, gpuImages: EnumTranslations['cudaMachines'] = this.enums.cudaMachines): string {
+        const mapped = (gpu ? gpuImages : this.enums.machines)?.[os as MACHINE_TYPES];
+        if (!mapped) throw new NotSupportedError(this.id, `image "${os}" (${this.id} has no ${gpu ? 'GPU ' : ''}image of that Ubuntu)`);
+        return mapped;
     }
 
     /**
      * What `read` makes of a caller's option (an image named by the library's
      * enums, a port, a container), its errors as this provider's: an image no
-     * such combination exists of is not supported (NotSupportedError, as an
-     * option the platform cannot honor is); anything not well formed is a
-     * ProviderError, `what` saying whose it is.
+     * such combination exists of is not supported (NotSupportedError); anything
+     * not well formed is a ProviderError, `what` saying whose it is.
      */
     private checked<R>(read: () => R, what = ''): R {
         try {
@@ -362,56 +403,57 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
         }
     }
 
-    /**
-     * For a provider whose offers each have a fixed GPU count: `gpuCount` may be
-     * given only when it equals that count (`known`: the offer object's, or read
-     * from its id). Anything else is refused rather than rented as something else.
-     */
-    protected checkFixedGpuCount(o: CreateServerOptions<T>, known: number | undefined): void {
-        if (o.gpuCount === undefined || o.gpuCount === known) return;
-        throw new NotSupportedError(this.id, known === undefined
-            ? `createServer option "gpuCount" with an offer id (pass the offer itself, whose GPU count is fixed)`
-            : `createServer option "gpuCount" ${o.gpuCount}: this offer has ${known} GPU(s); pick an offer with ${o.gpuCount}`);
+    /** A container as it runs (resolveContainer): its image a registry reference, one named by the library's enums kept up when it is given no command. */
+    protected resolved(c: ContainerSpec): ResolvedContainer {
+        if (!c.image) throw new ProviderError(this.id, 'a container needs an image');
+        return this.checked(() => resolveContainer(c));
+    }
+
+    /** What a server of a container platform runs: its `container`, else its `image`, by default Ubuntu 24.04. */
+    protected containerOf(o: { image?: ImageChoice<T>, container?: ContainerSpec }): ResolvedContainer {
+        if (o.container && o.image !== undefined) throw new ProviderError(this.id, 'pass "container" or "image", not both (the container is the server here: no image boots under it)');
+        const { own, spec = { os: MACHINE_TYPES.UBUNTU_24 } } = this.imageOf(o.image);
+        return this.resolved(o.container ?? { image: own ?? spec });
     }
 
     /**
-     * A provider refuses what it cannot honor, rather than dropping it silently:
-     * the options its PlatformTypes.refused names, which its CreateServerOptions
-     * leave out, and which code typed for any provider can still pass.
+     * What a container's start runs before its command, where the platform
+     * gives it no SSH server and no cloud-init: a server that takes
+     * `publicKeys` as root's, then `userData`, then `exec` of the command
+     * (`sh -c '<this>' asap-vps <command...>`); undefined where it needs
+     * neither. The command must be known to be handed over to: a container
+     * named by the library's enums has one (it is kept up), an image of the
+     * caller's own is given one or refused, as its own start cannot be read from
+     * here and would be replaced by nothing.
      */
-    protected rejectOptions(o: object, keys: readonly RefusableOption[]): void {
-        for (const k of keys) {
-            const v = (o as Partial<Record<RefusableOption, unknown>>)[k];
-            const empty = v === undefined || (Array.isArray(v) && v.length === 0)
-                || (typeof v === 'object' && v !== null && !Array.isArray(v) && Object.keys(v).length === 0);
-            if (!empty) throw new NotSupportedError(this.id, `createServer option "${String(k)}"`);
+    protected containerStart(c: ResolvedContainer, publicKeys: readonly string[], userData?: string): string | undefined {
+        this.checkStart(c, { sshKeys: publicKeys.length > 0, userData });
+        if (!publicKeys.length && !userData) return undefined;
+        return `${publicKeys.length ? this.checked(() => sshdBootScript(publicKeys)) : ''}${userData ? userDataScript(userData) : ''}exec "$@"`;
+    }
+
+    /** containerStart's refusals, for a provider to make before it asks its platform anything. */
+    protected checkStart(c: ResolvedContainer, o: { sshKeys: boolean, userData?: string }): void {
+        if (o.userData && /^\s*#cloud-config/.test(o.userData)) {
+            throw new NotSupportedError(this.id, 'createServer option "userData" as cloud-config (a container runs no cloud-init: pass a script)');
+        }
+        const first = o.sshKeys ? 'sshKeys' : o.userData ? 'userData' : undefined;
+        if (first && !c.command?.length) {
+            throw new NotSupportedError(this.id, `createServer option "${first}" without "container.command" on an image of your own (${first === 'sshKeys' ? 'an SSH server is started' : 'the script is run'} before the command, which replaces the image's own start: say what it runs)`);
         }
     }
 
     /**
-     * The start of a container that `publicKeys` are to log in to, on a
-     * platform that gives a container no SSH server: the shell its start runs
-     * first (sshdBootScript: an SSH server taking them as root's), then
-     * `script` where the caller has one, then the container's own command,
-     * which it becomes (`sh -c '<this>' asap-vps <command...>`). The command
-     * must be known to be handed over to: a container named by the library's
-     * enums has one (it is kept up), an image of the caller's own is given one,
-     * or the keys are refused: its own start cannot be read from here, and
-     * would be replaced by nothing.
+     * The CUDA version ('major.minor') the driver under a container must run, as
+     * its `minCudaVersion` says (asked for, or what its image is named by);
+     * undefined where it needs none. Refused: one that is no version, and any on
+     * a machine without an NVIDIA GPU (`nvidia`), which has no such driver.
      */
-    protected sshStart(c: ResolvedContainer, publicKeys: readonly string[], script?: string): string {
-        this.sshCommand(c);
-        return `${this.checked(() => sshdBootScript(publicKeys))}${script ? `${script}\n` : ''}exec "$@"`;
-    }
-
-    /**
-     * The command a container that is to be logged in to hands over to, once
-     * its SSH server is started; one that has none is refused (sshStart says
-     * why), which a provider asks before it reads anything of the account.
-     */
-    protected sshCommand(c: ResolvedContainer): string[] {
-        if (c.command?.length) return c.command;
-        throw new NotSupportedError(this.id, 'createServer option "sshKeyIds" without "command" on an image of your own (the SSH server is started before the command, which replaces the image\'s own start: say what it runs)');
+    protected cudaOf(c: ResolvedContainer, nvidia: boolean): string | undefined {
+        if (c.minCudaVersion === undefined) return undefined;
+        const version = cudaVersion(c.minCudaVersion);
+        if (!nvidia) throw new NotSupportedError(this.id, `a container that needs CUDA ${version} on a machine without an NVIDIA GPU`);
+        return version;
     }
 
     /** `ports` as each is read (parsePort): its number and protocol, the same on every provider; one that is not a port is refused. */
@@ -420,32 +462,81 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
     }
 
     /**
-     * A container platform's container: `container`, or the top-level `image`,
-     * `env`, `command`, `ports` and `registryAuth` it stands for, never both
-     * (refused); undefined when neither names an image. It is as it runs
-     * (resolveContainer): its image a registry reference, and one named by the
-     * library's enums kept up when it is given no command.
+     * A VM's user data, one cloud-init document whose parts run in this order:
+     * what the platform leaves to the library (`own`: a second key, the mounts
+     * of its volumes), so that a login and the data are there for what follows;
+     * the caller's; and for a `container` the script that runs it with Docker
+     * (containerBootScript), with its NVIDIA GPUs (`gpu`) and the volumes mounted at `paths`.
      */
-    protected containerOf(o: {
-        image?: ImageChoice, env?: Record<string, string>, command?: string[], ports?: string[], registryAuth?: RegistryAuth, container?: ContainerSpec,
-    }): ResolvedContainer | undefined {
-        const both = o.container ? (['image', 'env', 'command', 'ports', 'registryAuth'] as const).filter((k) => o[k] !== undefined) : [];
-        if (both.length) throw new ProviderError(this.id, `pass "container" or ${both.map((k) => `"${k}"`).join(', ')}, not both`);
-        const c: ContainerSpec | undefined = o.container ?? (o.image === undefined ? undefined
-            : { image: o.image, ...(o.env ? { env: o.env } : {}), ...(o.command ? { command: o.command } : {}), ...(o.ports ? { ports: o.ports } : {}), ...(o.registryAuth ? { registryAuth: o.registryAuth } : {}) });
-        return c && this.checked(() => resolveContainer(c));
+    protected userDataWith(o: { userData?: string, container?: ContainerSpec }, { gpu, own = [], paths = [] }: { gpu: boolean, own?: Array<string | undefined>, paths?: string[] }): string | undefined {
+        const c = o.container && this.resolved(o.container);
+        if (c) this.cudaOf(c, gpu);
+        return cloudInitParts([...own, o.userData, c ? this.checked(() => containerBootScript(c, { gpu, paths }), 'container: ') : undefined]);
     }
 
     /**
-     * A VM's user data: the caller's, the platform's own scripts (`own`: its
-     * volumes' mounts), and, for a `container`, the first-boot script that
-     * runs it with Docker (containerBootScript), its GPUs passed through where
-     * it has any, in that order, as one cloud-init document.
+     * A create's `mounts`, read: each volume's id and the path asked for, an
+     * absolute one; the same volume twice, and two at one path, are refused.
+     * Where a volume is and whether it is free are the platform's to check.
      */
-    protected userDataWith(o: { userData?: string, container?: ContainerSpec }, gpu: boolean, own: string[] = []): string | undefined {
-        const c = o.container;
-        if (c && !c.image) throw new ProviderError(this.id, 'a container needs an image');
-        return cloudInitParts([o.userData, ...own, c ? this.checked(() => containerBootScript(c, { gpu }), 'container: ') : undefined]);
+    protected mountsOf(mounts: ReadonlyArray<VolumeMount<T>> | undefined): Array<AskedMount<T>> {
+        const out: Array<AskedMount<T>> = [];
+        for (const { volume, path } of mounts ?? []) {
+            const id = this.idOf(volume, 'volume');
+            if (out.some((x) => x.id === id)) throw new ProviderError(this.id, `volume ${id} is mounted twice`);
+            if (path !== undefined && !/^\/\S*$/.test(path)) throw new ProviderError(this.id, `mount path "${path}": an absolute path, without spaces`);
+            if (path !== undefined) this.checkFreePath(path, out);
+            out.push({ id, ...(typeof volume === 'object' ? { volume } : {}), ...(path !== undefined ? { path } : {}) });
+        }
+        return out;
+    }
+
+    /** Refuses a path something else is mounted at already. */
+    protected checkFreePath(path: string, taken: ReadonlyArray<{ path?: string }>): void {
+        if (taken.some((x) => x.path === path)) throw new ProviderError(this.id, `two volumes are mounted at ${path}: give each a path of its own`);
+    }
+
+    /**
+     * The volume a create asks for, by what the platform makes
+     * (`capabilities.volumes`): the kind asked for, else a block device where it
+     * makes one, and its size in whole GB, undefined where a volume grows as it
+     * fills. A kind it does not make, and a size it does not make it in, are refused.
+     */
+    protected volumeOf(o: Pick<VolumeOptions, 'sizeGb' | 'shared'>): { shared: boolean, sizeGb?: number } {
+        const kinds: Partial<Record<'block' | 'shared', Readonly<VolumeKindTraits>>> = this.capabilities.volumes ?? {};
+        const shared = o.shared ?? !kinds.block;
+        const kind = shared ? kinds.shared : kinds.block;
+        if (!kind) {
+            throw new NotSupportedError(this.id, shared ? 'createVolume option "shared" (it makes block devices, each held by one server at a time)'
+                : 'createVolume option "shared" false (it makes filesystems that many servers mount at once)');
+        }
+        if (kind.size === 'elastic') return { shared };
+        const { minGb = 1, maxGb = Infinity } = kind;
+        const sizeGb = Math.ceil(o.sizeGb ?? NaN);
+        if (!(sizeGb >= minGb && sizeGb <= maxGb && sizeGb < Infinity)) {
+            throw new ProviderError(this.id, `a ${shared ? 'shared ' : ''}volume is ${maxGb < Infinity ? `${minGb}-${maxGb}` : `at least ${minGb}`} GB (sizeGb), not ${o.sizeGb}`);
+        }
+        return { shared, sizeGb };
+    }
+
+    /**
+     * An endpoint's port, its workers and its environment as asked, the port in
+     * it as PORT (and by the platform's other names for it, `alsoAs`): what is
+     * out of range, of the platform's too (`most`), is refused.
+     */
+    protected endpointOf(o: { port?: number, minWorkers?: number, maxWorkers?: number, container: { env?: Record<string, string> } }, most: { min: number, max: number }, alsoAs: string[] = []) {
+        const { port = 80, minWorkers: min = 0, maxWorkers: max = 1, container: { env = {} } } = o;
+        if (!(Number.isInteger(port) && port > 0 && port < 65536)) throw new ProviderError(this.id, `bad port ${port}: a number from 1 to 65535`);
+        const names = ['PORT', ...alsoAs];
+        for (const k of names) {
+            if (env[k] !== undefined && env[k] !== String(port)) throw new ProviderError(this.id, `env.${k} is the endpoint's port: pass port (${env[k]}), not env.${k}`);
+        }
+        const whole = Number.isInteger(min) && Number.isInteger(max);
+        if (!(whole && min >= 0 && min <= max && max >= 1 && min <= most.min && max <= most.max)) {
+            const up = (n: number) => (n < Infinity ? ` (at most ${n})` : '');
+            throw new ProviderError(this.id, `workers: 0 <= minWorkers${up(most.min)} <= maxWorkers${up(most.max)}, maxWorkers >= 1, not ${min} and ${max}`);
+        }
+        return { port, min, max, env: { ...env, ...Object.fromEntries(names.map((k) => [k, String(port)])) } };
     }
 
     /**
@@ -478,24 +569,5 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
             await r.body?.cancel().catch(() => undefined);
             await this.api.sleep(intervalMs);
         }
-    }
-
-    /**
-     * createServer's `mounts`, read: each volume's id (a volume object must be
-     * this provider's), the path asked for, and the same volume twice refused.
-     * Where it is and whether it is free are the platform's to check.
-     */
-    protected mountsOf(mounts: ReadonlyArray<VolumeMount<any>> | undefined): Array<ResolvedMount<T['volume']>> {
-        const out: Array<ResolvedMount<T['volume']>> = [];
-        for (const m of mounts ?? []) {
-            const v = m.volume;
-            if (typeof v !== 'string' && v?.provider !== this.id) throw new ProviderError(this.id, `volume ${v?.id} is ${v?.provider}'s, not ${this.id}'s`);
-            const id = typeof v === 'string' ? v : v.id;
-            if (!id) throw new ProviderError(this.id, 'a mount needs a volume (a volume from listVolumes or createVolume, or its id)');
-            if (out.some((x) => x.id === id)) throw new ProviderError(this.id, `volume ${id} is mounted twice`);
-            const path = (m as { path?: string }).path;
-            out.push({ id, ...(typeof v === 'string' ? {} : { volume: v as Volume<T['volume']> }), ...(path !== undefined ? { path } : {}) });
-        }
-        return out;
     }
 }

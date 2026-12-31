@@ -1,13 +1,14 @@
-// The provider registry: every shipped provider by id, built from a key, and
-// the environment variables asap-vps reads those keys from.
+// The provider registry: every shipped provider by id, built from its settings
+// or its key, and the environment variables asap-vps reads those from.
 
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { supports } from '../capabilities';
+import type { CreateServerOptions, Server } from '../types';
 import { BaseProvider } from '../Core/BaseProvider';
 import { LambdaCloud } from './LambdaCloud/LambdaCloud';
-import { createProvider, isProviderId, PROVIDERS, providerInfo, providerParams, providersFromEnv, providersWith } from './registry';
-import type { ProviderParamsOf } from './registry';
+import { createProvider, isProviderId, PROVIDERS, providerParams, providersFromEnv, providersWith } from './registry';
+import type { Provider, ProviderParamsOf } from './registry';
 import { Scaleway } from './Scaleway/Scaleway';
 
 describe('provider registry', () => {
@@ -16,7 +17,7 @@ describe('provider registry', () => {
         for (const [id, info] of Object.entries(PROVIDERS)) {
             const p = createProvider(id, `${id}-key`);
             expect(p).toBeInstanceOf(BaseProvider);
-            expect([p.id, info.id, p.apiKey]).toEqual([id, id, `${id}-key`]);
+            expect([p.id, info.id, p.api.apiKey]).toEqual([id, id, `${id}-key`]);
             // What it can do is known without building one, and is what the class says.
             expect(info.capabilities).toBe(p.capabilities);
         }
@@ -40,7 +41,7 @@ describe('provider registry', () => {
         expect([scaleway.api.projectId, scaleway.api.zones]).toEqual(['11111111-1111-4111-8111-111111111111', ['fr-par-2']]);
         expect(createProvider('runpod', { apiKey: 'k', cloud: 'COMMUNITY' }).cloud).toBe('COMMUNITY');
         expect(createProvider('vast', { apiKey: 'k', verifiedOnly: false, minReliability: 0.5 })).toMatchObject({ verifiedOnly: false, minReliability: 0.5 });
-        expect(createProvider('lambda', { apiKey: 'k' }).apiKey).toBe('k');
+        expect(createProvider('lambda', { apiKey: 'k' }).api.apiKey).toBe('k');
         // @ts-expect-error Lambda has no Project: that is Scaleway's setting.
         createProvider('lambda', { apiKey: 'k', projectId: 'p' });
         // @ts-expect-error RunPod's clouds are SECURE and COMMUNITY.
@@ -48,7 +49,44 @@ describe('provider registry', () => {
         const settings: ProviderParamsOf<'scaleway'> = { apiKey: 'k', accessKey: 'SCW123' };
         expect(createProvider('scaleway', settings)).toBeInstanceOf(Scaleway);
         // A provider by a name only known at run time takes what every provider does.
-        expect(createProvider(String('scaleway'), { apiKey: 'k' }).apiKey).toBe('k');
+        expect(createProvider(String('scaleway'), { apiKey: 'k' }).api.apiKey).toBe('k');
+    });
+
+    it('an id that may be any of several builds a provider as code written for all of them takes one', () => {
+        const id = (['lambda', 'runpod'] as const)[Number('0')];
+        const p = createProvider(id, 'k');
+        const any: Provider = p;
+        expect(any.id).toBe('lambda');
+        // @ts-expect-error which one it is is not known: narrow it first (supports)
+        expect(p.stopServer).toBeUndefined();
+        // What every one of them takes, it takes.
+        const create: (o: CreateServerOptions) => Promise<Server> = p.createServer.bind(p);
+        expect(typeof create).toBe('function');
+    });
+
+    describe('with no settings given, createProvider reads them from the environment', () => {
+        const before = { ...process.env };
+        afterEach(() => {
+            process.env = { ...before };
+        });
+
+        it('its key, and each other setting it takes; a setting given is all there is', () => {
+            Object.assign(process.env, { SCW_SECRET_KEY: 'scw-key', SCW_DEFAULT_PROJECT_ID: '11111111-1111-4111-8111-111111111111', SCW_ZONES: 'fr-par-2', RUNPOD_API_KEY: 'rp' });
+            const scaleway = createProvider('scaleway');
+            expect([scaleway.api.apiKey, scaleway.api.projectId, scaleway.api.zones]).toEqual(['scw-key', '11111111-1111-4111-8111-111111111111', ['fr-par-2']]);
+            expect(createProvider(String('runpod')).api.apiKey).toBe('rp');
+            // A key given is the key: the environment's settings are not mixed into it.
+            expect(createProvider('scaleway', 'other').api.projectId).toBeUndefined();
+        });
+
+        it('says which variable holds the key where it is not set', () => {
+            delete process.env.RUNPOD_API_KEY;
+            process.env.SCW_SECRET_KEY = ' ';
+            expect(() => createProvider('runpod')).toThrow(new Error('no API key for RunPod: set RUNPOD_API_KEY, or pass it to createProvider'));
+            expect(() => createProvider('scaleway')).toThrow(new Error('no API key for Scaleway: set SCW_SECRET_KEY, or pass it to createProvider'));
+            // An id it does not know is what is wrong, not its key.
+            expect(() => createProvider('fly')).toThrow(/^unknown provider "fly"/);
+        });
     });
 
     it('finds the providers that have every capability asked for, from their descriptors', () => {
@@ -83,7 +121,7 @@ describe('provider registry', () => {
 
     it('builds from an environment only the providers with a key set', () => {
         const ps = providersFromEnv({ RUNPOD_API_KEY: 'rp', DIGITAL_OCEAN_API_KEY: '  ', VAST_API_KEY: 'va' });
-        expect(ps.map((p) => [p.id, p.apiKey])).toEqual([['runpod', 'rp'], ['vast', 'va']]);
+        expect(ps.map((p) => [p.id, p.api.apiKey])).toEqual([['runpod', 'rp'], ['vast', 'va']]);
         expect(providersFromEnv({ RUNPOD_API_KEY: 'rp', VAST_API_KEY: 'va' }, ['vast']).map((p) => p.id)).toEqual(['vast']);
         expect(() => providersFromEnv({}, ['nope'])).toThrow(/unknown provider "nope"/);
     });
@@ -91,18 +129,25 @@ describe('provider registry', () => {
     it('names the key variables .env.template lists, one per provider, and the other settings its providers read', () => {
         const template = readFileSync(join(__dirname, '..', '..', '.env.template'), 'utf8');
         for (const info of Object.values(PROVIDERS)) {
-            for (const variable of [info.keyEnv, ...Object.values(info.paramsEnv ?? {})]) expect(template).toMatch(new RegExp(`^${variable}=`, 'm'));
+            for (const variable of Object.values(info.env)) expect(template).toMatch(new RegExp(`^${variable}=`, 'm'));
         }
+        expect(Object.fromEntries(Object.values(PROVIDERS).map((i) => [i.id, i.env]))).toEqual({
+            digitalocean: { apiKey: 'DIGITAL_OCEAN_API_KEY' }, runpod: { apiKey: 'RUNPOD_API_KEY' }, vast: { apiKey: 'VAST_API_KEY' }, lambda: { apiKey: 'LAMBDA_API_KEY' },
+            scaleway: { apiKey: 'SCW_SECRET_KEY', projectId: 'SCW_DEFAULT_PROJECT_ID', zones: 'SCW_ZONES', accessKey: 'SCW_ACCESS_KEY' },
+        });
     });
 
     it('hands a provider the other settings the environment has for it, and only with its key', () => {
         const env = { SCW_SECRET_KEY: ' scw-key ', SCW_DEFAULT_PROJECT_ID: '11111111-1111-4111-8111-111111111111', SCW_ZONES: 'fr-par-2, pl-waw' };
         const [scaleway] = providersFromEnv(env, ['scaleway']) as Scaleway[];
-        expect([scaleway.apiKey, scaleway.api.projectId, scaleway.api.zones]).toEqual(['scw-key', env.SCW_DEFAULT_PROJECT_ID, ['fr-par-2', 'pl-waw-1', 'pl-waw-2', 'pl-waw-3']]);
+        expect([scaleway.api.apiKey, scaleway.api.projectId, scaleway.api.zones]).toEqual(['scw-key', env.SCW_DEFAULT_PROJECT_ID, ['fr-par-2', 'pl-waw-1', 'pl-waw-2', 'pl-waw-3']]);
         // A setting without its key configures nothing; a setting that is empty is left out.
         expect(providersFromEnv({ SCW_DEFAULT_PROJECT_ID: env.SCW_DEFAULT_PROJECT_ID }, ['scaleway'])).toEqual([]);
-        expect(providerParams(providerInfo('scaleway'), { SCW_SECRET_KEY: 'k', SCW_DEFAULT_PROJECT_ID: '  ', SCW_ZONES: '' })).toEqual({ apiKey: 'k' });
+        expect(providerParams('scaleway', { SCW_SECRET_KEY: 'k', SCW_DEFAULT_PROJECT_ID: '  ', SCW_ZONES: '' })).toEqual({ apiKey: 'k' });
         // A provider with no extra settings takes the key alone.
-        expect(providerParams(providerInfo('runpod'), { RUNPOD_API_KEY: 'rp', SCW_DEFAULT_PROJECT_ID: 'x' })).toEqual({ apiKey: 'rp' });
+        expect(providerParams('runpod', { RUNPOD_API_KEY: 'rp', SCW_DEFAULT_PROJECT_ID: 'x' })).toEqual({ apiKey: 'rp' });
+        // None at all without the key.
+        expect(providerParams('scaleway', { SCW_DEFAULT_PROJECT_ID: 'x' })).toBeUndefined();
+        expect(() => providerParams('fly', {})).toThrow(/^unknown provider "fly"/);
     });
 });

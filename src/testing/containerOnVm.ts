@@ -16,7 +16,7 @@ import { writeFileSync } from 'fs';
 import { ProvisionResult, ProvisionTarget, ServerProvisioner } from '../Core/ServerProvisioner';
 import { VM_CONTAINER_ENV_FILE, VM_CONTAINER_NAME } from '../Core/utils';
 import { AuthError, CapacityError } from '../errors';
-import type { Offer, Server, WaitOptions } from '../types';
+import type { Offer, WaitOptions } from '../types';
 import { deleteRunKeys, liveOptions, liveRequested, loadCredentials, newRunName, runMatcher, sshRun, startWatchdog, sweepLeftovers, teardown, trackSSHKeys } from './live';
 import { makePrivateRegistry, PrivateRegistry, sweepPrivateRegistries } from './privateRegistry';
 
@@ -54,7 +54,7 @@ export function describeContainerOnVm<P extends ProvisionTarget>(t: ContainerOnV
     const paid = freeOnly ? it.skip : it;
 
     (requested ? describe : describe.skip)(`${t.target}: a container on a VM, from a private registry, against the live APIs${
-        requested ? '' : ` (set ASAP_VPS_LIVE=${t.target} to run it: it rents a real server and makes a registry)`}`, () => {
+        requested ? '' : ` (npm run test:live -- ${t.target} runs it: it rents a real server and makes a registry)`}`, () => {
         const runName = newRunName();
         const run = runMatcher(runName);
         let p: P;
@@ -62,7 +62,7 @@ export function describeContainerOnVm<P extends ProvisionTarget>(t: ContainerOnV
         let watchdog: { doneFile: string } | undefined;
         let refused = false;
         let keyIds = new Set<string>();
-        let made: ProvisionResult<Server> | undefined;
+        let made: ProvisionResult | undefined;
         const scw = () => ({ secretKey: process.env.SCW_SECRET_KEY!.trim(), projectId: process.env.SCW_DEFAULT_PROJECT_ID!.trim() });
         const server = () => {
             if (!made) throw new Error('no server (an earlier step failed)');
@@ -159,7 +159,7 @@ export function describeContainerOnVm<P extends ProvisionTarget>(t: ContainerOnV
         }, 30 * 60_000);
 
         paid('deleted, verified gone', async () => {
-            expect(await p.deleteServerAndWait(server().id, t.wait)).toBe(true);
+            await p.deleteServer(server(), t.wait);
         }, 20 * 60_000);
     });
 }

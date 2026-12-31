@@ -1,15 +1,14 @@
 // Places, in the library's words, as each provider's reference data has them
 // (src/Providers/<Platform>/places.ts): every region of the library's is some
 // provider's, and in one country, the one every provider's data says; each
-// provider's translation table is its data's; its own reading of a place's
-// country agrees with its data; and a name the library's regions had before
-// 0.1.0 is refused, never sent as a platform's own. What a provider does with
-// them through its calls is the contract's (contract.spec.ts); what its types
-// take, typing.spec.ts's. Whether the data is still the providers' is
+// provider's translation table is its data's; and its own reading of a place's
+// country agrees with its data. What a provider does with them through its
+// calls is the contract's (contract.spec.ts); what its types take,
+// typing.spec.ts's. Whether the data is still the providers' is
 // `npm run places:check`'s.
 
 import { COUNTRY_TYPES, REGION_COUNTRIES, REGION_TYPES } from '../constants';
-import { asCountry, refuseRetiredRegion, RETIRED_REGIONS } from '../Core/utils/places';
+import { asCountry } from '../Core/utils/places';
 import { countryOf as digitalOceanCountryOf, DIGITALOCEAN_ENUMS } from './DigitalOcean/mappers';
 import { DIGITALOCEAN_DATACENTERS } from './DigitalOcean/places';
 import { countryOf as lambdaCountryOf, LAMBDA_ENUMS } from './LambdaCloud/mappers';
@@ -160,22 +159,5 @@ describe('places: each provider\'s reference data', () => {
         // Every country of the sample is one of the library's.
         expect(VAST_LOCATIONS.countries.filter((c) => asCountry(c) === undefined)).toEqual([]);
         expect(Object.isFrozen(VAST_LOCATIONS)).toBe(true);
-    });
-});
-
-describe('places: the names before 0.1.0', () => {
-    it('each is refused, naming the region it is now, before anything is sent as a platform\'s own', () => {
-        expect(() => refuseRetiredRegion('toronto')).toThrow(expect.objectContaining({ name: 'ProviderError', message: 'asap-vps: region "toronto" is REGION_TYPES.CANADA_TORONTO ("canada_toronto") since 0.1.0' }));
-        expect(() => refuseRetiredRegion('paris_2')).toThrow('asap-vps: region "paris_2" is REGION_TYPES.FRANCE_PARIS_2 ("france_paris_2") since 0.1.0');
-        expect(() => refuseRetiredRegion('san_francisco_1')).toThrow('asap-vps: region "san_francisco_1" was DigitalOcean\'s sfo1, a legacy datacenter closed to new resources: no region of the library\'s is it now, so name it "sfo1"');
-        // Every one names a region of the library's now, or none (sfo1), and none is a name of the library's now.
-        expect(Object.values(RETIRED_REGIONS).filter((m) => m !== null && !NAMES.has(m))).toEqual([]);
-        expect(Object.keys(RETIRED_REGIONS).filter((old) => NAMES.has(old))).toEqual([]);
-        expect(Object.keys(RETIRED_REGIONS)).toHaveLength(20);
-        expect(Object.isFrozen(RETIRED_REGIONS)).toBe(true);
-    });
-
-    it('a name that is the library\'s now, a platform\'s own, or one that only looks retired goes through', () => {
-        for (const ok of ['canada_toronto', 'nyc1', 'nyc3', 'fr-par-2', 'US-TX-3', 'toString', 'constructor']) expect(() => refuseRetiredRegion(ok)).not.toThrow();
     });
 });

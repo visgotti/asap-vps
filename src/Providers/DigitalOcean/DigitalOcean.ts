@@ -8,44 +8,46 @@
 // for it. A powered-off droplet bills in full. Images are droplet snapshots:
 // region-bound (a transfer adds a region, at no extra charge), stored at
 // $0.06/GB-month, bootable on any size whose disk holds them; a GPU size's
-// scratch disk is not part of them. Volumes are Block Storage: in one region,
-// attached to one droplet at a time, mounted at /mnt/<name> (dashes as underscores) once formatted
-// (createVolume formats them), and kept when the droplet is deleted.
+// scratch disk is not part of them. Volumes are Block Storage, in one region
+// and attached to one droplet at a time, or Network File Storage shares that
+// many mount (`shared`): the library mounts either from a droplet's first
+// boot, and both are kept when it is deleted. DigitalOcean's tags take no
+// slash or space, so what a droplet mounts where is a tag of it, in hex.
 
 import type { CapabilityDescriptor, ProviderCapabilities } from '../../capabilities';
 import { MACHINE_TYPES } from '../../constants';
 import { BaseProvider } from '../../Core/BaseProvider';
-import { computeKind, Deadline, filterOffers, findSSHKey, pickSSHKeys, pollUntil, readOfferQuery, sshKeyFingerprint, timeLeft, waitOf } from '../../Core/utils';
+import {
+    computeKind, Deadline, filterOffers, findSSHKey, mountScript, pickSSHKeys, pollUntil, readOfferQuery, sshKeyFingerprint, timeLeft, waitOf,
+} from '../../Core/utils';
 import { CapacityError, falseIfNotFound, NotFoundError, NotSupportedError, nullIfNotFound, ProviderError, QuotaError, quotedMessage } from '../../errors';
 import type {
-    CreateServerOptions, CreateVolumeOptions, ImportImageOptions, InitializedSSHKeyData, Offer, OfferQuery, ProviderParams, RegionChoice, Server, ServerImage, ServerListOptions,
-    Volume, WaitOptions,
+    CreateServerOptions, CreateVolumeOptions, ImportImageOptions, Offer, OfferQuery, ProviderParams, Ref, RegionChoice, Server, ServerImage, ServerListOptions, SSHKey,
+    Volume, VolumeMount, WaitOptions,
 } from '../../types';
 import { DigitalOceanApi, sshKeyRef } from './api';
 import {
-    DIGITALOCEAN_BILLING, DIGITALOCEAN_ENUMS, DIGITALOCEAN_ID, DIGITALOCEAN_REFUSED, FS_TAG, nfsMountScript, nfsTag, toImage, toNfsVolume, toOffer, toServer, toVolume,
-    volumeMountScript,
+    BLOCK_TAG, blockMount, DIGITALOCEAN_BILLING, DIGITALOCEAN_ENUMS, DIGITALOCEAN_ID, mountTag, NFS_TAG, shareMount, toImage, toNfsVolume, toOffer, toServer, toVolume,
 } from './mappers';
 import type {
-    DigitalOceanAction, DigitalOceanCreateNfsParams, DigitalOceanDropletData, DigitalOceanImageData, DigitalOceanNfsShare, DigitalOceanRegionName, DigitalOceanSizeData,
-    DigitalOceanTypes, DigitalOceanVolumeData, DigitalOceanVpc,
+    DigitalOceanAction, DigitalOceanCreateNfsParams, DigitalOceanDropletData, DigitalOceanImageData, DigitalOceanNfsShare, DigitalOceanSizeData, DigitalOceanTypes,
+    DigitalOceanVolumeData, DigitalOceanVpc,
 } from './types';
 
 /** What DigitalOcean can do, and how: every capability asap-vps has. */
 export const DIGITALOCEAN_CAPABILITIES = {
-    compute: { kind: 'vm', gpu: true, cpu: true, userData: true, liveAvailability: true },
+    compute: { kind: 'vm', gpu: true, cpu: true },
     // A powered-off droplet still bills in full.
-    power: { stoppedBilling: 'full' },
+    power: { stoppedBilling: 'full', disk: 'kept' },
     restart: {},
-    sshKeys: { atCreate: 'chosen', appliedAtBoot: false },
+    sshKeys: { scope: 'server' },
     // Snapshots boot in the regions they are in; a transfer adds one.
     images: { scope: 'region' },
     imageCopy: {},
     // A custom image from a file at a URL (docs.digitalocean.com/products/custom-images/details/limits, 2026-07-13).
     imageImport: { formats: ['raw', 'qcow2', 'vhdx', 'vdi', 'vmdk'], compressions: ['gzip', 'bzip2'], maxGb: 100 },
-    // Block Storage: one droplet at a time, mounted at /mnt/<name> (dashes as underscores). Network File Storage (shared):
-    // NFS shares many droplets of its VPC mount at a path of their own (nyc2, ams3, atl1, ric1, mkc1, mem1).
-    volumes: { block: { mount: 'auto', size: 'fixed', minGb: 1, maxGb: 16384 }, shared: { mount: 'path', size: 'fixed', minGb: 50, maxGb: 32768 } },
+    // Block Storage: one droplet at a time. Network File Storage (shared): NFS shares many droplets of its VPC mount (nyc2, ams3, atl1, ric1, mkc1, mem1).
+    volumes: { block: { size: 'fixed', minGb: 1, maxGb: 16384 }, shared: { size: 'fixed', minGb: 50, maxGb: 32768 } },
     // A volume is attached to, and detached from, a droplet that runs, by a volume action.
     volumeAttach: {},
 } as const satisfies CapabilityDescriptor;
@@ -93,51 +95,55 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
      * meanwhile returns the registration it made. Another process has no such
      * memory: during that window it may register the key a second time.
      */
-    private readonly recentKeys = new Map<string, { key: InitializedSSHKeyData, at: number }>();
+    private readonly recentKeys = new Map<string, { key: SSHKey<DigitalOceanTypes>, at: number }>();
 
     constructor(params: ProviderParams | string) {
         super(new DigitalOceanApi(params));
     }
 
     /** Every size, with its GPUs where it has them (`kind: 'gpu'` for those only, `'cpu'` for plain droplets). */
-    public async listOffers(query: OfferQuery = {}): Promise<Offer<DigitalOceanSizeData, DigitalOceanRegionName>[]> {
+    public async listOffers(query: OfferQuery = {}): Promise<Offer<DigitalOceanTypes>[]> {
         if (readOfferQuery(query).matchesNone) return [];
         return filterOffers((await this.api.all<DigitalOceanSizeData>('/v2/sizes', 'sizes')).map(toOffer), query);
     }
 
     /**
-     * A droplet of the offer's size in its region. `image` defaults to
-     * DigitalOcean's GPU image for a GPU size's vendor and GPU count, and to
-     * Ubuntu 24.04 for any other size; `{ os, cuda }` is its NVIDIA image for the
-     * size (Ubuntu 24.04 only), refused on an AMD size. `sshKeyIds` names keys of the account: an
-     * id or DigitalOcean's (MD5) fingerprint goes to DigitalOcean as it is,
-     * which refuses one the account does not hold; a name, a public key or a
-     * SHA256 fingerprint is looked up first, and one the account does not hold
-     * is refused before anything is created. `mounts` attaches volumes of the
-     * droplet's region that no droplet holds now (each read first: one elsewhere
-     * or attached is refused); each is mounted at its mountPath.
+     * A droplet of the offer's size. Its default image is DigitalOcean's GPU
+     * image for a GPU size's vendor and GPU count, and Ubuntu 24.04 for any
+     * other; `{ os, cuda }` is its NVIDIA image for the size (Ubuntu 24.04
+     * only), refused on a size with no NVIDIA GPU. A key named by its id or by
+     * DigitalOcean's (MD5) fingerprint goes to DigitalOcean as it is, which
+     * refuses one the account does not hold; any other name for one is looked up first.
      */
-    public async createServer(o: CreateServerOptions<DigitalOceanTypes>): Promise<Server<DigitalOceanDropletData, DigitalOceanRegionName>> {
-        this.rejectOptions(o, DIGITALOCEAN_REFUSED);
-        const { id: size, offer, region } = this.resolveOffer(o);
-        this.checkFixedGpuCount(o, offer ? offer.gpuCount : DigitalOcean.gpuCountOf(size) ?? (size.startsWith('gpu-') ? undefined : 0));
-        if (!region) throw new ProviderError(this.id, 'a droplet needs a region (one of the offer\'s regions)');
-        // An AMD size boots no NVIDIA image (cudaImages has none for it): said with what it does boot.
-        if (this.imageSpec(o.image)?.cuda !== undefined && DigitalOcean.AMD_SIZE.test(size)) {
+    public async createServer(o: CreateServerOptions<DigitalOceanTypes>): Promise<Server<DigitalOceanTypes>> {
+        const rented = this.offerOf(o);
+        const size = rented.id;
+        const gpu = rented.offer ? rented.offer.gpuCount > 0 : size.startsWith('gpu-');
+        const asked = this.regionName(o.region);
+        const named = this.keysOf(o);
+        const { own, spec } = this.imageOf(o.image);
+        if (spec?.cuda !== undefined && DigitalOcean.AMD_SIZE.test(size)) {
             throw new NotSupportedError(this.id, `image with cuda on ${size} (an AMD GPU: its image, the default, has ROCm)`);
         }
-        // Nor does a size without GPUs: the NVIDIA images are for the GPU sizes (the same refusal as Scaleway's).
-        if (this.imageSpec(o.image)?.cuda !== undefined && (offer ? offer.gpuCount === 0 : !size.startsWith('gpu-'))) {
+        if (spec?.cuda !== undefined && !gpu) {
             throw new NotSupportedError(this.id, `image with cuda on ${size} (it has no GPU: DigitalOcean's NVIDIA images boot its GPU sizes only)`);
         }
-        const image = this.imageName(o.image, DigitalOcean.cudaImages(size)) ?? DigitalOcean.defaultImage(size, offer);
-        const attached = await this.attachable(o, region);
-        const volumes = attached.blocks.map((v) => v.id);
-        const vpc = this.shareVpc(attached.shares.map((m) => m.share), o.providerOptions?.vpc_uuid);
-        const tags = [...(o.tags ?? []), ...attached.shares.map((m) => nfsTag(m.share.id, m.path))];
-        const own = [volumeMountScript(attached.blocks), nfsMountScript(attached.shares)].filter((x): x is string => !!x);
-        const userData = this.userDataWith(o, (offer?.gpuCount ?? DigitalOcean.gpuCountOf(size) ?? (size.startsWith('gpu-') ? 1 : 0)) > 0, own);
-        const keys = o.sshKeyIds?.length ? await this.keyRefs(o.sshKeyIds) : [];
+        const image = own ?? (spec ? this.imageName(spec.os, spec.cuda !== undefined, DigitalOcean.cudaImages(size)) : DigitalOcean.defaultImage(size, gpu));
+        await this.checkFixedDisk(o, rented.read);
+        const { blocks, shares } = await this.mountable(o.mounts);
+        const region = await this.placeOf(asked, rented, [...blocks, ...shares].slice(0, 1).map((v) => v.region), this.regionsOf(o.image));
+        const away = [...blocks, ...shares].find((v) => v.region !== region);
+        if (away) throw new ProviderError(this.id, `volume ${away.name} is in ${away.region}: a droplet in ${region} cannot mount it`);
+        const vpc = this.shareVpc(shares.map((v) => v.raw), o.providerOptions?.vpc_uuid);
+        const userData = this.userDataWith(o, {
+            gpu: gpu && !DigitalOcean.AMD_SIZE.test(size),
+            own: [mountScript([...blocks.map((v) => blockMount(v, v.mountPath)), ...shares.map((v) => shareMount(v.raw, v.mountPath))])],
+            paths: [...blocks, ...shares].map((v) => v.mountPath),
+        });
+        const tags = [...(o.tags ?? []), ...blocks.map((v) => mountTag(BLOCK_TAG, v.id, v.mountPath)), ...shares.map((v) => mountTag(NFS_TAG, v.id, v.mountPath))];
+        const long = tags.find((t) => t.length > 255);
+        if (long) throw new ProviderError(this.id, `tag "${long.slice(0, 40)}...": a tag is at most 255 characters (a mount path, which is kept in one, about 100)`);
+        const keys = await this.keyRefs(named);
         const body = {
             name: o.name,
             region,
@@ -146,7 +152,7 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
             ...(keys.length ? { ssh_keys: keys } : {}),
             ...(userData ? { user_data: userData } : {}),
             ...(tags.length ? { tags } : {}),
-            ...(volumes.length ? { volumes } : {}),
+            ...(blocks.length ? { volumes: blocks.map((v) => v.id) } : {}),
             ...(vpc ? { vpc_uuid: vpc } : {}),
             ...o.providerOptions,
         };
@@ -168,8 +174,8 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
         }
     }
 
-    public async getServer(id: string): Promise<Server<DigitalOceanDropletData, DigitalOceanRegionName> | null> {
-        const droplet = await this.api.getDroplet(id);
+    public async getServer(server: Ref<Server<DigitalOceanTypes>>): Promise<Server<DigitalOceanTypes> | null> {
+        const droplet = await this.api.getDroplet(this.idOf(server, 'server'));
         return droplet ? toServer(droplet) : null;
     }
 
@@ -178,7 +184,7 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
      * DigitalOcean lists GPU droplets only with `?type=gpus` (its plain list
      * is the others), so `kind` decides which lists are read.
      */
-    public async listServers(options: ServerListOptions = {}): Promise<Server<DigitalOceanDropletData, DigitalOceanRegionName>[]> {
+    public async listServers(options: ServerListOptions = {}): Promise<Server<DigitalOceanTypes>[]> {
         const kind = computeKind(options.kind);
         const gpus = kind === 'cpu' ? [] : await this.api.all<DigitalOceanDropletData>('/v2/droplets?type=gpus', 'droplets');
         const plain = kind === 'gpu' ? [] : await this.api.all<DigitalOceanDropletData>('/v2/droplets', 'droplets');
@@ -186,20 +192,25 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
         return [...gpus, ...plain].filter((d) => !seen.has(d.id) && !!seen.add(d.id)).map(toServer);
     }
 
-    /** Idempotent: a droplet that is already gone is deleted. */
-    public async deleteServer(id: string): Promise<void> {
+    protected async removeServer(id: string): Promise<void> {
         await this.api.deleteDroplet(id);
     }
 
-    /** The GPU count a GPU size slug names ('gpu-h100x8-640gb': 8), or undefined. */
-    static gpuCountOf(sizeSlug: string): number | undefined {
-        const m = /^gpu-[a-z0-9]+?x(\d+)-/.exec(sizeSlug);
-        return m ? Number(m[1]) : undefined;
+    /** The volumes a droplet holds read as attached to it for a while after it is gone (seen live 2026-10-06), and no other can take them till then. */
+    protected override async letGo(id: string): Promise<(o: WaitOptions) => Promise<void>> {
+        const held = (await this.api.getDroplet(id).catch(() => null))?.volume_ids ?? [];
+        return async (o) => {
+            const left = timeLeft(o);
+            for (const volumeId of held) {
+                const v = await this.api.getVolume(volumeId);
+                if (v) await this.releasedByGone(v, left());
+            }
+        };
     }
 
     /** DigitalOcean's recommended image: AMD (ROCm), 8-GPU NVIDIA, single-GPU NVIDIA, or plain Ubuntu for a size without GPUs. */
-    static defaultImage(sizeSlug: string, offer?: Offer<unknown>): string {
-        if (offer ? offer.gpuCount === 0 : !sizeSlug.startsWith('gpu-')) return DigitalOcean.CPU_IMAGE;
+    static defaultImage(sizeSlug: string, gpu: boolean): string {
+        if (!gpu) return DigitalOcean.CPU_IMAGE;
         if (DigitalOcean.AMD_SIZE.test(sizeSlug)) return DigitalOcean.AMD_IMAGE;
         if (DigitalOcean.X8_SIZE.test(sizeSlug)) return DigitalOcean.NVIDIA_8GPU_IMAGE;
         return DigitalOcean.NVIDIA_IMAGE;
@@ -229,7 +240,8 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
      * power-off DigitalOcean refuses or does not finish is no failure when the
      * droplet is off all the same (a slow shutdown finished meanwhile).
      */
-    public async stopServer(id: string, o: WaitOptions = {}): Promise<void> {
+    public async stopServer(server: Ref<Server<DigitalOceanTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(server, 'server');
         const wait = waitOf(o, { timeoutMs: DigitalOcean.SHUTDOWN_MS + DigitalOcean.ACTION_MS });
         const left = timeLeft(wait);
         const s = await this.getServer(id);
@@ -254,7 +266,8 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
      * power on because it is on by now (another start got there first) is
      * started all the same.
      */
-    public async startServer(id: string, o: WaitOptions = {}): Promise<void> {
+    public async startServer(server: Ref<Server<DigitalOceanTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(server, 'server');
         const left = timeLeft(waitOf(o, { timeoutMs: DigitalOcean.ACTION_MS }));
         if (await this.power(id, `no droplet ${id}`) === 'active') return;
         try {
@@ -270,7 +283,8 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
      * completes once the droplet has booted again. A droplet that is off is
      * refused: a restart is of a server that runs.
      */
-    public async restartServer(id: string, o: WaitOptions = {}): Promise<void> {
+    public async restartServer(server: Ref<Server<DigitalOceanTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(server, 'server');
         const left = timeLeft(waitOf(o, { timeoutMs: DigitalOcean.ACTION_MS }));
         if (await this.power(id, `no droplet ${id}`) === 'off') throw this.notRunning(id, 'stopped');
         await this.action(id, 'reboot', left());
@@ -286,12 +300,12 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
 
     /** After an action that leaves a droplet on: it is read as on (one deleted meanwhile is gone), and waited for if DigitalOcean does not say so yet. */
     private async active(id: string, o: Deadline): Promise<void> {
-        if (await this.power(id) !== 'active') await this.waitUntilRunning(id, { ...o, requireIp: false });
+        if (await this.power(id) !== 'active') await this.untilRunning(id, o, false);
     }
 
     // ── SSH keys ─────────────────────────────────────────────────────────
 
-    public async listSSHKeys(): Promise<InitializedSSHKeyData[]> {
+    public async listSSHKeys(): Promise<SSHKey<DigitalOceanTypes>[]> {
         return this.api.listSSHKeys();
     }
 
@@ -301,31 +315,33 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
      * account's list does not show it yet (recentKeys): idempotent within one
      * provider, best-effort across processes for those seconds.
      */
-    public async addSSHKey(publicKey: string, keyName: string): Promise<InitializedSSHKeyData> {
+    public async addSSHKey(publicKey: string, name: string): Promise<SSHKey<DigitalOceanTypes>> {
         const listed = findSSHKey(await this.listSSHKeys(), publicKey);
         if (listed) return listed;
         const fingerprint = sshKeyFingerprint(publicKey);
         const recent = this.recentKeys.get(fingerprint);
         if (recent && Date.now() - recent.at < DigitalOcean.KEY_LAG_MS) return recent.key;
-        const key = await this.api.registerSSHKey(publicKey.trim(), keyName);
+        const key = await this.api.registerSSHKey(publicKey.trim(), name);
         this.recentKeys.set(fingerprint, { key, at: Date.now() });
         return key;
     }
 
-    public async deleteSSHKey(id: string | number): Promise<boolean> {
-        for (const [fingerprint, r] of this.recentKeys) if (String(r.key.id) === String(id)) this.recentKeys.delete(fingerprint);
-        return this.api.deleteSSHKey(id);
+    public async deleteSSHKey(key: Ref<SSHKey<DigitalOceanTypes>>): Promise<void> {
+        const id = this.idOf(key, 'SSH key');
+        for (const [fingerprint, r] of this.recentKeys) if (r.key.id === id) this.recentKeys.delete(fingerprint);
+        await this.api.deleteSSHKey(id);
     }
 
     // ── images ───────────────────────────────────────────────────────────
 
     /** Every private image of the account: snapshots, backups and custom images alike. */
-    public async listImages(): Promise<ServerImage<DigitalOceanImageData, DigitalOceanRegionName>[]> {
+    public async listImages(): Promise<ServerImage<DigitalOceanTypes>[]> {
         return (await this.api.all<DigitalOceanImageData>('/v2/images?private=true', 'images')).filter((i) => i.status !== 'deleted').map(toImage);
     }
 
     /** A deleted image (DigitalOcean still answers for a custom one, as 'deleted') is null: it is gone. */
-    public async getImage(id: string): Promise<ServerImage<DigitalOceanImageData, DigitalOceanRegionName> | null> {
+    public async getImage(image: Ref<ServerImage<DigitalOceanTypes>>): Promise<ServerImage<DigitalOceanTypes> | null> {
+        const id = this.idOf(image, 'image');
         const found = await nullIfNotFound(this.api.call<{ image: DigitalOceanImageData }>('GET', `/v2/images/${encodeURIComponent(id)}`));
         return found && found.image.status !== 'deleted' ? toImage(found.image) : null;
     }
@@ -339,7 +355,7 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
      * made from it needs an SSH key, and has no IPv6. DigitalOcean ends an import
      * it cannot read 'deleted', with its message: thrown here.
      */
-    public async importImage(o: ImportImageOptions<DigitalOceanTypes>): Promise<ServerImage<DigitalOceanImageData, DigitalOceanRegionName>> {
+    public async importImage(o: ImportImageOptions<DigitalOceanTypes>): Promise<ServerImage<DigitalOceanTypes>> {
         if (!/^(https?|ftp):\/\/[^/]+\/./i.test(o.url)) throw new ProviderError(this.id, `an image is imported from an http(s) or ftp URL of a file, not "${o.url}"`);
         const { image } = await this.api.call<{ image: DigitalOceanImageData }>('POST', '/v2/images', {
             name: o.name, url: o.url, region: this.regionName(o.region), ...o.providerOptions,
@@ -351,7 +367,7 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
                 { ...waitOf(o, { timeoutMs: 60 * 60_000, intervalMs: 15_000 }), what: `import of ${o.name}`, describe: (i) => i.status ?? '?' });
         } catch (e) {
             // Still importing when the wait ran out: deleted, so it is not left to bill.
-            await this.deleteImage(String(image.id)).catch(() => undefined);
+            await this.deleteImage(toImage(image)).catch(() => undefined);
             throw new ProviderError(this.id, `import of ${o.name} from ${o.url}: ${quotedMessage(e, this.id)} (the import was deleted)`, { cause: e });
         }
         if (done.status !== 'available') throw new ProviderError(this.id, `import of ${o.name} from ${o.url} failed: ${done.error_message || done.status}`);
@@ -363,7 +379,8 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
      * off first (stopServer) for a consistent disk. Resolves once the snapshot is
      * listed, in the droplet's region only.
      */
-    public async createImage(serverId: string, o: { name: string } & WaitOptions): Promise<ServerImage<DigitalOceanImageData, DigitalOceanRegionName>> {
+    public async createImage(server: Ref<Server<DigitalOceanTypes>>, o: { name: string } & WaitOptions): Promise<ServerImage<DigitalOceanTypes>> {
+        const serverId = this.idOf(server, 'server');
         const path = `/v2/droplets/${encodeURIComponent(serverId)}`;
         await this.act(`${path}/actions`, { type: 'snapshot', name: o.name }, waitOf(o, { timeoutMs: 30 * 60_000 }));
         // The action names no image: the droplet's newest snapshot of that name is it.
@@ -375,7 +392,8 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
     }
 
     /** One deleted already is no error: DigitalOcean answers that delete with a 422 ("already deleted", seen live), not a 404. */
-    public async deleteImage(id: string): Promise<void> {
+    public async deleteImage(image: Ref<ServerImage<DigitalOceanTypes>>): Promise<void> {
+        const id = this.idOf(image, 'image');
         await falseIfNotFound(this.api.call('DELETE', `/v2/images/${encodeURIComponent(id)}`).catch((e) => {
             if (e instanceof ProviderError && e.status === 422 && /already deleted/i.test(e.message)) return;
             throw e;
@@ -383,12 +401,13 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
     }
 
     /** One transfer per missing region, side by side (DigitalOcean charges nothing extra for more regions). A region is a slug, or a REGION_TYPES member. */
-    public async copyImage(id: string, regions: Array<RegionChoice<DigitalOceanTypes>>, o: WaitOptions = {}): Promise<ServerImage<DigitalOceanImageData, DigitalOceanRegionName>> {
+    public async copyImage(image: Ref<ServerImage<DigitalOceanTypes>>, regions: Array<RegionChoice<DigitalOceanTypes>>, o: WaitOptions = {}): Promise<ServerImage<DigitalOceanTypes>> {
+        const id = this.idOf(image, 'image');
         // Where, read first: a region of the library's DigitalOcean has none of is refused before the image is read.
         const wanted = [...new Set(regions.map((r) => this.regionName(r)))];
-        const image = await this.getImage(id);
-        if (!image) throw new NotFoundError(this.id, `no image ${id}`);
-        const missing = wanted.filter((r) => !image.regions.includes(r));
+        const now = await this.getImage(id);
+        if (!now) throw new NotFoundError(this.id, `no image ${id}`);
+        const missing = wanted.filter((r) => !now.regions.includes(r));
         const started = await Promise.all(missing.map((region) =>
             this.api.call<{ action: DigitalOceanAction }>('POST', `/v2/images/${encodeURIComponent(id)}/actions`, { type: 'transfer', region })));
         await Promise.all(started.map(({ action }) => this.waitForAction(action.id, o)));
@@ -400,13 +419,14 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
     // ── volumes ──────────────────────────────────────────────────────────
 
     /** The account's Block Storage volumes and Network File Storage shares (`shared`), in every region. */
-    public async listVolumes(): Promise<Volume<DigitalOceanVolumeData | DigitalOceanNfsShare, DigitalOceanRegionName>[]> {
+    public async listVolumes(): Promise<Volume<DigitalOceanTypes>[]> {
         const [blocks, shares] = await Promise.all([this.api.all<DigitalOceanVolumeData>('/v2/volumes', 'volumes'), this.shares()]);
         return [...blocks.map(toVolume), ...shares.map(toNfsVolume)];
     }
 
-    /** A Block Storage volume or an NFS share, by its id. */
-    public async getVolume(id: string): Promise<Volume<DigitalOceanVolumeData | DigitalOceanNfsShare, DigitalOceanRegionName> | null> {
+    /** A Block Storage volume or an NFS share. */
+    public async getVolume(volume: Ref<Volume<DigitalOceanTypes>>): Promise<Volume<DigitalOceanTypes> | null> {
+        const id = this.idOf(volume, 'volume');
         const v = await this.api.getVolume(id);
         if (v) return toVolume(v);
         const share = await this.findShare(id);
@@ -414,44 +434,36 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
     }
 
     /**
-     * A Block Storage volume of `sizeGb` GiB in `region`, formatted ext4 (so a
-     * droplet it is attached to mounts it at its mountPath, /mnt/<name> with dashes
-     * as underscores). Its name is lowercase
-     * letters, digits and dashes, starting with a letter (at most 64). It bills
-     * until deleteVolume, attached or not.
+     * A Block Storage volume, formatted ext4 (`providerOptions.filesystem_type`
+     * says another), or with `shared` an NFS share (createShare). Its name is
+     * lowercase letters, digits and dashes, starting with a letter (at most 64).
      */
-    public async createVolume(o: CreateVolumeOptions<DigitalOceanTypes> & { shared: true }): Promise<Volume<DigitalOceanNfsShare, DigitalOceanRegionName>>;
-    public async createVolume(o: CreateVolumeOptions<DigitalOceanTypes> & { shared?: false }): Promise<Volume<DigitalOceanVolumeData, DigitalOceanRegionName>>;
-    public async createVolume(o: CreateVolumeOptions<DigitalOceanTypes>): Promise<Volume<DigitalOceanVolumeData | DigitalOceanNfsShare, DigitalOceanRegionName>>;
-    public async createVolume(o: CreateVolumeOptions<DigitalOceanTypes>): Promise<Volume<DigitalOceanVolumeData | DigitalOceanNfsShare, DigitalOceanRegionName>> {
+    public async createVolume(o: CreateVolumeOptions<DigitalOceanTypes> & { shared: true }): Promise<Volume<DigitalOceanTypes, DigitalOceanNfsShare>>;
+    public async createVolume(o: CreateVolumeOptions<DigitalOceanTypes> & { shared?: false }): Promise<Volume<DigitalOceanTypes, DigitalOceanVolumeData>>;
+    public async createVolume(o: CreateVolumeOptions<DigitalOceanTypes>): Promise<Volume<DigitalOceanTypes>>;
+    public async createVolume(o: CreateVolumeOptions<DigitalOceanTypes>): Promise<Volume<DigitalOceanTypes>> {
         if (!/^[a-z][a-z0-9-]{0,63}$/.test(o.name)) throw new ProviderError(this.id, `volume name "${o.name}": lowercase letters, digits and dashes, starting with a letter (at most 64)`);
-        if (o.shared) return this.createShare(o);
-        const size = Math.ceil(o.sizeGb);
-        if (!(size >= 1 && size <= 16384)) throw new ProviderError(this.id, `a volume is 1-16384 GiB, not ${o.sizeGb}`);
-        // Tagged with its filesystem: DigitalOcean says it only in this answer, never in a read. The tag and the request
-        // take it from one place, so an option given but unset (undefined) formats ext4 as tagged, never a bare disk tagged ext4.
-        const { filesystem_type, tags: given, ...rest } = o.providerOptions ?? {};
-        const filesystem = filesystem_type ?? 'ext4';
-        const tags = [...(given ?? []), ...(filesystem ? [`${FS_TAG}${filesystem}`] : [])];
+        const { sizeGb } = this.volumeOf(o);
+        if (o.shared) return this.createShare(o, sizeGb!);
+        // Named but unset is not named: a volume with no filesystem is one no droplet could mount.
+        const { filesystem_type = 'ext4', ...rest } = o.providerOptions ?? {};
         const { volume } = await this.api.call<{ volume: DigitalOceanVolumeData }>('POST', '/v2/volumes', {
-            name: o.name, size_gigabytes: size, region: this.regionName(o.region), ...rest, ...(filesystem ? { filesystem_type: filesystem } : {}), tags,
+            name: o.name, size_gigabytes: sizeGb, region: this.regionName(o.region), filesystem_type, ...rest,
         });
         return toVolume(volume);
     }
 
     /** A Block Storage volume one droplet holds is refused: detach it, or delete the droplet (that detaches it). An NFS share is waited for until gone. */
-    public async deleteVolume(id: string, o: WaitOptions = {}): Promise<void> {
+    public async deleteVolume(volume: Ref<Volume<DigitalOceanTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(volume, 'volume');
         if (await falseIfNotFound(this.api.call('DELETE', `/v2/volumes/${encodeURIComponent(id)}`))) return;
         const share = await this.findShare(id);
         if (share) await this.deleteShare(share, o);
     }
 
-    /**
-     * The `attach` volume action, waited for. A droplet that was created
-     * without it does not mount it by itself: mount /dev/disk/by-id/scsi-0DO_Volume_<name>
-     * at its mountPath (DigitalOcean mounts a formatted volume by itself only at a create).
-     */
-    public async attachVolume(volumeId: string, serverId: string, o: WaitOptions = {}): Promise<void> {
+    /** The `attach` volume action, waited for: the droplet then has it as /dev/disk/by-id/scsi-0DO_Volume_<name>, to mount. */
+    public async attachVolume(volume: Ref<Volume<DigitalOceanTypes>>, server: Ref<Server<DigitalOceanTypes>>, o: WaitOptions = {}): Promise<void> {
+        const [volumeId, serverId] = [this.idOf(volume, 'volume'), this.idOf(server, 'server')];
         const read = await this.api.getVolume(volumeId);
         if (!read && await this.findShare(volumeId)) {
             throw new NotSupportedError(this.id, 'attaching a shared volume (an NFS share) to a droplet that runs: it is mounted over the network, by any droplet of its VPC (mount host:mount_path of its raw), or at a create (mounts)');
@@ -471,29 +483,14 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
      * is left as it is. A share is refused, as its attach is: it was never
      * attached, and a droplet that mounts it goes on mounting it.
      */
-    public async detachVolume(volumeId: string, serverId: string, o: WaitOptions = {}): Promise<void> {
+    public async detachVolume(volume: Ref<Volume<DigitalOceanTypes>>, server: Ref<Server<DigitalOceanTypes>>, o: WaitOptions = {}): Promise<void> {
+        const [volumeId, serverId] = [this.idOf(volume, 'volume'), this.idOf(server, 'server')];
         const v = await this.api.getVolume(volumeId);
         if (!v && await this.findShare(volumeId)) {
             throw new NotSupportedError(this.id, 'detaching a shared volume (an NFS share): it is mounted over the network, not attached, so unmount it on the droplet');
         }
         if (!v || !v.droplet_ids?.includes(Number(serverId))) return;
         await this.volumeAction(v, 'detach', serverId, o);
-    }
-
-    /**
-     * Deletes the droplet, verified gone, and waits until DigitalOcean has let
-     * go of the volumes it held: they read as attached to it for a while after
-     * it is gone (seen live 2026-10-06), and no droplet can take them till then.
-     */
-    public override async deleteServerAndWait(id: string, o: WaitOptions = {}): Promise<boolean> {
-        const held = (await this.api.getDroplet(id).catch(() => null))?.volume_ids ?? [];
-        const left = timeLeft(o);
-        if (!(await super.deleteServerAndWait(id, left()))) return false;
-        for (const volumeId of held) {
-            const v = await this.api.getVolume(volumeId);
-            if (v) await this.releasedByGone(v, left());
-        }
-        return true;
     }
 
     // ── helpers ──────────────────────────────────────────────────────────
@@ -514,33 +511,24 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
         return after;
     }
 
-    /**
-     * The volumes a create mounts, each read now. A Block Storage volume must be
-     * in the droplet's region and attached to no droplet, and is mounted at its
-     * mountPath (a mount that asks for another path is refused). An NFS share
-     * must be in the droplet's region and ACTIVE, and is mounted at the mount's
-     * path (default its mountPath, /mnt/<name>).
-     */
-    private async attachable(o: CreateServerOptions<DigitalOceanTypes>, region: string): Promise<{ blocks: DigitalOceanVolumeData[], shares: Array<{ share: DigitalOceanNfsShare, path: string }> }> {
-        const blocks: DigitalOceanVolumeData[] = [];
-        const shares: Array<{ share: DigitalOceanNfsShare, path: string }> = [];
-        for (const m of this.mountsOf(o.mounts)) {
+    /** The volumes a create mounts, each read now, with the path it is mounted at as its mountPath: one a droplet holds, and a share not up yet, are refused. */
+    private async mountable(mounts: Array<VolumeMount<DigitalOceanTypes>> | undefined) {
+        const blocks: Array<Volume<DigitalOceanTypes, DigitalOceanVolumeData>> = [];
+        const shares: Array<Volume<DigitalOceanTypes, DigitalOceanNfsShare>> = [];
+        for (const m of this.mountsOf(mounts)) {
             const read = m.volume?.shared ? null : await this.api.getVolume(m.id);
-            if (read) {
-                if (m.path !== undefined) throw new NotSupportedError(this.id, 'a mount path for a Block Storage volume (DigitalOcean mounts it at /mnt/<its name>, dashes as underscores: its mountPath)');
-                const v = await this.releasedByGone(read);
-                if (v.region?.slug !== region) throw new ProviderError(this.id, `volume ${v.name} is in ${v.region?.slug}: a droplet in ${region} cannot attach it`);
-                if (v.droplet_ids?.length) throw new ProviderError(this.id, `volume ${v.name} is attached to droplet ${v.droplet_ids.join(', ')}: a volume is attached to one droplet at a time`);
-                blocks.push(v);
-                continue;
-            }
-            const share = await this.findShare(m.id);
-            if (!share) throw new NotFoundError(this.id, `no volume ${m.id}`);
-            if (share.region !== region) throw new ProviderError(this.id, `share ${share.name} is in ${share.region}: a droplet in ${region} cannot mount it`);
-            if (share.status !== 'ACTIVE' || !share.host || !share.mount_path) throw new ProviderError(this.id, `share ${share.name} is ${share.status}: it is mounted once ACTIVE`);
-            const path = m.path ?? toNfsVolume(share).mountPath!;
-            if (!path.startsWith('/')) throw new ProviderError(this.id, `mount path "${path}" is not absolute`);
-            shares.push({ share, path });
+            const block = read && toVolume(await this.releasedByGone(read));
+            const share = block ? null : await this.findShare(m.id);
+            if (block?.serverIds?.length) throw new ProviderError(this.id, `volume ${block.name} is attached to droplet ${block.serverIds.join(', ')}: a volume is attached to one droplet at a time`);
+            if (share && (share.status !== 'ACTIVE' || !share.host || !share.mount_path)) throw new ProviderError(this.id, `share ${share.name} is ${share.status}: it is mounted once ACTIVE`);
+            const at = (own: string) => {
+                const mountPath = m.path ?? own;
+                this.checkFreePath(mountPath, [...blocks, ...shares].map((v) => ({ path: v.mountPath })));
+                return { mountPath };
+            };
+            if (block) blocks.push({ ...block, ...at(block.mountPath) });
+            else if (share) shares.push({ ...toNfsVolume(share), ...at(toNfsVolume(share).mountPath) });
+            else throw new NotFoundError(this.id, `no volume ${m.id}`);
         }
         return { blocks, shares };
     }
@@ -568,13 +556,11 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
     }
 
     /**
-     * An NFS share of `sizeGb` (50-32768 GB, standard tier) in `region`'s
-     * default VPC (or the VPCs providerOptions.vpc_ids names), once ACTIVE. One
-     * that fails is deleted, and its failure thrown.
+     * An NFS share (standard tier) in `region`'s default VPC, or the VPCs
+     * providerOptions.vpc_ids names, once ACTIVE. One that fails is deleted, and
+     * its failure thrown.
      */
-    private async createShare(o: CreateVolumeOptions<DigitalOceanTypes> & { shared: true }): Promise<Volume<DigitalOceanNfsShare, DigitalOceanRegionName>> {
-        const size = Math.ceil(o.sizeGb);
-        if (!(size >= 50 && size <= 32768)) throw new ProviderError(this.id, `a shared volume (an NFS share) is 50-32768 GB, not ${o.sizeGb}`);
+    private async createShare(o: CreateVolumeOptions<DigitalOceanTypes> & { shared: true }, size: number): Promise<Volume<DigitalOceanTypes, DigitalOceanNfsShare>> {
         const region = this.regionName(o.region);
         const asked = o.providerOptions?.vpc_ids;
         const vpc = asked?.length ? undefined : (await this.api.all<DigitalOceanVpc>('/v2/vpcs', 'vpcs')).find((v) => v.default && v.region === region);
@@ -607,11 +593,11 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
      * 2026-10-05: a key added just before a create was not listed yet). Any
      * other reference is looked up in that list.
      */
-    private async keyRefs(refs: Array<string | number>): Promise<Array<string | number>> {
-        const own = (r: string | number) => typeof r === 'number' || /^\d+$/.test(r) || /^([0-9a-f]{2}:){15}[0-9a-f]{2}$/i.test(r);
+    private async keyRefs(refs: string[]): Promise<Array<string | number>> {
+        const own = (r: string) => /^\d+$/.test(r) || /^([0-9a-f]{2}:){15}[0-9a-f]{2}$/i.test(r);
         const named = refs.filter((r) => !own(r));
         const listed = named.length ? pickSSHKeys(await this.listSSHKeys(), named, this.id) : [];
-        return refs.map((r) => (own(r) ? sshKeyRef(r) : listed[named.indexOf(r)].id));
+        return refs.map((r) => sshKeyRef(own(r) ? r : listed[named.indexOf(r)].id));
     }
 
     /** A volume action on a droplet, waited for (actions of a volume are actions like a droplet's). */

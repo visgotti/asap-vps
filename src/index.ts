@@ -9,54 +9,44 @@ export * from './capabilities';
 
 // The base class a provider extends
 export { BaseProvider } from './Core/BaseProvider';
-export type { EnumTranslations, ResolvedMount, ResolvedOffer } from './Core/BaseProvider';
+export type { AskedMount, AskedOffer, EnumTranslations } from './Core/BaseProvider';
 
 // A machine behind SSH, whichever provider rented it
 export { RemoteMachine } from './Core/RemoteMachine';
-export type { RemoteLogin, RunOptions, RunResult, WriteFileOptions } from './Core/RemoteMachine';
+export type { RemoteFileOptions, RemoteLogin, RemoteOS, RemoteTarget, RunOptions, RunResult } from './Core/RemoteMachine';
 
-// Setting a server up over SSH
+// Setting one up: what it is commonly given, named steps, and a server rented and set up in one go
+export { configureFirewall, installCertificate, installDocker, installNode, installPackages } from './Core/setup';
 export { SetupPipeline } from './Core/SetupPipeline';
-export { ProvisionError, ServerProvisioner, asRoot } from './Core/ServerProvisioner';
+export { ProvisionError, ServerProvisioner } from './Core/ServerProvisioner';
 export type { ProvisionOptions, ProvisionResult, ProvisionTarget } from './Core/ServerProvisioner';
-export {
-    InstallDockerStep,
-    ConfigureFirewallStep,
-    InstallSSLCertificateStep,
-    CreateDirectoryStep,
-    RunCommandStep,
-    AddAuthorizedKeyStep,
-    AddUserStep,
-    InstallNodeStep,
-} from './Core/steps';
-export { SSHService } from './Core/SSHService';
 
 // DigitalOcean: Droplets, with GPUs or without
-export { DigitalOcean, DIGITALOCEAN_CAPABILITIES } from './Providers/DigitalOcean/DigitalOcean';
+export { DigitalOcean } from './Providers/DigitalOcean/DigitalOcean';
 export { DigitalOceanApi } from './Providers/DigitalOcean/api';
 export { DIGITALOCEAN_ENDPOINTS } from './Providers/DigitalOcean/endpoints';
 export * from './Providers/DigitalOcean/types';
 
-// RunPod: GPU pods
-export { RunPod, RUNPOD_CAPABILITIES } from './Providers/RunPod/RunPod';
+// RunPod: pods, with GPUs or without
+export { RunPod } from './Providers/RunPod/RunPod';
 export { RunPodApi } from './Providers/RunPod/api';
 export { RUNPOD_ENDPOINTS } from './Providers/RunPod/endpoints';
 export * from './Providers/RunPod/types';
 
 // Vast.ai: a GPU marketplace
-export { VastAI, VAST_CAPABILITIES } from './Providers/VastAI/VastAI';
+export { VastAI } from './Providers/VastAI/VastAI';
 export { VastApi } from './Providers/VastAI/api';
 export { VAST_ENDPOINTS } from './Providers/VastAI/endpoints';
 export * from './Providers/VastAI/types';
 
 // Lambda Cloud: GPU VMs
-export { LambdaCloud, LAMBDA_CAPABILITIES } from './Providers/LambdaCloud/LambdaCloud';
+export { LambdaCloud } from './Providers/LambdaCloud/LambdaCloud';
 export { LambdaApi } from './Providers/LambdaCloud/api';
 export { LAMBDA_ENDPOINTS } from './Providers/LambdaCloud/endpoints';
 export * from './Providers/LambdaCloud/types';
 
 // Scaleway: Instances, with GPUs or without; the API client, its endpoint table and its id helpers
-export { Scaleway, SCALEWAY_CAPABILITIES } from './Providers/Scaleway/Scaleway';
+export { Scaleway } from './Providers/Scaleway/Scaleway';
 export { ScalewayApi } from './Providers/Scaleway/api';
 export type { ScalewayCallOptions } from './Providers/Scaleway/api';
 export { isScalewayZone, parseZonedId, parseZones, zonedId } from './Providers/Scaleway/mappers';
@@ -66,16 +56,14 @@ export * from './Providers/Scaleway/types';
 
 // Every provider by id
 export { PROVIDERS, createProvider, isProviderId, providerInfo, providerParams, providersFromEnv, providersWith } from './Providers/registry';
-export type { AnyProvider, ProviderId, ProviderInfo, ProviderOf, ProviderParamsOf } from './Providers/registry';
+export type { Provider, ProviderId, ProviderInfo, ProviderOf, ProviderParamsOf } from './Providers/registry';
 
 export {
     addUserScript,
     ApiClient,
-    asksForGpu,
     authorizeKeysScript,
     canonicalGpu,
     compareCudaVersions,
-    computeKind,
     CONTAINER_KEEP_ALIVE,
     containerBootScript,
     containerImageOf,
@@ -85,7 +73,6 @@ export {
     cudaVersion,
     decrypt,
     encrypt,
-    endpointOf,
     estimateCost,
     estimateServerCost,
     filterOffers,
@@ -99,19 +86,13 @@ export {
     parseImageRef,
     parsePort,
     parseSSHPublicKey,
-    PER_SECOND,
-    pickSSHKeys,
-    placed,
+    readOfferQuery,
     RegistryClient,
     registryHost,
-    resolveContainer,
     shellQuote,
     sshKeyFingerprint,
-    sshKeyMatches,
     sshdBootScript,
     toOpenSSHPublicKey,
-    VM_CONTAINER_ENV_FILE,
     VM_CONTAINER_NAME,
-    withUserData,
 } from './Core/utils';
-export type { ApiEndpoint, FetchImpl, GpuModel, GpuName, HttpMethod, HttpResult, ImageRef, Manifest, ParsedSSHPublicKey, RemoteUser, RequestInfo, RequestOptions, Sleep } from './Core/utils';
+export type { ApiEndpoint, FetchImpl, GpuModel, GpuName, HttpMethod, HttpResult, ImageRef, Manifest, ParsedSSHPublicKey, ReadOfferQuery, RemoteUser, RequestInfo, RequestOptions, Sleep } from './Core/utils';

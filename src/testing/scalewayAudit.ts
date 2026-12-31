@@ -13,8 +13,8 @@ import { NotFoundError } from '../errors';
 import { SCALEWAY_ENDPOINTS } from '../Providers/Scaleway/endpoints';
 import { regionOfZone, TMP_BUCKET_PREFIX } from '../Providers/Scaleway/mappers';
 import { Scaleway } from '../Providers/Scaleway/Scaleway';
-import type { ScalewayImage, ScalewayRegion, ScalewayRegionName, ScalewayServer, ScalewayTypes, ScalewayZone } from '../Providers/Scaleway/types';
-import type { CreateServerOptions, ImportImageOptions, RegionChoice, Server, ServerImage, ServerListOptions, WaitOptions } from '../types';
+import type { ScalewayRegion, ScalewayTypes, ScalewayZone } from '../Providers/Scaleway/types';
+import type { CreateServerOptions, ImportImageOptions, Ref, RegionChoice, Server, ServerImage, ServerListOptions, WaitOptions } from '../types';
 import { RUN_PREFIX } from './live';
 
 /** When this run began (this module loaded), less a margin for the clocks: a temporary bucket made since is the run's. */
@@ -25,14 +25,14 @@ const volumes = new Set<string>();
 /** `zone/snapshot id/volume type` of every snapshot an image of this run held. */
 const snapshots = new Set<string>();
 
-function rememberServer(s: Server<ScalewayServer, ScalewayRegionName> | null | undefined): void {
+function rememberServer(s: Server<ScalewayTypes> | null | undefined): void {
     if (!s || !s.name.startsWith(RUN_PREFIX)) return;
     for (const v of Object.values(s.raw.volumes)) {
         if (v.volume_type === 'sbs_volume') volumes.add(`${s.region}/${v.id}`);
     }
 }
 
-function rememberImage(i: ServerImage<ScalewayImage, ScalewayRegionName> | null | undefined): void {
+function rememberImage(i: ServerImage<ScalewayTypes> | null | undefined): void {
     if (!i || !i.name.startsWith(RUN_PREFIX)) return;
     const image = i.raw;
     for (const v of [image.root_volume, ...Object.values(image.extra_volumes)]) {
@@ -42,51 +42,51 @@ function rememberImage(i: ServerImage<ScalewayImage, ScalewayRegionName> | null 
 
 /** Scaleway, noting the volumes of the run's servers and the snapshots of its images as it reads them. */
 export class AuditedScaleway extends Scaleway {
-    async createServer(o: CreateServerOptions<ScalewayTypes>): Promise<Server<ScalewayServer, ScalewayRegionName>> {
+    async createServer(o: CreateServerOptions<ScalewayTypes>): Promise<Server<ScalewayTypes>> {
         const s = await super.createServer(o);
         rememberServer(s);
         return s;
     }
 
-    async getServer(id: string): Promise<Server<ScalewayServer, ScalewayRegionName> | null> {
-        const s = await super.getServer(id);
+    async getServer(ref: Ref<Server<ScalewayTypes>>): Promise<Server<ScalewayTypes> | null> {
+        const s = await super.getServer(ref);
         rememberServer(s);
         return s;
     }
 
-    async listServers(o?: ServerListOptions): Promise<Server<ScalewayServer, ScalewayRegionName>[]> {
+    async listServers(o?: ServerListOptions): Promise<Server<ScalewayTypes>[]> {
         const all = await super.listServers(o);
         all.forEach(rememberServer);
         return all;
     }
 
-    async createImage(serverId: string, o: { name: string } & WaitOptions): Promise<ServerImage<ScalewayImage, ScalewayRegionName>> {
-        const image = await super.createImage(serverId, o);
+    async createImage(server: Ref<Server<ScalewayTypes>>, o: { name: string } & WaitOptions): Promise<ServerImage<ScalewayTypes>> {
+        const image = await super.createImage(server, o);
         rememberImage(image);
         return image;
     }
 
-    async getImage(id: string): Promise<ServerImage<ScalewayImage, ScalewayRegionName> | null> {
-        const image = await super.getImage(id);
+    async getImage(ref: Ref<ServerImage<ScalewayTypes>>): Promise<ServerImage<ScalewayTypes> | null> {
+        const image = await super.getImage(ref);
         rememberImage(image);
         return image;
     }
 
-    async listImages(): Promise<ServerImage<ScalewayImage, ScalewayRegionName>[]> {
+    async listImages(): Promise<ServerImage<ScalewayTypes>[]> {
         const all = await super.listImages();
         all.forEach(rememberImage);
         return all;
     }
 
-    async importImage(o: ImportImageOptions<ScalewayTypes>): Promise<ServerImage<ScalewayImage, ScalewayRegionName>> {
+    async importImage(o: ImportImageOptions<ScalewayTypes>): Promise<ServerImage<ScalewayTypes>> {
         const image = await super.importImage(o);
         rememberImage(image);
         return image;
     }
 
     /** Notes its copies (named as it is) too. */
-    async copyImage(id: string, regions: Array<RegionChoice<ScalewayTypes>>, o?: WaitOptions): Promise<ServerImage<ScalewayImage, ScalewayRegionName>> {
-        const image = await super.copyImage(id, regions, o);
+    async copyImage(ref: Ref<ServerImage<ScalewayTypes>>, regions: Array<RegionChoice<ScalewayTypes>>, o?: WaitOptions): Promise<ServerImage<ScalewayTypes>> {
+        const image = await super.copyImage(ref, regions, o);
         rememberImage(image);
         (await super.listImages()).filter((i) => i.name === image.name).forEach(rememberImage);
         return image;

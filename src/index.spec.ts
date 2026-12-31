@@ -12,20 +12,22 @@ describe('the package entry', () => {
         expect(names.filter((n) => (api as Record<string, unknown>)[n] === undefined)).toEqual([]);
     });
 
-    it('keeps the names of 0.0.22 this version still offers', () => {
-        for (const name of [
-            'SSHService', 'SetupPipeline', 'ServerProvisioner', 'encrypt', 'decrypt', 'DigitalOcean', 'MACHINE_TYPES', 'REGION_TYPES', 'SETUP_SCRIPTS',
-            'InstallDockerStep', 'ConfigureFirewallStep', 'InstallSSLCertificateStep', 'CreateDirectoryStep', 'RunCommandStep', 'AddAuthorizedKeyStep', 'InstallNodeStep',
-        ]) expect(api).toHaveProperty(name);
-    });
-
-    it('exports the SSH layer: the machine, its error, the user steps and the scripts they send', () => {
-        expect([typeof api.RemoteMachine, typeof api.RemoteMachine.connect, typeof api.RemoteCommandError, typeof api.AddUserStep, typeof api.AddAuthorizedKeyStep])
+    it('exports the SSH layer: a key pair, the machine, its error, what sets one up, and the scripts it sends', () => {
+        expect([typeof api.createSSHKeyPair, typeof api.RemoteMachine.connect, typeof api.RemoteCommandError, typeof api.ServerProvisioner, typeof api.SetupPipeline])
+            .toEqual(['function', 'function', 'function', 'function', 'function']);
+        expect([typeof api.installPackages, typeof api.installDocker, typeof api.installNode, typeof api.configureFirewall, typeof api.installCertificate])
             .toEqual(['function', 'function', 'function', 'function', 'function']);
         const key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB2h04uLAaWyLHTRRBP775DMblS1LK+wSdC6ytS+iWjk a@laptop';
         expect(api.addUserScript('deploy', { publicKeys: [key] })).toContain(`asap_vps_keys "$user" '${key}'`);
         expect(api.authorizeKeysScript([key], 'ubuntu')).toContain(`asap_vps_keys 'ubuntu' '${key}'`);
         expect(api.sshdBootScript([key])).toContain(`asap_vps_keys root '${key}'`);
+    });
+
+    it('exports what a provider of one\'s own is written with, and none of the library\'s own workings', () => {
+        expect([typeof api.BaseProvider, typeof api.ApiClient, typeof api.filterOffers, typeof api.readOfferQuery, typeof api.located, typeof api.isKind])
+            .toEqual(['function', 'function', 'function', 'function', 'function', 'function']);
+        const inner = ['mountScript', 'cloudInitParts', 'resolveContainer', 'userDataScript', 'tagsEnv', 'pickSSHKeys', 'pollUntil', 'DIGITALOCEAN_CAPABILITIES', 'VM_CONTAINER_ENV_FILE'];
+        expect(inner.filter((n) => n in api)).toEqual([]);
     });
 
     it('exports every provider the registry builds, as the class it builds', () => {

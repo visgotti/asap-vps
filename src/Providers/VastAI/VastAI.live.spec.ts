@@ -2,7 +2,7 @@
 // instance on a verified machine (billed while it exists), takes it through the
 // lifecycle in src/testing/lifecycle.ts and deletes it, verified. Runs only
 // when asked, with the key in .env.test:
-//   ASAP_VPS_LIVE=vast npm run test:live
+//   npm run test:live -- vast VastAI
 
 import { describeGpuLifecycle, liveLifecycle } from '../../testing/lifecycle';
 

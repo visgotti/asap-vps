@@ -10,19 +10,21 @@
 import type { CapabilityDescriptor, ProviderCapabilities } from '../../capabilities';
 import { BaseProvider } from '../../Core/BaseProvider';
 import { authorizeKeysScript, computeKind, filterOffers, findSSHKey, isKind, pickSSHKeys, readOfferQuery, timeLeft, waitOf } from '../../Core/utils';
-import { falseIfNotFound, NotFoundError, NotSupportedError, nullIfNotFound, ProviderError } from '../../errors';
-import type { CreateServerOptions, CreateVolumeOptions, InitializedSSHKeyData, Offer, OfferQuery, ProviderParams, Server, ServerListOptions, Volume, WaitOptions } from '../../types';
+import { falseIfNotFound, NotFoundError, nullIfNotFound, ProviderError } from '../../errors';
+import type {
+    CreateServerOptions, CreateVolumeOptions, Offer, OfferQuery, ProviderParams, Ref, Server, ServerListOptions, SSHKey, Volume, VolumeMount, WaitOptions,
+} from '../../types';
 import { LambdaApi } from './api';
-import { LAMBDA_BILLING, LAMBDA_ENUMS, LAMBDA_ID, LAMBDA_MOUNT_PATH, LAMBDA_REFUSED, LAMBDA_SSH_USER, toOffer, toServer, toSSHKey, toVolume } from './mappers';
-import type { LambdaFilesystem, LambdaFilesystemMount, LambdaInstance, LambdaInstanceTypes, LambdaRegionName, LambdaSSHKeyData, LambdaTypes } from './types';
+import { LAMBDA_BILLING, LAMBDA_ENUMS, LAMBDA_ID, LAMBDA_MOUNT_PATH, LAMBDA_SSH_USER, toOffer, toServer, toSSHKey, toVolume } from './mappers';
+import type { LambdaFilesystem, LambdaInstance, LambdaInstanceTypes, LambdaSSHKeyData, LambdaTag, LambdaTypes } from './types';
 
 /** What Lambda can do, and how: no stop, and no images of a server. */
 export const LAMBDA_CAPABILITIES = {
-    compute: { kind: 'vm', gpu: true, cpu: false, userData: true, liveAvailability: true },
+    compute: { kind: 'vm', gpu: true, cpu: false },
     restart: {},
-    sshKeys: { atCreate: 'chosen', appliedAtBoot: false },
-    // Filesystems: any number of instances in its region mount one, at launch, where the launch says; it grows as it fills.
-    volumes: { shared: { mount: 'path', size: 'elastic' } },
+    sshKeys: { scope: 'server' },
+    // Filesystems: any number of instances in its region mount one, at launch; it grows as it fills.
+    volumes: { shared: { size: 'elastic' } },
 } as const satisfies CapabilityDescriptor;
 
 type Caps = typeof LAMBDA_CAPABILITIES;
@@ -43,7 +45,7 @@ export class LambdaCloud extends BaseProvider<LambdaTypes, LambdaApi> implements
         super(new LambdaApi(params));
     }
 
-    public async listOffers(query: OfferQuery = {}): Promise<Offer<LambdaInstanceTypes[string], LambdaRegionName>[]> {
+    public async listOffers(query: OfferQuery = {}): Promise<Offer<LambdaTypes>[]> {
         // Every instance type it rents has GPUs: a question about machines without them, or no country allowed, has no answer here.
         const read = readOfferQuery(query);
         if (read.matchesNone || read.kind === 'cpu' || query.gpuCount === 0) return [];
@@ -52,94 +54,80 @@ export class LambdaCloud extends BaseProvider<LambdaTypes, LambdaApi> implements
     }
 
     /**
-     * `sshKeyIds` names at least one key: Lambda's launch takes exactly one,
-     * the first, and the others are added for the same login (ubuntu) by
-     * cloud-init at the first boot; `image` is an image id, an image family (default: the latest
-     * Lambda Stack), a MACHINE_TYPES member (plain Ubuntu) or `{ os, cuda }`
-     * (Lambda Stack on that Ubuntu). Tags are `key` or `key=value`, with Lambda's key format.
-     * `mounts` are filesystems of the instance's region, each at its `path`
-     * (under /home, /lambda/nfs or /data; default its own mount point,
-     * /lambda/nfs/<name>): one elsewhere is refused before anything is launched.
+     * An instance of the offer's type. Lambda's launch takes exactly one SSH
+     * key: the first of `sshKeys`, the others being added for the same login
+     * (ubuntu) by cloud-init at the first boot. Its default image is the latest
+     * Lambda Stack, and `{ os, cuda }` Lambda Stack on that Ubuntu; an `image` by
+     * Lambda's own name is an image id or an image family. A tag is `key` or
+     * `key=value`, in Lambda's format. A filesystem is mounted under /home,
+     * /lambda/nfs or /data, and nowhere else.
      */
-    public async createServer(o: CreateServerOptions<LambdaTypes>): Promise<Server<LambdaInstance, LambdaRegionName>> {
-        this.rejectOptions(o, LAMBDA_REFUSED);
-        const { id: type, offer, region } = this.resolveOffer(o);
-        this.checkFixedGpuCount(o, offer?.gpuCount ?? LambdaCloud.gpuCountOf(type));
-        if (!region) throw new ProviderError(this.id, 'an instance needs a region (one of the offer\'s regions)');
-        if (!o.sshKeyIds?.length) throw new ProviderError(this.id, 'Lambda requires an SSH key (sshKeyIds): its launch takes exactly one, by name');
+    public async createServer(o: CreateServerOptions<LambdaTypes>): Promise<Server<LambdaTypes>> {
+        const rented = this.offerOf(o);
+        const type = rented.id;
+        const asked = this.regionName(o.region);
+        const keys = this.keysOf(o);
+        // The compiler asks for one; code typed for any provider may still leave it out.
+        if (!keys.length) throw new ProviderError(this.id, 'Lambda requires an SSH key (sshKeys): its launch takes exactly one');
         if (o.name.length > LambdaCloud.MAX_NAME) throw new ProviderError(this.id, `an instance name is at most ${LambdaCloud.MAX_NAME} characters`);
-        const tags = o.tags?.map((t) => {
-            const i = t.indexOf('=');
-            const key = i < 0 ? t : t.slice(0, i);
-            const value = i < 0 ? '' : t.slice(i + 1);
-            if (!LambdaCloud.TAG_KEY.test(key) || key.startsWith('lambda-ai-') || value.length > 128) {
-                throw new ProviderError(this.id, `tag "${t}": a key is 2-55 of a-z 0-9 - : starting with a letter (not lambda-ai-), a value at most 128 characters`);
-            }
-            return { key, value };
-        });
-        const mounts = await this.filesystemMounts(o, region);
-        // The launch takes one key, by NAME (an id is resolved; a name is accepted too): the first. The others log in as
-        // the same user from the instance's first boot, where cloud-init adds them.
-        const [first, ...others] = pickSSHKeys(await this.listSSHKeys(), o.sshKeyIds, this.id);
-        const names = [first.name];
-        const moreKeys = others.length ? [`#!/bin/sh\n${authorizeKeysScript(others.map((k) => k.publicKey), LAMBDA_SSH_USER)}`] : [];
-        // Lambda's instances have GPUs (a type that lists none is a CPU one).
-        const userData = this.userDataWith(o, (offer?.gpuCount ?? LambdaCloud.gpuCountOf(type) ?? 1) > 0, moreKeys);
-        const ref = this.imageName(o.image);
+        const tags = (o.tags ?? []).map((t) => this.tagOf(t));
+        const { own, spec } = this.imageOf(o.image);
+        const ref = own ?? (spec && this.imageName(spec.os, spec.cuda !== undefined));
         const image = ref ? (/^([0-9a-f]{32}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(ref) ? { id: ref } : { family: ref }) : undefined;
+        await this.checkFixedDisk(o, rented.read);
+        const mounts = await this.filesystemMounts(o.mounts);
+        const region = await this.placeOf(asked, rented, mounts.slice(0, 1).map((m) => m.region));
+        const away = mounts.find((m) => m.region !== region);
+        if (away) throw new ProviderError(this.id, `filesystem ${away.name} is in ${away.region}: an instance in ${region} cannot mount it`);
+        const [first, ...others] = pickSSHKeys(await this.listSSHKeys(), keys, this.id);
+        const userData = this.userDataWith(o, {
+            gpu: rented.offer ? rented.offer.gpuCount > 0 : type.startsWith('gpu_'),
+            own: [others.length ? `#!/bin/sh\n${authorizeKeysScript(others.map((k) => k.publicKey), LAMBDA_SSH_USER)}` : undefined],
+            paths: mounts.map((m) => m.path),
+        });
         const { data } = await this.api.call<{ data: { instance_ids: string[] } }>('POST', '/api/v1/instance-operations/launch', {
             region_name: region,
             instance_type_name: type,
-            ssh_key_names: names,
+            // By name: Lambda takes no id there.
+            ssh_key_names: [first.name],
             name: o.name,
             ...(image ? { image } : {}),
             ...(userData ? { user_data: userData } : {}),
-            ...(tags?.length ? { tags } : {}),
-            ...(mounts.length ? { file_system_mounts: mounts } : {}),
+            ...(tags.length ? { tags } : {}),
+            ...(mounts.length ? { file_system_mounts: mounts.map((m) => ({ file_system_id: m.id, mount_point: m.path })) } : {}),
             ...o.providerOptions,
         });
         const id = data?.instance_ids?.[0];
         if (!id) throw new ProviderError(this.id, 'the launch returned no instance id');
         // Not listed yet: what the launch said, as the instance it is.
-        const launched = { id, name: o.name, status: 'booting', ssh_key_names: names, region: { name: region, description: '' } } as LambdaInstance;
+        const launched = { id, name: o.name, status: 'booting', ssh_key_names: [first.name], region: { name: region, description: '' }, tags } as LambdaInstance;
         return (await this.getServer(id).catch(() => null)) ?? { ...toServer(launched), offerId: type };
     }
 
-    public async getServer(id: string): Promise<Server<LambdaInstance, LambdaRegionName> | null> {
-        const found = await nullIfNotFound(this.api.call<{ data: LambdaInstance }>('GET', `/api/v1/instances/${encodeURIComponent(id)}`));
+    public async getServer(server: Ref<Server<LambdaTypes>>): Promise<Server<LambdaTypes> | null> {
+        const found = await nullIfNotFound(this.api.call<{ data: LambdaInstance }>('GET', `/api/v1/instances/${encodeURIComponent(this.idOf(server, 'server'))}`));
         return found ? toServer(found.data) : null;
     }
 
-    /** The GPU count an instance type's name states ('gpu_8x_a100_80gb_sxm4': 8), or undefined. */
-    static gpuCountOf(type: string): number | undefined {
-        const m = /^gpu_(\d+)x_/.exec(type);
-        return m ? Number(m[1]) : undefined;
-    }
-
     /** The account's instances, with GPUs or without unless `kind` says which. */
-    public async listServers(options: ServerListOptions = {}): Promise<Server<LambdaInstance, LambdaRegionName>[]> {
+    public async listServers(options: ServerListOptions = {}): Promise<Server<LambdaTypes>[]> {
         const kind = computeKind(options.kind);
         const { data } = await this.api.call<{ data: LambdaInstance[] }>('GET', '/api/v1/instances');
         // An instance whose type is not reported is kept as one with GPUs: Lambda's are.
         return (data ?? []).filter((i) => isKind(i.instance_type?.specs?.gpus ?? 1, kind)).map(toServer);
     }
 
-    public async deleteServer(id: string): Promise<void> {
+    protected async removeServer(id: string): Promise<void> {
         // Terminating twice is harmless, so this POST may be retried.
         await falseIfNotFound(this.api.call('POST', '/api/v1/instance-operations/terminate', { instance_ids: [id] }, true));
     }
 
-    /**
-     * Deletes the instance, verified gone, and waits until Lambda lets go of the
-     * filesystems it mounted: one reads as in use for a while after its
-     * instance is gone (seen live), and deleteVolume is refused till then.
-     */
-    public override async deleteServerAndWait(id: string, o: WaitOptions = {}): Promise<boolean> {
+    /** A filesystem reads as in use for a while after the instance that mounted it is gone (seen live), and deleteVolume is refused till then. */
+    protected override async letGo(id: string): Promise<(o: WaitOptions) => Promise<void>> {
         const mounted = ((await this.getServer(id).catch(() => null))?.mounts ?? []).map((m) => m.volumeId);
-        const left = timeLeft(o);
-        if (!(await super.deleteServerAndWait(id, left()))) return false;
-        if (mounted.length) await this.released(mounted, left(), id);
-        return true;
+        return async (o) => {
+            if (mounted.length) await this.released(mounted, o, id);
+        };
     }
 
     /**
@@ -147,7 +135,8 @@ export class LambdaCloud extends BaseProvider<LambdaTypes, LambdaApi> implements
      * its health checks may fail while it reboots (`unhealthy`, which reads as
      * an error), which is waited through.
      */
-    public async restartServer(id: string, o: WaitOptions = {}): Promise<void> {
+    public async restartServer(server: Ref<Server<LambdaTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(server, 'server');
         const wait = waitOf(o, {});
         await this.api.call('POST', '/api/v1/instance-operations/restart', { instance_ids: [id] });
         await this.waitUntilRestarted(id, wait, ['error']);
@@ -156,12 +145,13 @@ export class LambdaCloud extends BaseProvider<LambdaTypes, LambdaApi> implements
     // ── volumes ──────────────────────────────────────────────────────────
 
     /** The account's filesystems, in every region. */
-    public async listVolumes(): Promise<Volume<LambdaFilesystem, LambdaRegionName>[]> {
+    public async listVolumes(): Promise<Volume<LambdaTypes>[]> {
         return (await this.filesystems()).map(toVolume);
     }
 
     /** Lambda reads filesystems only as a list: this is a lookup in it. */
-    public async getVolume(id: string): Promise<Volume<LambdaFilesystem, LambdaRegionName> | null> {
+    public async getVolume(volume: Ref<Volume<LambdaTypes>>): Promise<Volume<LambdaTypes> | null> {
+        const id = this.idOf(volume, 'volume');
         const f = (await this.filesystems()).find((x) => x.id === id);
         return f ? toVolume(f) : null;
     }
@@ -172,9 +162,8 @@ export class LambdaCloud extends BaseProvider<LambdaTypes, LambdaApi> implements
      * it holds until deleteVolume. Its name is 1-60 characters (a letter, then
      * letters, digits and dashes), unique in the account.
      */
-    public async createVolume(o: CreateVolumeOptions<LambdaTypes>): Promise<Volume<LambdaFilesystem, LambdaRegionName>> {
-        // Not in its type; code typed for any provider may still pass it.
-        if ((o as { sizeGb?: unknown }).sizeGb !== undefined) throw new NotSupportedError(this.id, 'createVolume option "sizeGb" (a filesystem grows as it fills)');
+    public async createVolume(o: CreateVolumeOptions<LambdaTypes>): Promise<Volume<LambdaTypes>> {
+        this.volumeOf(o);
         if (!/^[a-zA-Z][0-9a-zA-Z-]{0,59}$/.test(o.name)) throw new ProviderError(this.id, `filesystem name "${o.name}": 1-60 characters, a letter then letters, digits and dashes`);
         const { data } = await this.api.call<{ data: LambdaFilesystem }>('POST', '/api/v1/filesystems', { name: o.name, region: this.regionName(o.region), ...o.providerOptions });
         return toVolume(data);
@@ -186,7 +175,8 @@ export class LambdaCloud extends BaseProvider<LambdaTypes, LambdaApi> implements
      * instance mounting it (Lambda lets go of a filesystem a while after its
      * instance is gone) is waited for, up to `o.timeoutMs`, then deleted.
      */
-    public async deleteVolume(id: string, o: WaitOptions = {}): Promise<void> {
+    public async deleteVolume(volume: Ref<Volume<LambdaTypes>>, o: WaitOptions = {}): Promise<void> {
+        const id = this.idOf(volume, 'volume');
         const remove = () => falseIfNotFound(this.api.call('DELETE', `/api/v1/filesystems/${encodeURIComponent(id)}`));
         try {
             await remove();
@@ -199,24 +189,34 @@ export class LambdaCloud extends BaseProvider<LambdaTypes, LambdaApi> implements
 
     // ── SSH keys ─────────────────────────────────────────────────────────
 
-    public async listSSHKeys(): Promise<InitializedSSHKeyData[]> {
+    public async listSSHKeys(): Promise<SSHKey<LambdaTypes>[]> {
         const { data } = await this.api.call<{ data: LambdaSSHKeyData[] }>('GET', '/api/v1/ssh-keys');
         return (data ?? []).map(toSSHKey);
     }
 
-    public async addSSHKey(publicKey: string, keyName: string): Promise<InitializedSSHKeyData> {
+    public async addSSHKey(publicKey: string, name: string): Promise<SSHKey<LambdaTypes>> {
         const existing = findSSHKey(await this.listSSHKeys(), publicKey);
         if (existing) return existing;
-        if (!keyName || keyName.length > LambdaCloud.MAX_NAME) throw new ProviderError(this.id, `an SSH key name is 1-${LambdaCloud.MAX_NAME} characters`);
-        const { data } = await this.api.call<{ data: LambdaSSHKeyData }>('POST', '/api/v1/ssh-keys', { name: keyName, public_key: publicKey.trim() });
+        if (!name || name.length > LambdaCloud.MAX_NAME) throw new ProviderError(this.id, `an SSH key name is 1-${LambdaCloud.MAX_NAME} characters`);
+        const { data } = await this.api.call<{ data: LambdaSSHKeyData }>('POST', '/api/v1/ssh-keys', { name, public_key: publicKey.trim() });
         return toSSHKey(data);
     }
 
-    public async deleteSSHKey(id: string | number): Promise<boolean> {
-        return falseIfNotFound(this.api.call('DELETE', `/api/v1/ssh-keys/${encodeURIComponent(id)}`));
+    public async deleteSSHKey(key: Ref<SSHKey<LambdaTypes>>): Promise<void> {
+        await falseIfNotFound(this.api.call('DELETE', `/api/v1/ssh-keys/${encodeURIComponent(this.idOf(key, 'SSH key'))}`));
     }
 
     // ── helpers ──────────────────────────────────────────────────────────
+
+    /** A tag as Lambda takes one, `key` or `key=value`; one it does not take is refused here, by name. */
+    private tagOf(tag: string): LambdaTag {
+        const [key, ...value] = tag.split('=');
+        const t = { key, value: value.join('=') };
+        if (!LambdaCloud.TAG_KEY.test(key) || key.startsWith('lambda-ai-') || t.value.length > 128) {
+            throw new ProviderError(this.id, `tag "${tag}": a key is 2-55 of a-z 0-9 - : starting with a letter (not lambda-ai-), a value at most 128 characters`);
+        }
+        return t;
+    }
 
     /** Until none of `ids` reads as in use but by a live instance that mounts it. */
     private async released(ids: string[], o: WaitOptions, by?: string): Promise<void> {
@@ -239,22 +239,20 @@ export class LambdaCloud extends BaseProvider<LambdaTypes, LambdaApi> implements
         return (await this.api.call<{ data: LambdaFilesystem[] }>('GET', '/api/v1/filesystems')).data ?? [];
     }
 
-    /**
-     * A launch's `file_system_mounts`: each filesystem's id and where it mounts
-     * (its own mount point unless the mount says). A filesystem in another
-     * region than the instance, or a path Lambda does not mount at, is refused here.
-     */
-    private async filesystemMounts(o: CreateServerOptions<LambdaTypes>, region: string): Promise<LambdaFilesystemMount[]> {
-        const mounts = this.mountsOf(o.mounts);
-        if (!mounts.length) return [];
+    /** The filesystems a launch mounts (a volume's record is taken at its word, an id is looked up), each at the path asked for or at its own mount point; a path Lambda does not mount at is refused. */
+    private async filesystemMounts(asked: Array<VolumeMount<LambdaTypes>> | undefined): Promise<Array<{ id: string, name: string, region: Volume<LambdaTypes>['region'], path: string }>> {
+        const mounts = this.mountsOf(asked);
         const known = mounts.every((m) => m.volume) ? [] : await this.filesystems();
-        return mounts.map((m) => {
+        const out: Array<{ id: string, name: string, region: Volume<LambdaTypes>['region'], path: string }> = [];
+        for (const m of mounts) {
             const f = m.volume?.raw ?? known.find((x) => x.id === m.id);
             if (!f) throw new NotFoundError(this.id, `no filesystem ${m.id}`);
-            if (f.region?.name !== region) throw new ProviderError(this.id, `filesystem ${f.name} is in ${f.region?.name}: an instance in ${region} cannot mount it`);
-            const path = m.path ?? f.mount_point;
+            const { id, name, region, mountPath } = toVolume(f);
+            const path = m.path ?? mountPath;
             if (path.length > 256 || !LAMBDA_MOUNT_PATH.test(path)) throw new ProviderError(this.id, `mount path "${path}": Lambda mounts a filesystem under /home, /lambda/nfs or /data`);
-            return { file_system_id: f.id, mount_point: path };
-        });
+            this.checkFreePath(path, out);
+            out.push({ id, name, region, path });
+        }
+        return out;
     }
 }

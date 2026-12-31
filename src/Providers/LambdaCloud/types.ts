@@ -3,9 +3,10 @@
 // filesystems 2026-10-06), and LambdaTypes, which types its records and create
 // options by them.
 
+import type { MACHINE_TYPES } from '../../constants';
 import type { RegionPick } from '../../Core/utils/places';
-import type { MountPath } from '../../types';
-import type { LAMBDA_REFUSED } from './mappers';
+import type { VolumeOptions } from '../../types';
+import type { LAMBDA_ID } from './mappers';
 import type { LAMBDA_REGIONS } from './places';
 
 /** One of Lambda's regions, as its reference data has them (places.ts). */
@@ -47,7 +48,11 @@ export type LambdaInstance = {
     file_system_names?: string[],
     /** The filesystems it mounts and where: missing when it mounts none. */
     file_system_mounts?: LambdaFilesystemMount[],
+    tags?: LambdaTag[],
 };
+
+/** An instance's tag; a key alone has the value ''. */
+export type LambdaTag = { key: string, value: string };
 
 /** A filesystem mounted on an instance, and where. */
 export type LambdaFilesystemMount = { file_system_id: string, mount_point: string };
@@ -91,37 +96,37 @@ export type LambdaLaunchBody = {
     /** An image by id, or the newest of a family. */
     image?: { id: string } | { family: string },
     user_data?: string,
-    tags?: Array<{ key: string, value: string }>,
+    tags?: LambdaTag[],
     /** Filesystems to mount at their own mount point, by name. */
     file_system_names?: string[],
     /** Filesystems to mount, each where it says (under /home, /lambda/nfs or /data). */
     file_system_mounts?: LambdaFilesystemMount[],
 };
 
-/**
- * Lambda's records, as the LambdaCloud provider's records carry them (`raw`),
- * and the options it takes. Lambda cannot capture a server as an image; its
- * volumes are filesystems, which grow as they fill and mount at a path of your choosing.
- */
+/** Lambda as types: its records (`raw`), and what its options offer. */
 export type LambdaTypes = {
+    id: typeof LAMBDA_ID,
     server: LambdaInstance,
     offer: LambdaInstanceTypes[string],
+    /** Lambda cannot capture a server as an image. */
     image: never,
     volume: LambdaFilesystem,
-    createBody: LambdaLaunchBody,
-    volumeBody: LambdaCreateFilesystemBody,
-    imageImportBody: never,
     endpoint: never,
     endpointOffer: never,
-    endpointBody: never,
-    refused: (typeof LAMBDA_REFUSED)[number],
-    volumeSize: {},
-    volumeKind: {},
-    mount: MountPath,
-    /** Its pick of the library's regions: its regions' and their cities', states' or countries' (LAMBDA_ENUMS.regions). */
+    /** Its regions and their cities', states' or countries' (LAMBDA_ENUMS.regions). */
     region: RegionPick<Region>,
     /** Its regions by their names. */
     regionName: LambdaRegionName,
-    /** The countries its regions are in. */
     country: Region['country'],
+    /** Its Ubuntus (LAMBDA_ENUMS.machines), each with Lambda Stack too (cudaMachines). */
+    machine: MACHINE_TYPES.UBUNTU_22 | MACHINE_TYPES.UBUNTU_24,
+    cudaMachine: MACHINE_TYPES.UBUNTU_22 | MACHINE_TYPES.UBUNTU_24,
+    /** Its launch takes an SSH key, always. */
+    needs: 'sshKeys',
+    serverBody: LambdaLaunchBody,
+    importBody: never,
+    /** A filesystem grows as it fills: a size is taken, and needs none. */
+    volumeOptions: Pick<VolumeOptions, 'sizeGb'> & { shared?: true, providerOptions?: Partial<LambdaCreateFilesystemBody> & Record<string, unknown> },
+    endpointOptions: {},
+    endpointLacks: never,
 };

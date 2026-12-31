@@ -12,7 +12,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json --declaration false && tsc -p tsconfig.types.json && cp -R src/scripts dist/scripts",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json --declaration false && tsc -p tsconfig.types.json",
     "prepare": "npm run build",
     "test": "jest",
     "gpu:smoke": "ts-node --transpile-only scripts/gpu-smoke.ts",
