@@ -92,8 +92,8 @@ so only one GPU droplet can run at a time.
    Creating a GPU Instance fails with `QuotaError` (a `403 quotas_exceeded`: "quota(s)
    exceeded for this resource") until the identity is verified or support lifts the
    quota (https://www.scaleway.com/en/docs/account/troubleshooting/quotas-exceeded-error-message/).
-   A CPU Instance needs none of that, so `ASAP_VPS_LIVE=scaleway-cpu` (the whole
-   lifecycle on a STARDUST1-S, a few cents) works on a new account.
+   A CPU Instance needs none of that, so `npm run test:live -- scaleway-cpu ScalewayCpu`
+   (the whole lifecycle on a STARDUST1-S, a few cents) works on a new account.
 3. Find the Project's id: the console's **Project settings** (the default Project
    is named `default`). New servers and SSH keys are created in this Project, and
    Scaleway applies all of the Project's SSH keys to every server created in it.
