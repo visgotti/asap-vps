@@ -625,10 +625,12 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
         if (registryAuth) throw new NotSupportedError(this.id, 'createEndpoint option "container.registryAuth" (Scaleway pulls a public image, or one of the Project\'s own registry)');
         if (idleTimeoutSeconds !== undefined) throw new NotSupportedError(this.id, 'createEndpoint option "idleTimeoutSeconds" (Scaleway stops an idle instance after 15 minutes)');
         if (!/^[a-z][a-z0-9-]{0,32}[a-z0-9]$/.test(o.name)) throw new ProviderError(this.id, `endpoint name "${o.name}": 2-34 lowercase letters, digits and dashes, a letter first, no dash last`);
-        // The container's own environment and command, as they were given: Scaleway sets PORT itself, and an image named by the library's enums serves nothing kept up.
-        const { env, command } = o.container;
         const c = this.resolved(o.container);
         this.cudaOf(c, false);
+        this.checkOneStart(c, o.providerOptions, ['command', 'args']);
+        // The container's own environment, and what it was given to run: Scaleway sets PORT itself, and an image named by the library's enums serves nothing kept up.
+        const { env } = o.container;
+        const { entrypoint, args } = this.launched(o.container);
         const { port, min, max } = this.endpointOf(o, { min: 10, max: 200 });
         const size = this.containerSize(o.offer);
         const region = this.providerRegion(o.region);
@@ -639,7 +641,8 @@ export class Scaleway extends BaseProvider<ScalewayTypes, ScalewayApi> implement
             await this.settled(`namespace ${ns.name}`, () => this.api.getContainerNamespace(region, ns.id), wait);
             const made = await this.api.createContainer(region, {
                 namespace_id: ns.id, name: o.name, image: c.image, port, min_scale: min, max_scale: max, mvcpu_limit: size.mvcpu, memory_limit_bytes: size.memoryBytes,
-                privacy: 'private', ...(env ? { environment_variables: env } : {}), ...(command?.length ? { args: command } : {}), tags: [ENDPOINT_TAG],
+                privacy: 'private', ...(env ? { environment_variables: env } : {}), ...(entrypoint ? { command: entrypoint } : {}), ...(args.length ? { args } : {}),
+                tags: [ENDPOINT_TAG],
                 ...o.providerOptions,
             });
             return toEndpoint(await this.settled(`endpoint ${o.name}`, () => this.api.getContainer(region, made.id), wait));

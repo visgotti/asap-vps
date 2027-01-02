@@ -1469,6 +1469,24 @@ describe('Scaleway serverless: Serverless Containers (CPU), one namespace and on
         expect((await p.listEndpoints()).map((x) => x.id)).toEqual([e.id]);
     });
 
+    it('an entrypoint of the container\'s own is Scaleway\'s `command`, which replaces the image\'s, and the command its `args`; beside Scaleway\'s own fields for them it is refused', async () => {
+        const { fake, p } = make();
+        const start = async (container: CreateEndpointOptions<ScalewayTypes>['container']) => {
+            await p.createEndpoint({ name: 'start', container, ...fast });
+            const { image, command, args } = containerCalls(fake).pop()![2];
+            return { image, command, args };
+        };
+        expect(await start({ ...WHOAMI, entrypoint: ['/whoami', '--name', 'w'], command: ['--port', '80'] })).toEqual({ ...WHOAMI, command: ['/whoami', '--name', 'w'], args: ['--port', '80'] });
+        expect(await start({ ...WHOAMI, entrypoint: ['/whoami'] })).toEqual({ ...WHOAMI, command: ['/whoami'] });
+        expect(await start({ ...WHOAMI, entrypoint: [], command: ['/whoami', '--verbose'] })).toEqual({ ...WHOAMI, command: ['/whoami'], args: ['--verbose'] });
+        const asked = fake.calls.length;
+        for (const field of ['command', 'args']) {
+            await expect(p.createEndpoint({ name: 'both', container: { ...WHOAMI, entrypoint: ['/whoami'] }, providerOptions: { [field]: ['x'] }, ...fast }))
+                .rejects.toMatchObject({ name: 'ProviderError', message: `scaleway: pass container.entrypoint or providerOptions.${field}, not both` });
+        }
+        expect(fake.calls).toHaveLength(asked);
+    });
+
     it('an image by the library\'s names is Docker Hub\'s, never the Marketplace label an Instance boots by that name', async () => {
         const { fake, p } = make();
         const e = await p.createEndpoint({ name: 'ubuntu', container: { image: MACHINE_TYPES.UBUNTU_24, command: ['sleep', 'infinity'] }, ...fast });

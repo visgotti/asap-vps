@@ -198,8 +198,9 @@ export type VastSSHKeyData = { id: number, key?: string, public_key?: string, de
 export type VastCreateInstanceBody = {
     image: string,
     label: string,
-    /** 'args': the container runs `args` (or the image's CMD); 'ssh' authorizes every account key on an sshd image. */
+    /** 'args': the container runs as its image says, or as `onstart` and `args` do; 'ssh' authorizes every account key on an sshd image. */
     runtype: 'args' | 'ssh' | 'jupyter' | string,
+    /** What the container's ENTRYPOINT is given, in place of the image's CMD. */
     args?: string[],
     /** Environment variables, and ports as "-p <port>:<port>[/udp]" keys. */
     env?: Record<string, string>,
@@ -210,7 +211,7 @@ export type VastCreateInstanceBody = {
     cancel_unavail?: boolean,
     /** The private registry's login, as `docker login` arguments: '-u <user> -p <password> <host>'. */
     image_login?: string,
-    /** runtype 'args': the container's ENTRYPOINT, overridden ('sh'); 'ssh' / 'jupyter': a script run when it starts. */
+    /** runtype 'args': the program that takes the place of the image's ENTRYPOINT (one word, as `docker run --entrypoint` takes it); 'ssh' / 'jupyter': a script run when it starts. */
     onstart?: string,
     /** The volume it mounts (CreateServerOptions.mounts). */
     volume_info?: VastVolumeInfo,

@@ -22,7 +22,7 @@ import { fakeDigitalOcean } from './fakes/digitalocean';
 import { fakeLambda } from './fakes/lambda';
 import { fakeRunPod } from './fakes/runpod';
 import { FAKE_SCALEWAY_PROJECT, fakeScaleway } from './fakes/scaleway';
-import type { FakeApi } from './fakes/util';
+import type { ContainerStart, FakeApi } from './fakes/util';
 import { FAKE_SNAPSHOTS, fakeVast } from './fakes/vast';
 
 /** The body of the last request `fake` was sent for `method` `path` (a pattern). */
@@ -73,6 +73,10 @@ export type ContractSubject = {
     startOf: (fake: FakeApi) => string | undefined,
     /** What the platform was told to run with its last server create (container providers), in the library's terms, sshd's port left out. */
     runOf?: (fake: FakeApi) => Omit<ContainerSpec, 'registryAuth'> | undefined,
+    /** What the platform was told the container of its last server create starts with (container providers; on a VM, Docker is told by the user data: startOf). */
+    toldOf?: (fake: FakeApi) => ContainerStart,
+    /** The same of the workers of its last endpoint create (providers with serverless). */
+    workersToldOf?: (fake: FakeApi) => ContainerStart,
 };
 
 const noSleep = async () => {};
@@ -127,6 +131,14 @@ export const CONTRACT_SUBJECTS: ContractSubject[] = [
             const b = lastBody(fake, 'POST', /^\/v2\/pods$/);
             return b && { image: b.image, env: ownEnv(b.env), command: b.cmd, ports: b.ports.filter((p: string) => p !== '22/tcp') };
         },
+        toldOf: (fake) => {
+            const b = lastBody(fake, 'POST', /^\/v2\/pods$/);
+            return { entrypoint: b.entrypoint, args: b.cmd };
+        },
+        workersToldOf: (fake) => {
+            const b = lastBody(fake, 'POST', /^\/v2\/serverless$/);
+            return { entrypoint: b.entrypoint, args: b.cmd };
+        },
     },
     {
         name: 'vast',
@@ -166,6 +178,11 @@ export const CONTRACT_SUBJECTS: ContractSubject[] = [
                 return p && p[1] !== '22' ? [`${p[1]}/${p[2] ? 'udp' : 'tcp'}`] : [];
             });
             return { image: b.image, env: ownEnv(Object.fromEntries(entries.filter(([k]) => !k.startsWith('-p ')))), command: b.onstart ? b.args?.slice(3) : b.args, ports };
+        },
+        // `docker run --entrypoint <onstart> <image> <args>`.
+        toldOf: (fake) => {
+            const b = lastBody(fake, 'PUT', /^\/api\/v0\/asks\/\d+\/$/);
+            return { entrypoint: b.onstart ? [b.onstart] : undefined, args: b.args };
         },
     },
     {
@@ -218,5 +235,10 @@ export const CONTRACT_SUBJECTS: ContractSubject[] = [
         },
         // Set after the create, as the server's cloud-init user data.
         startOf: (fake) => lastBody(fake, 'PATCH', /\/user_data\/cloud-init$/),
+        // Scaleway's words for them: `command` replaces the image's ENTRYPOINT, `args` its CMD.
+        workersToldOf: (fake) => {
+            const b = lastBody(fake, 'POST', /^\/containers\/v1\/regions\/[^/]+\/containers$/);
+            return { entrypoint: b.command, args: b.args };
+        },
     },
 ];

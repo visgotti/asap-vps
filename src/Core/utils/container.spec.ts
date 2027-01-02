@@ -9,7 +9,8 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import type { ContainerSpec } from '../../types';
 import {
-    cloudInitParts, CONTAINER_KEEP_ALIVE, containerBootScript, parsePort, resolveContainer, shellQuote, tagsEnv, tagsOfEnv, userDataScript, VM_CONTAINER_ENV_FILE, VM_CONTAINER_NAME,
+    cloudInitParts, CONTAINER_KEEP_ALIVE, containerBootScript, launchOf, parsePort, resolveContainer, shellQuote, tagsEnv, tagsOfEnv, userDataScript, VM_CONTAINER_ENV_FILE,
+    VM_CONTAINER_NAME,
 } from './container';
 
 const ENV_DIR = VM_CONTAINER_ENV_FILE.replace(/\/[^/]+$/, '');
@@ -88,6 +89,10 @@ function runOn(script: string, m: Machine = {}) {
     }
 }
 
+/** How an entrypoint that names no program is refused. */
+const NOTHING_LEFT = new Error('container.entrypoint [] is no entrypoint at all, which leaves container.command to run: pass one');
+const NO_PROGRAM = new Error('container.entrypoint: the first word of what runs is the program, and it is empty (no entrypoint at all is [])');
+
 describe('resolveContainer: a container as it runs', () => {
     it('an image named by the library\'s enums is its registry reference, kept up when it is given no command', () => {
         expect(CONTAINER_KEEP_ALIVE).toEqual(['sleep', 'infinity']);
@@ -109,6 +114,34 @@ describe('resolveContainer: a container as it runs', () => {
         // Resolved once, it is as it is: its reference is no name of the library's.
         const once = resolveContainer({ image: 'ubuntu24', command: ['true'] });
         expect(resolveContainer(once)).toBe(once);
+    });
+
+    it('an entrypoint of its own says what runs, so nothing keeps it up; with none of any kind and no command, an image named by the library\'s enums still is', () => {
+        expect(resolveContainer({ image: 'ubuntu24', entrypoint: ['python3', '-m', 'http.server'] })).toEqual({ image: 'ubuntu:24.04', entrypoint: ['python3', '-m', 'http.server'] });
+        expect(resolveContainer({ image: 'ubuntu24', entrypoint: [] })).toEqual({ image: 'ubuntu:24.04', entrypoint: [], command: ['sleep', 'infinity'] });
+        const own = { image: 'ghcr.io/acme/app:1', entrypoint: [], command: ['serve'] };
+        expect(resolveContainer(own)).toBe(own);
+        // One that leaves nothing to run is no container that runs.
+        expect(() => resolveContainer({ image: 'ghcr.io/acme/app:1', entrypoint: [] })).toThrow(NOTHING_LEFT);
+        expect(() => resolveContainer({ image: 'ubuntu24', entrypoint: [''] })).toThrow(NO_PROGRAM);
+    });
+});
+
+describe('launchOf: what a container starts with, as Docker and the platforms take it', () => {
+    it('with no entrypoint named the image\'s own is kept, and given the command where there is one', () => {
+        expect(launchOf({ command: ['serve', '--port', '8000'] })).toEqual({ args: ['serve', '--port', '8000'] });
+        expect([launchOf({}), launchOf({ command: [] })]).toEqual([{ args: [] }, { args: [] }]);
+    });
+
+    it('one that is named takes its place, given the command; [] is none at all, so the command\'s first word is the program', () => {
+        expect(launchOf({ entrypoint: ['python', '-u'], command: ['serve.py'] })).toEqual({ entrypoint: ['python', '-u'], args: ['serve.py'] });
+        expect(launchOf({ entrypoint: ['/start.sh'] })).toEqual({ entrypoint: ['/start.sh'], args: [] });
+        expect(launchOf({ entrypoint: [], command: ['serve', '--port', '8000'] })).toEqual({ entrypoint: ['serve'], args: ['--port', '8000'] });
+    });
+
+    it('one that names no program is refused, and says what it lacks', () => {
+        for (const command of [undefined, []]) expect(() => launchOf({ entrypoint: [], command })).toThrow(NOTHING_LEFT);
+        for (const c of [{ entrypoint: [''] }, { entrypoint: ['', 'serve'], command: ['--port'] }, { entrypoint: [], command: ['', 'x'] }]) expect(() => launchOf(c)).toThrow(NO_PROGRAM);
     });
 });
 
@@ -166,6 +199,22 @@ describe('containerBootScript: a container on a VM, run at the first boot', () =
         ]);
         // Docker reads an env file as it is: no quotes, no expansion.
         expect(r.env).toEqual({ text: `MODE=serve\nQUOTED=it's "x" $HOME\nEMPTY=\n`, mode: 0o600 });
+    });
+
+    it('an entrypoint of its own takes the place of the image\'s: docker is given its program by --entrypoint, and the rest of it before the command', () => {
+        /** What docker is given after the env file, as it is called. */
+        const given = (c: Partial<ContainerSpec>, gpu = false) => {
+            const r = runOn(containerBootScript({ image: 'ghcr.io/acme/app:1', ...c }, { gpu }), gpu ? { nvidia: 'driver+toolkit' } : {});
+            expect(r.status).toBe(0);
+            return r.calls.at(-1)!.split(`[--env-file] [${r.envFile}] `)[1];
+        };
+        expect(given({ entrypoint: ['/bin/sh', '-c'], command: [`echo "it's $MODE"`] })).toBe(`[--entrypoint] [/bin/sh] [ghcr.io/acme/app:1] [-c] [echo "it's $MODE"]`);
+        expect(given({ entrypoint: ['/opt/my app/start'], ports: ['80'] })).toBe('[-p] [80:80/tcp] [--entrypoint] [/opt/my app/start] [ghcr.io/acme/app:1]');
+        expect(given({ entrypoint: ['nvidia-smi'], command: ['-L'] }, true)).toBe('[--entrypoint] [nvidia-smi] [--gpus] [all] [ghcr.io/acme/app:1] [-L]');
+        // None at all: the command is the whole command line.
+        expect(given({ entrypoint: [], command: ['serve', '--port', '8000'] })).toBe('[--entrypoint] [serve] [ghcr.io/acme/app:1] [--port] [8000]');
+        expect(given({ image: 'ubuntu24', entrypoint: [] })).toBe('[--entrypoint] [sleep] [ubuntu:24.04] [infinity]');
+        expect(() => containerBootScript({ image: 'ghcr.io/acme/app:1', entrypoint: [] }, { gpu: false })).toThrow(NOTHING_LEFT);
     });
 
     it('logs in with the password on stdin only, pulls, and logs out again', () => {

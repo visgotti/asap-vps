@@ -84,7 +84,7 @@ Every call that names something takes its record or its id: `deleteServer(server
 | `"ubuntu24"` | `ubuntu:24.04` | `ubuntu-24-04-x64` | `ubuntu_noble` (its GPU OS on a GPU type) | `ubuntu-24-04` |
 | `{ os: "ubuntu24", cuda: "12.8" }` | `nvidia/cuda:12.8.2-base-ubuntu24.04` | `gpu-h100x1-base` (`gpu-h100x8-base` on an x8 size) | `ubuntu_noble_gpu_os_13_nvidia` | `lambda-stack-24-04` |
 
-- **A container** gets NVIDIA's `base` image of that CUDA version's newest patch, on a host whose driver runs it. Given no command it runs `sleep infinity`, so it stays up as a VM does.
+- **A container** gets NVIDIA's `base` image of that CUDA version's newest patch, on a host whose driver runs it. Given nothing to run, it runs `sleep infinity`, so it stays up as a VM does.
 - **A VM** gets the provider's GPU image of that Ubuntu: the one with the NVIDIA driver. What else it carries is the provider's, and the CUDA version asked for picks nothing there.
 - **An image of your own** is passed as its record (`listImages`, `createImage`), or as `{ id }`: any name the platform itself has for one.
 - **What no image exists for** is refused with `NotSupportedError` before anything is sent: a CUDA version NVIDIA does not publish for that Ubuntu, or an Ubuntu a provider has no image of.

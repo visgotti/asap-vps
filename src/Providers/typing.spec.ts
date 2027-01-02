@@ -71,7 +71,10 @@ describe('types: each provider offers what its platform honors', () => {
     it('createServer: the same options on every provider; what one platform alone has is in its providerOptions, typed', () => {
         const all = {
             ...base, sshKeys: ['k'], userData: '#!/bin/sh\necho hi', diskGb: 40, tags: ['t'], mounts: [{ volume: 'v', path: '/models' }],
-            container: { image: 'ghcr.io/acme/app:1', command: ['serve'], env: { A: 'b' }, ports: ['8888/http'], registryAuth: { username: 'u', password: 'p' }, minCudaVersion: '12.8' },
+            container: {
+                image: 'ghcr.io/acme/app:1', entrypoint: ['python'], command: ['serve'], env: { A: 'b' }, ports: ['8888/http'], registryAuth: { username: 'u', password: 'p' },
+                minCudaVersion: '12.8',
+            },
         };
         accepts<ServerOptions<DigitalOcean>>(all);
         accepts<ServerOptions<RunPod>>(all);
@@ -142,6 +145,8 @@ describe('types: each provider offers what its platform honors', () => {
         accepts<ServerOptions<Scaleway>>({ ...base, container: { image: 'x', env: { A: 1 } } });
         // @ts-expect-error a command is its words, not one string
         accepts<ServerOptions<LambdaCloud>>({ ...base, sshKeys: ['k'], container: { image: 'x', command: 'serve --port 8000' } });
+        // @ts-expect-error and so is an entrypoint
+        accepts<ServerOptions<VastAI>>({ ...base, container: { image: 'x', entrypoint: '/start.sh' } });
     });
 
     it('createEndpoint: only where the platform has serverless, with what it honors, its own fields typed', () => {
@@ -149,7 +154,8 @@ describe('types: each provider offers what its platform honors', () => {
         const login = { image: 'ghcr.io/acme/app:1', registryAuth: { username: 'u', password: 'p' } };
         accepts<Create<RunPod>>({ name: 'e', container: { image: 'traefik/whoami' }, port: 80, offer: 'cpu3c:2', providerOptions: { flashboot: 'FLASHBOOT' } });
         accepts<Create<RunPod>>({ name: 'e', container: { ...login, minCudaVersion: '12.8' }, idleTimeoutSeconds: 60 });
-        accepts<Create<Scaleway>>({ name: 'e', container: { image: 'traefik/whoami', env: { A: 'b' }, command: ['serve'] }, port: 80, minWorkers: 0, maxWorkers: 3 });
+        accepts<Create<Scaleway>>({ name: 'e', container: { image: 'traefik/whoami', env: { A: 'b' }, entrypoint: ['/whoami'], command: ['serve'] }, port: 80, minWorkers: 0, maxWorkers: 3 });
+        accepts<Create<RunPod>>({ name: 'e', container: { image: 'traefik/whoami', entrypoint: ['/whoami'], command: ['--port', '80'] } });
         // Code typed for any provider is offered all of it, and refused at run time what the platform cannot honor.
         accepts<CreateEndpointOptions>({ name: 'e', container: { ...login, minCudaVersion: '12.8' }, idleTimeoutSeconds: 60 });
         // @ts-expect-error Scaleway pulls a public image, or one of the Project's own registry: no login

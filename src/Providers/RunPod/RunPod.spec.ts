@@ -13,8 +13,10 @@ import { AuthError, CapacityError, NotFoundError, NotSupportedError, ProviderErr
 import { sshdBootScript, userDataScript } from '../../Core/utils';
 import { fakeRunPod } from '../../testing/fakes/runpod';
 import { followingRedirects, testPublicKey, waitingClock } from '../../testing/fakes/util';
+import type { ContainerSpec, CreateEndpointOptions, CreateServerOptions } from '../../types';
 import { runPodGpuName, sseLogLines } from './mappers';
 import { RunPod } from './RunPod';
+import type { RunPodTypes } from './types';
 
 const noSleep = async () => {};
 const fast = { intervalMs: 0, timeoutMs: 5000 };
@@ -455,6 +457,34 @@ describe('RunPod API facts', () => {
         await p.createServer({ name: 'script', offer: 'NVIDIA RTX A5000', userData: script });
         expect(last(created(fake))?.body).toMatchObject({ image: 'ubuntu:24.04', entrypoint: ['sh', '-c', `${userDataScript(script)}exec "$@"`, 'asap-vps'], cmd: ['sleep', 'infinity'] });
         expect(last(created(fake))?.body.startSsh).toBeUndefined();
+    });
+
+    it('a container\'s own entrypoint is the pod\'s, and its command the pod\'s cmd; none at all makes the command\'s first word the entrypoint, since RunPod reads [] as the image\'s own', async () => {
+        const { p, fake } = make();
+        const start = async (container: Pick<ContainerSpec, 'entrypoint' | 'command'>, o: Partial<CreateServerOptions<RunPodTypes>> = {}) => {
+            await p.createServer({ name: 'e', offer: 'NVIDIA RTX A5000', container: { image: 'ghcr.io/acme/app:1', ...container }, ...o });
+            const { entrypoint, cmd } = last(created(fake))!.body;
+            return { entrypoint, cmd };
+        };
+        const python = { entrypoint: ['python', '-u'], command: ['serve.py'] };
+        expect(await start(python)).toEqual({ entrypoint: ['python', '-u'], cmd: ['serve.py'] });
+        expect(await start({ entrypoint: ['/start.sh'] })).toEqual({ entrypoint: ['/start.sh'] });
+        expect(await start({ entrypoint: [], command: ['serve', '--port', '8000'] })).toEqual({ entrypoint: ['serve'], cmd: ['--port', '8000'] });
+        // Where the library starts something first, that is the entrypoint, and the whole command line is what it hands over to. One with no command says what runs all the same.
+        const [key, script] = [await p.addSSHKey(testPublicKey('ci'), 'ci'), '#!/bin/sh\ntrue\n'];
+        expect(await start(python, { sshKeys: [key] })).toEqual({ entrypoint: ['sh', '-c', `${sshdBootScript([key.publicKey])}exec "$@"`, 'asap-vps'], cmd: ['python', '-u', 'serve.py'] });
+        expect(await start({ entrypoint: ['/start.sh'] }, { userData: script })).toEqual({ entrypoint: ['sh', '-c', `${userDataScript(script)}exec "$@"`, 'asap-vps'], cmd: ['/start.sh'] });
+    });
+
+    it('a container\'s own entrypoint beside RunPod\'s own fields for one is refused, for a pod and for an endpoint, before anything is asked', async () => {
+        const { p, fake } = make();
+        const container = { image: 'ghcr.io/acme/app:1', entrypoint: ['/start.sh'] };
+        for (const [field, value] of [['entrypoint', ['/other.sh']], ['cmd', []], ['args', 'serve']] as const) {
+            const refusal = { name: 'ProviderError', message: `runpod: pass container.entrypoint or providerOptions.${field}, not both` };
+            await expect(p.createServer({ name: 'e', offer: 'NVIDIA RTX A5000', container, providerOptions: { [field]: value } })).rejects.toMatchObject(refusal);
+            await expect(p.createEndpoint({ name: 'e', container, offer: 'cpu3c:2', providerOptions: { [field]: value } })).rejects.toMatchObject(refusal);
+        }
+        expect(fake.calls).toEqual([]);
     });
 
     it('an http port\'s address is RunPod\'s proxy network, never the server\'s ip', async () => {
@@ -1496,6 +1526,19 @@ describe('RunPod serverless: load-balancing endpoints (plain HTTP workers, no Ru
             port: 80, offerId: 'cpu3c:2', minWorkers: 0, maxWorkers: 1, idleTimeoutSeconds: 5, private: true });
         expect(await p.getEndpoint(e.id)).toMatchObject({ id: e.id, url: e.url });
         expect((await p.listEndpoints()).map((x) => x.id)).toEqual([e.id]);
+    });
+
+    it('its workers run an entrypoint of the container\'s own in place of the image\'s, and a command alone as what the image\'s is given', async () => {
+        const { fake, p } = make();
+        const start = async (container: CreateEndpointOptions<RunPodTypes>['container']) => {
+            await p.createEndpoint({ name: 'start', container, offer: 'cpu3c:2' });
+            const { image, entrypoint, cmd } = posts(fake).pop();
+            return { image, entrypoint, cmd };
+        };
+        expect(await start({ ...WHOAMI, entrypoint: ['/whoami', '--name', 'w'], command: ['--port', '80'] })).toEqual({ ...WHOAMI, entrypoint: ['/whoami', '--name', 'w'], cmd: ['--port', '80'] });
+        expect(await start({ ...WHOAMI, entrypoint: [], command: ['/whoami'] })).toEqual({ ...WHOAMI, entrypoint: ['/whoami'] });
+        // One named by the library is not kept up: what it serves is what it is given to run.
+        expect(await start({ image: 'ubuntu24', entrypoint: ['python3', '-m', 'http.server', '80'] })).toEqual({ image: 'ubuntu:24.04', entrypoint: ['python3', '-m', 'http.server', '80'] });
     });
 
     it('a GPU offer pins the worker to that GPU type: its pool, the pool\'s other types left out', async () => {

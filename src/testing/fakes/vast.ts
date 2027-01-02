@@ -18,7 +18,7 @@
 // (FAKE_SNAPSHOTS: a fake registry of the account's). Failures carry {success: false, error, msg}.
 
 import { fakeRegistry } from './registry';
-import { echoed, fakeBootId, FakeApi, json, readRequest, scriptKeys, startsSshd, userDataFiles } from './util';
+import { commandLine, echoed, fakeBootId, FakeApi, handedOver, json, readRequest, scriptKeys, startsSshd, userDataFiles } from './util';
 
 /** A registry of the account's with a repository snapshots are pushed to, and a login that can push to it. */
 export const FAKE_SNAPSHOTS = { server: 'registry.fake', repository: 'acme/snapshots', username: 'pusher', password: 'push-secret' };
@@ -94,13 +94,14 @@ export function fakeVast(o: { token?: string, bootReads?: number, stopReads?: nu
             gpu_name: 'RTX 3090', num_gpus: 1, geolocation: 'Utah, US', dph_total: 0.2, machine_id: 99, start_date: 1_700_000_000, reads: 99 });
     }
     const fail = (status: number, error: string, msg: string) => json(status, { success: false, error, msg });
+    /** What an instance was told to run: the library's start, if it was given one, and the command line (`onstart` is the entrypoint's program, `args` all that follows). */
+    const startOf = (i: any) => handedOver(commandLine({}, { entrypoint: i?.onstart ? [i.onstart] : undefined, args: i?.image_args }));
     /** What one run of an instance's container prints: only what its command prints (nvidia-smi -L: a line per GPU; its echoes). */
     const containerRun = (i: any): string => {
-        const gpus = String(i.image_args ?? '').includes('nvidia-smi')
+        const { start, command } = startOf(i);
+        const gpus = command.join(' ').includes('nvidia-smi')
             ? Array.from({ length: Number(i.num_gpus ?? 1) }, (_, k) => `GPU ${k}: NVIDIA ${i.gpu_name} (UUID: GPU-9a8b7c6d-${k})\n`).join('') : '';
-        // With an entrypoint of its own the command is what that hands over to: `sh -c <start> asap-vps <command...>`.
-        const command = i.onstart === 'sh' ? i.image_args?.slice(3) : i.image_args;
-        return `${gpus}${echoed(command, Object.fromEntries(i.extra_env ?? []), userDataFiles(i.onstart === 'sh' ? i.image_args?.[1] : '')).map((l) => `${l}\n`).join('')}`;
+        return `${gpus}${echoed(command, Object.fromEntries(i.extra_env ?? []), userDataFiles(start)).map((l) => `${l}\n`).join('')}`;
     };
     /** A start or a reboot runs the container again: the log keeps every run, as docker's does. */
     const rerun = (id: string) => {
@@ -396,7 +397,7 @@ export function fakeVast(o: { token?: string, bootReads?: number, stopReads?: nu
         machine: (host: string, port?: number) => {
             const i = [...state.instances.values()].find((x) => x.actual_status === 'running' && String(x.public_ipaddr).trim() === host
                 && (port === undefined || x.ports?.['22/tcp']?.some((m: { HostPort: string }) => Number(m.HostPort) === port)));
-            const start = i?.onstart === 'sh' && i.image_args?.[0] === '-c' ? i.image_args[1] : undefined;
+            const { start } = startOf(i);
             if (!i || !i.ports?.['22/tcp'] || !startsSshd(start)) return undefined;
             return { bootId: fakeBootId(i.id, i.boots ?? 1), files: userDataFiles(start), keys: scriptKeys(start, 'root') ?? [] };
         },

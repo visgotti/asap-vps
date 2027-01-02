@@ -10,7 +10,8 @@ import { RegistryClient, sshdBootScript, userDataScript } from '../../Core/utils
 import { CapacityError, isRetriable, NotFoundError, NotSupportedError, ProviderError } from '../../errors';
 import { json, testPublicKey, waitingClock } from '../../testing/fakes/util';
 import { FAKE_SNAPSHOTS, fakeVast } from '../../testing/fakes/vast';
-import type { ComputeKind } from '../../types';
+import type { ComputeKind, ContainerSpec, CreateServerOptions } from '../../types';
+import type { VastTypes } from './types';
 import { VastAI } from './VastAI';
 
 const noSleep = async () => {};
@@ -782,6 +783,40 @@ describe('Vast userData and sshKeys: what the container\'s start runs before its
         expect(withScript).toMatchObject({ runtype: 'args', onstart: 'sh', args: ['-c', `${userDataScript(script)}exec "$@"`, 'asap-vps', 'bash', '-c', 'echo "asap-vps-cmd=ran"; sleep 1'] });
         expect(plain).toMatchObject({ runtype: 'args', args: ['nvidia-smi', '-L'] });
         expect(plain.onstart).toBeUndefined();
+    });
+
+    it('a container\'s own entrypoint is `onstart`, which is one word: the program; the rest of it, and the command, are its args', async () => {
+        const { fake, p } = make();
+        const offers = await p.listOffers();
+        const start = async (container: Pick<ContainerSpec, 'entrypoint' | 'command'>, o: Partial<CreateServerOptions<VastTypes>> = {}) => {
+            await p.createServer({ name: 'e', offer: offers[rentals(fake).length], container: { image: 'ghcr.io/acme/app:1', ...container }, ...o });
+            const { runtype, onstart, args } = rentals(fake).pop();
+            return { runtype, onstart, args };
+        };
+        expect(await start({ entrypoint: ['python', '-u'], command: ['serve.py'] })).toEqual({ runtype: 'args', onstart: 'python', args: ['-u', 'serve.py'] });
+        expect(await start({ entrypoint: ['/start.sh'] })).toEqual({ runtype: 'args', onstart: '/start.sh' });
+        expect(await start({ entrypoint: [], command: ['serve', '--port', '8000'] })).toEqual({ runtype: 'args', onstart: 'serve', args: ['--port', '8000'] });
+        // Where the library starts something first, `sh` is the program, and the whole command line what it hands over to: one with no command says what runs all the same.
+        const script = '#!/bin/sh\ntrue\n';
+        expect(await start({ entrypoint: ['/opt/my app/start', '--fast'] }, { userData: script })).toEqual({
+            runtype: 'args', onstart: 'sh', args: ['-c', `${userDataScript(script)}exec "$@"`, 'asap-vps', '/opt/my app/start', '--fast'],
+        });
+    });
+
+    it('an entrypoint Vast cannot be told is refused before anything is rented: a program with a space or a quote in its name, and one beside Vast\'s own fields for it', async () => {
+        const { fake, p } = make();
+        const [offer] = await p.listOffers();
+        const create = (entrypoint: string[], providerOptions: Record<string, unknown> = {}) => p.createServer({ name: 'e', offer, container: { image: 'ghcr.io/acme/app:1', entrypoint }, providerOptions });
+        for (const program of ['/opt/my app/start', "/it's", '/a"b', 'C:\\start']) {
+            await expect(create([program, '--fast'])).rejects.toMatchObject({
+                name: 'NotSupportedError',
+                message: `vast: createServer option "container.entrypoint" with a space, a quote or a backslash in its program, ${JSON.stringify(program)} (Vast takes the program as a docker flag: have a shell run it, ["sh", "-c", ...]) is not supported`,
+            });
+        }
+        for (const [field, value] of [['runtype', 'ssh'], ['onstart', 'echo hi'], ['args', []], ['args_str', 'serve']] as const) {
+            await expect(create(['/start.sh'], { [field]: value })).rejects.toMatchObject({ name: 'ProviderError', message: `vast: pass container.entrypoint or providerOptions.${field}, not both` });
+        }
+        expect(rentals(fake)).toEqual([]);
     });
 
     it('a cloud-config, or a script with no command to hand over to, is refused before anything is rented', async () => {

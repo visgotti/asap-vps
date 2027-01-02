@@ -21,7 +21,7 @@
 // human-readable detail.
 
 import { RUNPOD_DATA_CENTERS } from '../../Providers/RunPod/places';
-import { echoed, fakeBootId, FakeApi, json, readRequest, scriptKeys, startsSshd, userDataFiles } from './util';
+import { commandLine, echoed, fakeBootId, FakeApi, handedOver, json, readRequest, scriptKeys, startsSshd, userDataFiles } from './util';
 
 /** What the fake records of a GPU type in one data center: its stock in each context (absent: none there), its hosts' CUDA. */
 type GpuStock = {
@@ -148,18 +148,23 @@ export function fakeRunPod(o: {
     const problem = (status: number, detail: string, errors?: string[]) =>
         json(status, { title: 'Error', status, detail, ...(errors ? { errors } : {}) }, 'application/problem+json');
     const invalid = (errors: string[]) => problem(422, 'Request validation failed.', errors);
+    /** What the pod was told to run: the library's start, if it was given one, and the command line. */
+    const startOf = (pod: any) => handedOver(commandLine({}, { entrypoint: pod?.entrypoint, args: pod?.cmd }));
     /**
      * One run of the pod's container, as its log has it: RunPod's own lines
      * (source `system`), then what the command prints (source `container`):
      * `nvidia-smi -L`'s line for each GPU it has, and its echoes.
      */
-    const containerRun = (pod: any): Array<{ source: 'system' | 'container', line: string }> => [
-        { source: 'system', line: `create container ${pod.image}` },
-        { source: 'system', line: 'start container' },
-        ...(String(pod.cmd ?? '').includes('nvidia-smi') && pod.gpu
-            ? Array.from({ length: pod.gpu.count ?? 1 }, (_, i) => ({ source: 'container' as const, line: `GPU ${i}: ${pod.gpu.id} (UUID: GPU-0f1e2d3${i})` })) : []),
-        ...echoed(pod.cmd, pod.env, userDataFiles(pod.entrypoint)).map((line) => ({ source: 'container' as const, line })),
-    ];
+    const containerRun = (pod: any): Array<{ source: 'system' | 'container', line: string }> => {
+        const { start, command } = startOf(pod);
+        return [
+            { source: 'system', line: `create container ${pod.image}` },
+            { source: 'system', line: 'start container' },
+            ...(command.join(' ').includes('nvidia-smi') && pod.gpu
+                ? Array.from({ length: pod.gpu.count ?? 1 }, (_, i) => ({ source: 'container' as const, line: `GPU ${i}: ${pod.gpu.id} (UUID: GPU-0f1e2d3${i})` })) : []),
+            ...echoed(command, pod.env, userDataFiles(start)).map((line) => ({ source: 'container' as const, line })),
+        ];
+    };
     /** The data centers the catalog knows: where a network volume can be made. */
     // RunPod's data centers (its reference data), and any one the GPU stock names besides.
     const dataCenters = () => new Set([...RUNPOD_DATA_CENTERS.map((d) => d.id as string), ...state.gpus.flatMap((g) => g.dataCenters.map((d) => d.id))]);
@@ -565,7 +570,7 @@ export function fakeRunPod(o: {
                 const direct = x.status === 'RUNNING' ? view(x).ssh.direct : null;
                 return !!direct && direct.host === host && (port === undefined || direct.port === port);
             });
-            const start = pod?.entrypoint?.[0] === 'sh' && pod.entrypoint[1] === '-c' ? pod.entrypoint[2] : undefined;
+            const { start } = startOf(pod);
             if (!pod || !startsSshd(start)) return undefined;
             return { bootId: fakeBootId(pod.id, pod.boots ?? 1), files: userDataFiles(start), keys: scriptKeys(start, 'root') ?? [] };
         },

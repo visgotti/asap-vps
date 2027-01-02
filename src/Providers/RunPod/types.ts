@@ -147,8 +147,9 @@ export type RunPodCreatePodBody = {
     env?: Record<string, string>,
     /** '<port>/<tcp|http>': RunPod takes no UDP. */
     ports?: string[],
-    /** The container's ENTRYPOINT, in place of the image's own. */
+    /** The container's ENTRYPOINT, in place of the image's own; `[]` is the image's own. */
     entrypoint?: string[],
+    /** What it is given, in place of the image's CMD. */
     cmd?: string[],
     /** The container disk, whole GB. */
     disk: number,

@@ -36,6 +36,11 @@ export type FakeApi = {
     machine?(host: string, port?: number): FakeMachine | undefined,
 };
 
+/** The words of a line of shell, as a shell reads them: each single-quoted (shellQuote), or bare. */
+function shellWords(line: string): Array<{ word: string, bare: boolean }> {
+    return [...line.matchAll(/'((?:[^']|'\\'')*)'|(\S+)/g)].map((w) => (w[1] !== undefined ? { word: w[1].replace(/'\\''/g, "'"), bare: false } : { word: w[2], bare: true }));
+}
+
 /**
  * The keys a script makes log in as `user`: what sshdBootScript (a
  * container's start) or authorizeKeysScript (a VM's first boot) was given. A
@@ -46,13 +51,41 @@ export function scriptKeys(script: unknown, user: string): string[] | undefined 
     for (const line of String(script ?? '').split('\n')) {
         const m = /^\s*asap_vps_keys\s+(.*)$/.exec(line);
         if (!m) continue;
-        const all = [...m[1].matchAll(/'((?:[^']|'\\'')*)'|(\S+)/g)];
+        const all = shellWords(m[1]);
         // The call's own words: what follows a bare `||`, `&&` or `;` is another command (what the script does when this one fails).
-        const end = all.findIndex((w) => w[1] === undefined && /^(\|\||&&|;)$/.test(w[2]));
-        const words = (end < 0 ? all : all.slice(0, end)).map((w) => (w[1] !== undefined ? w[1].replace(/'\\''/g, "'") : w[2]));
+        const end = all.findIndex((w) => w.bare && /^(\|\||&&|;)$/.test(w.word));
+        const words = (end < 0 ? all : all.slice(0, end)).map((w) => w.word);
         if (words[0] === user) return words.slice(1);
     }
     return undefined;
+}
+
+/** What a container starts with: an entrypoint and what it is given, as an image's own config says them (ENTRYPOINT and CMD), or as a platform was told them. */
+export type ContainerStart = { entrypoint?: string[], args?: string[] };
+
+/**
+ * The command line a container runs, as Docker makes it of its image's own
+ * start and of what it was told, and so every platform that runs images: an
+ * entrypoint it was told takes the place of the image's, and of the image's
+ * default command with it; with none, the image's own is given the arguments
+ * it was told, or the image's default command.
+ * https://docs.docker.com/engine/containers/run/#overriding-image-defaults
+ */
+export function commandLine(image: ContainerStart, told: ContainerStart): string[] {
+    if (told.entrypoint?.length) return [...told.entrypoint, ...(told.args ?? [])];
+    return [...(image.entrypoint ?? []), ...((told.args?.length ? told.args : image.args) ?? [])];
+}
+
+/** A container's command line, and the library's start before it where there is one (`sh -c <start> asap-vps <command line>`), which hands over to the rest. */
+export function handedOver(line: readonly string[]): { start?: string, command: string[] } {
+    return line[0] === 'sh' && line[1] === '-c' && line[3] === 'asap-vps' ? { start: line[2], command: line.slice(4) } : { command: [...line] };
+}
+
+/** What a VM's first boot tells Docker to start its container of `image` with (containerBootScript): the program `--entrypoint` names, and the words after the image. */
+export function dockerStart(userData: unknown, image: string): ContainerStart {
+    const words = shellWords(String(userData ?? '').split('\n').find((l) => l.startsWith("'docker' 'run' ")) ?? '').map((w) => w.word);
+    const at = words.indexOf('--entrypoint');
+    return { ...(at >= 0 ? { entrypoint: [words[at + 1]] } : {}), args: words.slice(words.indexOf(image) + 1) };
 }
 
 /** Whether a container's start script starts an SSH server (sshdBootScript), and so answers at its port 22. */

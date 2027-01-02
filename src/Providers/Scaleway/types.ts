@@ -713,7 +713,9 @@ export type ScalewayCreateContainerBody = {
     sandbox?: ScalewayContainerSandbox,
     local_storage_limit_bytes?: number | null,
     tags?: string[],
+    /** Replaces the image's ENTRYPOINT. */
     command?: string[],
+    /** Replaces the image's CMD: what `command`, or the image's own ENTRYPOINT, is given. */
     args?: string[],
 };
 
