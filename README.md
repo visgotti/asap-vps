@@ -70,10 +70,10 @@ What a provider can do is a set of capabilities, each an interface. A class impl
 | `logs` | `getServerLogs` | RunPod, Vast |
 | `images` | `listImages`, `getImage`, `createImage`, `deleteImage` | DigitalOcean, Scaleway, Vast |
 | `imageCopy`, `imageImport` | `copyImage`, `importImage` | DigitalOcean, Scaleway |
-| `volumeAttach` | `attachVolume`, `detachVolume` | DigitalOcean, Scaleway |
+| `volumeAttach` | `attachVolume`, `detachVolume` | DigitalOcean (block volumes), Scaleway (block and shared) |
 | `serverless` | `listEndpointOffers`, `listEndpoints`, `getEndpoint`, `createEndpoint`, `deleteEndpoint`, `requestEndpoint` | RunPod, Scaleway |
 
-Each capability's facts are in `capabilities`, readable without building a provider (`PROVIDERS.runpod.capabilities`): what a server is, what a stop bills and does to the disk, which kinds of volume there are and in what sizes. Code for any provider asks, and is typed by the answer:
+Each capability's facts are in `capabilities`, readable without building a provider (`PROVIDERS.runpod.capabilities`): what a server is, what a stop bills and does to the disk, which kinds of volume there are, in what sizes, and which of them can be attached to a server that runs. Code for any provider asks, and is typed by the answer:
 
 ```ts run
 import { providersFromEnv, supports } from "asap-vps";
@@ -375,7 +375,7 @@ A volume is in one place, and a server is placed where its volumes are. It is ei
 | Vast | storage on one machine (`machine:<id>`), one volume an instance | block | `/data` | from 1 GB |
 
 - Where the platform only attaches a disk, the library mounts it from the first boot on, and formats a new one ext4.
-- DigitalOcean and Scaleway also attach a volume to a server that runs (`attachVolume`, `detachVolume`): a disk, which is then the server's to mount.
+- DigitalOcean and Scaleway also attach a volume to a server that runs (`attachVolume`, `detachVolume`), which is then the server's to mount: a block volume on both, a shared one on Scaleway alone. `capabilities.volumeAttach` says it, as `{ block, shared }`. A share of DigitalOcean's is refused: any droplet of its VPC mounts it over the network.
 - `vast.offersOn(volume.region)` finds what a volume's machine offers, to rent there again.
 
 ## Serverless endpoints

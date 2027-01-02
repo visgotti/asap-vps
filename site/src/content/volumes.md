@@ -51,7 +51,7 @@ Where a platform makes both (DigitalOcean, Scaleway), `shared: true` asks for th
 
 ## On a server that runs
 
-DigitalOcean and Scaleway also attach a volume to a running server, and detach it. It shows up as a disk, which is the server's to mount:
+DigitalOcean and Scaleway also attach a volume to a running server, and detach it. A block volume shows up as a disk, which is the server's to mount:
 
 ```ts run on="volumeAttach" title="A disk for a server that runs"
 import { createProvider } from "asap-vps";
@@ -68,6 +68,18 @@ console.log((await cloud.getVolume(disk))?.status);
 
 await cloud.deleteServer(server);
 await cloud.deleteVolume(disk);
+```
+
+Scaleway attaches a shared volume the same way. A share of DigitalOcean's is attached to no droplet: any droplet of its VPC mounts it over the network, and `attachVolume` refuses it. `capabilities.volumeAttach` says which kinds can be attached, before you offer it:
+
+```ts run title="Which volumes a running server can be given"
+import { providersFromEnv, supports } from "asap-vps";
+
+for (const cloud of providersFromEnv()) {
+  if (!supports(cloud, "volumeAttach")) continue;
+  const { block, shared } = cloud.capabilities.volumeAttach;
+  console.log(cloud.id.padEnd(13), "block:", block, "shared:", shared);
+}
 ```
 
 `deleteServer` returns once the server's volumes are free again: some platforms let go of them a while after the server is gone.

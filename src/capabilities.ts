@@ -211,7 +211,12 @@ export interface IVolumes<T extends PlatformTypes = PlatformTypes> {
     deleteVolume(volume: Ref<Volume<T>>, o?: WaitOptions): Promise<void>;
 }
 
-/** Attach a volume (IVolumes) to a server that runs, and detach it again, without recreating the server. */
+/**
+ * Attach a volume (IVolumes) to a server that runs, and detach it again,
+ * without recreating the server: a volume of a kind that
+ * `capabilities.volumeAttach` says can be. Both calls refuse one of any other
+ * kind (NotSupportedError).
+ */
 export interface IVolumeAttach<T extends PlatformTypes = PlatformTypes> {
     /**
      * Attaches the volume, which must be in the server's region and, where it
@@ -302,6 +307,19 @@ export type VolumeTraits =
     | { block: VolumeKindTraits, shared?: VolumeKindTraits }
     | { block?: VolumeKindTraits, shared: VolumeKindTraits };
 
+/**
+ * Which kinds of its volumes a platform attaches to a server that runs, and
+ * detaches from it. A volume of a kind it does not (false) reaches a server
+ * another way: named at the create (CreateServerOptions.mounts), or mounted over
+ * the network by the server itself, as a share of DigitalOcean's is.
+ */
+export type VolumeAttachTraits = {
+    /** A block device, which one server holds at a time. */
+    block: boolean,
+    /** A filesystem many servers mount at once. */
+    shared: boolean,
+};
+
 /** Each capability's facts on a platform: what its `capabilities` descriptor holds under that capability's name. */
 export type CapabilityTraits = {
     compute: ComputeTraits,
@@ -313,7 +331,7 @@ export type CapabilityTraits = {
     imageCopy: {},
     imageImport: ImageImportTraits,
     volumes: VolumeTraits,
-    volumeAttach: {},
+    volumeAttach: VolumeAttachTraits,
     serverless: ServerlessTraits,
 };
 

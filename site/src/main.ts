@@ -58,7 +58,7 @@ const CAP_ROWS: Array<[string, string, (t: any) => string]> = [
     ['imageCopy', 'Copy an image', () => 'yes'],
     ['imageImport', 'Import a disk image', (t) => `${t.formats.join(', ')}, up to ${t.maxGb} GB`],
     ['volumes', 'Volumes', (t) => (['block', 'shared'] as const).filter((k) => t[k]).map((k) => `${k} (${t[k].size === 'elastic' ? 'grows' : `from ${t[k].minGb ?? 1} GB`})`).join(' + ')],
-    ['volumeAttach', 'Attach to a running server', () => 'yes'],
+    ['volumeAttach', 'Attach to a running server', (t) => (['block', 'shared'] as const).filter((k) => t[k]).join(' + ')],
     ['serverless', 'Serverless', (t) => [t.gpu && 'GPU', t.cpu && 'CPU'].filter(Boolean).join(' + ')],
 ];
 
