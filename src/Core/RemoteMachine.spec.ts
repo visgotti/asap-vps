@@ -11,10 +11,9 @@ import type { Socket } from 'net';
 import { NodeSSH } from 'node-ssh';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { utils } from 'ssh2';
 import { HostKeyError, RemoteCommandError } from '../errors';
 import { testPublicKey } from '../testing/fakes/util';
-import { Asked, asNodeSSH, FAKE_HOST_KEY, fakeSSH, lineTo, sshServer } from '../testing/ssh';
+import { Asked, asNodeSSH, ed25519HostKey, FAKE_HOST_KEY, fakeSSH, lineTo, sshServer } from '../testing/ssh';
 import type { Server, SSHEndpoint } from '../types';
 import { RemoteMachine, RemoteOS } from './RemoteMachine';
 import { addUserScript, authorizeKeysScript, createSSHKeyPair } from './utils';
@@ -71,7 +70,7 @@ const sudoLog = () => { try { return readFileSync(SUDO_LOG, 'utf8'); } catch { r
 
 /** A session to a server in this process, over a line that can go quiet, and a command on it that has begun and does not end by itself. */
 async function training() {
-    const server = await sshServer([utils.generateKeyPairSync('ed25519').private], (command) => (command === 'train' ? undefined : []));
+    const server = await sshServer([ed25519HostKey().private], (command) => (command === 'train' ? undefined : []));
     const line = await lineTo(server.port);
     const { privateKey } = await createSSHKeyPair();
     const machine = await RemoteMachine.connect({ host: '127.0.0.1', port: line.port, username: 'deploy' }, { privateKey, retry: { maxRetries: 1, retryTimeout: 0 } });
@@ -299,7 +298,7 @@ describe('RemoteMachine', () => {
             const bytes = Buffer.from(`${text}\n`);
             // A cut after the first byte of ß, of ж, of 虫, and of the last one, a space whose second byte alone reads as a space too.
             const cuts = ['ß', 'ж', '虫', '\u00a0'].map((letter) => bytes.indexOf(letter) + 1);
-            const server = await sshServer([utils.generateKeyPairSync('ed25519').private], () => [0, ...cuts].map((from, i) => bytes.subarray(from, cuts[i])));
+            const server = await sshServer([ed25519HostKey().private], () => [0, ...cuts].map((from, i) => bytes.subarray(from, cuts[i])));
             const { privateKey } = await createSSHKeyPair();
             try {
                 const at = { host: '127.0.0.1', port: server.port };

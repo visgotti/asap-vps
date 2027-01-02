@@ -8,7 +8,7 @@ import { EventEmitter } from 'events';
 import { NodeSSH } from 'node-ssh';
 import { ParsedKey, utils } from 'ssh2';
 import { HostKeyError } from '../errors';
-import { FAKE_HOST_KEY, SSHServer, sshServer } from '../testing/ssh';
+import { ed25519HostKey, FAKE_HOST_KEY, SSHServer, sshServer } from '../testing/ssh';
 import type { SSHHostKey } from '../types';
 import { openSession } from './session';
 import { createSSHKeyPair, sshKeyFingerprint } from './utils';
@@ -96,7 +96,7 @@ describe('openSession', () => {
 describe('openSession: the host key the machine is held to', () => {
     /** A host key for a server: its private half as ssh-keygen writes it, and what a client is to read of it. */
     const made = (type: 'ed25519' | 'ecdsa' | 'rsa'): { pem: string, key: SSHHostKey } => {
-        const pair = type === 'rsa' ? utils.generateKeyPairSync('rsa', { bits: 2048 }) : type === 'ecdsa' ? utils.generateKeyPairSync('ecdsa', { bits: 256 }) : utils.generateKeyPairSync('ed25519');
+        const pair = type === 'rsa' ? utils.generateKeyPairSync('rsa', { bits: 2048 }) : type === 'ecdsa' ? utils.generateKeyPairSync('ecdsa', { bits: 256 }) : ed25519HostKey();
         const publicKey = pair.public.trim();
         return { pem: pair.private, key: { type: publicKey.split(' ')[0], fingerprint: sshKeyFingerprint(publicKey), publicKey } };
     };

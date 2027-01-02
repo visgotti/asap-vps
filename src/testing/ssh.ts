@@ -10,7 +10,7 @@ import { AddressInfo, connect, createServer, Socket } from 'net';
 import { NodeSSH } from 'node-ssh';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { Connection, Server, ServerConfig } from 'ssh2';
+import { Connection, Server, ServerConfig, utils } from 'ssh2';
 import { RemoteMachine } from '../Core/RemoteMachine';
 
 /** A login, as it was dialed. */
@@ -114,6 +114,19 @@ export async function sshServer(hostKeys: ServerConfig['hostKeys'], writes: (com
             for (const client of open) client.end();
         }),
     };
+}
+
+/**
+ * A new Ed25519 host key for sshServer: its private half as ssh-keygen writes
+ * it, and its public key line. ssh2 makes it, and before 2.0.0 leaves out the
+ * zeros a public key begins with: one key in 256 comes out too short for ssh2
+ * itself to read, and another is made in its place. (Ten like that in a row are
+ * some other fault: sshServer then says what is wrong with the last.)
+ */
+export function ed25519HostKey(): { private: string, public: string } {
+    let pair = utils.generateKeyPairSync('ed25519');
+    for (let more = 9; more > 0 && utils.parseKey(pair.private) instanceof Error; more--) pair = utils.generateKeyPairSync('ed25519');
+    return pair;
 }
 
 export type Line = { port: number, goQuiet(): void, close(): Promise<void> };
