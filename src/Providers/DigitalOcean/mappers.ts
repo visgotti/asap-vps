@@ -19,11 +19,24 @@ export const DIGITALOCEAN_ID = 'digitalocean' as const;
 export const DROPLET_STATUS: Readonly<Record<DigitalOceanDropletStatus, ServerStatus>> = { new: 'pending', active: 'running', off: 'stopped', archive: 'terminated' };
 
 /**
- * How DigitalOcean bills a droplet, GPU or not: per second, at least 60
- * seconds or $0.01, from creation to deletion, powered off or not
- * (docs.digitalocean.com/products/droplets/details/pricing, 2026-10-02).
+ * How DigitalOcean bills a droplet: per second, at least 60 seconds or $0.01,
+ * from creation to deletion, powered off or not
+ * (docs.digitalocean.com/products/droplets/details/pricing, 2027-01-01).
  */
 export const DIGITALOCEAN_BILLING: Billing = Object.freeze({ incrementSeconds: 1, minimumSeconds: 60, minimumUsd: 0.01 });
+/** How it bills one of a bundled CPU plan: the same, and no more than 672 hours (28 days) of a calendar month (same page; its invoices' months are UTC's). */
+export const BUNDLED_BILLING: Billing = Object.freeze({ ...DIGITALOCEAN_BILLING, monthlyCapSeconds: 672 * 3600 });
+
+/**
+ * The billing of a size, by its slug: a bundled CPU plan's, but for a GPU size
+ * and a v5 one (`g5-`, `s5-`: a family's letters and a 5), which have no monthly
+ * cap (docs.digitalocean.com/products/droplets/concepts/choosing-a-plan,
+ * 2027-01-01). A droplet that does not say its size is billed without: an
+ * estimate that is wrong is then too high, never too low.
+ */
+function billingOf(slug: string | undefined): Billing {
+    return slug && !/^(gpu|[a-z]+5)-/.test(slug) ? BUNDLED_BILLING : DIGITALOCEAN_BILLING;
+}
 
 /**
  * The library's enums by DigitalOcean's names: its regions and its Ubuntu
@@ -70,7 +83,7 @@ export function toOffer(s: DigitalOceanSizeData): Offer<DigitalOceanTypes> {
         provider: DIGITALOCEAN_ID,
         id: s.slug,
         pricePerHour: Number(s.price_hourly),
-        billing: DIGITALOCEAN_BILLING,
+        billing: billingOf(s.slug),
         ...located((s.available ? s.regions ?? [] : []) as DigitalOceanRegionName[], countryOf),
         vcpus: s.vcpus,
         memoryGb: s.memory / 1024,
@@ -95,6 +108,7 @@ export function toOffer(s: DigitalOceanSizeData): Offer<DigitalOceanTypes> {
 export function toServer(d: DigitalOceanDropletData): Server<DigitalOceanTypes> {
     const ip = (list: DigitalOceanNetworkData[] | undefined, type: string) => list?.find((n) => n.type === type)?.ip_address;
     const info = d.gpu_info ?? d.size?.gpu_info;
+    const size = d.size_slug ?? d.size?.slug;
     const publicIp = ip(d.networks?.v4, 'public');
     const mounts = mountsOf(d);
     return {
@@ -103,8 +117,8 @@ export function toServer(d: DigitalOceanDropletData): Server<DigitalOceanTypes> 
         name: d.name,
         status: DROPLET_STATUS[d.status] ?? 'unknown',
         providerStatus: d.status,
-        offerId: d.size_slug ?? d.size?.slug,
-        gpu: info ? gpuOf(info, d.size_slug ?? d.size?.slug) || undefined : undefined,
+        offerId: size,
+        gpu: info ? gpuOf(info, size) || undefined : undefined,
         gpuCount: info?.count,
         region: d.region?.slug as DigitalOceanRegionName | undefined,
         ...(countryOf(d.region?.slug) ? { country: countryOf(d.region?.slug) } : {}),
@@ -115,7 +129,7 @@ export function toServer(d: DigitalOceanDropletData): Server<DigitalOceanTypes> 
         pricePerHour: d.size?.price_hourly,
         // Billed from creation to deletion, stopped or not.
         billingStartedAt: Date.parse(d.created_at) || undefined,
-        billing: DIGITALOCEAN_BILLING,
+        billing: billingOf(size),
         ...(mounts.length ? { mounts } : {}),
         tags: (d.tags ?? []).filter((t) => !MOUNT_TAGS.some((mark) => t.startsWith(mark))),
         createdAt: Date.parse(d.created_at) || undefined,

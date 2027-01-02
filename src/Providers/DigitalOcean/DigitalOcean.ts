@@ -27,7 +27,7 @@ import type {
 } from '../../types';
 import { DigitalOceanApi, sshKeyRef } from './api';
 import {
-    BLOCK_TAG, blockMount, DIGITALOCEAN_BILLING, DIGITALOCEAN_ENUMS, DIGITALOCEAN_ID, mountTag, NFS_TAG, shareMount, toImage, toNfsVolume, toOffer, toServer, toVolume,
+    BLOCK_TAG, blockMount, BUNDLED_BILLING, DIGITALOCEAN_BILLING, DIGITALOCEAN_ENUMS, DIGITALOCEAN_ID, mountTag, NFS_TAG, shareMount, toImage, toNfsVolume, toOffer, toServer, toVolume,
 } from './mappers';
 import type {
     DigitalOceanAction, DigitalOceanCreateNfsParams, DigitalOceanDropletData, DigitalOceanImageData, DigitalOceanNfsShare, DigitalOceanSizeData, DigitalOceanTypes,
@@ -76,8 +76,10 @@ export class DigitalOcean extends BaseProvider<DigitalOceanTypes, DigitalOceanAp
     static readonly ACTION_MS = 10 * 60_000;
     /** What a size without GPUs boots by default: Ubuntu 24.04. */
     static readonly CPU_IMAGE = 'ubuntu-24-04-x64';
-    /** How a droplet is billed, GPU or not: per second, at least 60 s or $0.01, powered off or not. */
+    /** How a droplet is billed: per second, at least 60 s or $0.01, powered off or not. A GPU droplet and a v5 one are billed so for every hour. */
     static readonly BILLING = DIGITALOCEAN_BILLING;
+    /** How one of a bundled CPU plan is: the same, for 672 hours of a calendar month at the most. Each offer and server says which it is (`billing`). */
+    static readonly BUNDLED_BILLING = BUNDLED_BILLING;
     /**
      * How long a key added lately may be unknown to DigitalOcean (its key list, its
      * duplicate check and its droplet create lag the write: ~45 s seen live
