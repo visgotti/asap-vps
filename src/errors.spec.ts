@@ -43,9 +43,10 @@ describe('errors', () => {
         // Ended by a signal: no status, and the signal where the session named it.
         const killed = new RemoteCommandError('root@h', 'train', { code: null, signal: 'SIGKILL', stdout: '', stderr: 'Killed' });
         expect([killed.message, killed.code, killed.signal]).toEqual(['root@h: `train` was ended by SIGKILL: Killed', null, 'SIGKILL']);
+        // Neither a status nor a signal: the session dropped, and nobody heard how it ended, if it did.
         for (const signal of [null, undefined, '']) {
-            const unnamed = new RemoteCommandError('root@h', 'train', { code: null, signal, stdout: '', stderr: '' });
-            expect([unnamed.message, 'signal' in unnamed]).toEqual(['root@h: `train` was ended by a signal', false]);
+            const unheard = new RemoteCommandError('root@h', 'train', { code: null, signal, stdout: 'epoch 1\n', stderr: '' });
+            expect([unheard.message, unheard.code, 'signal' in unheard]).toEqual(['root@h: `train` had not ended when the session did: epoch 1', null, false]);
         }
     });
 

@@ -78,7 +78,7 @@ export class RemoteCommandError extends Error {
     readonly login: string;
     /** The command as it was asked for (its environment and its input are left out: they may hold secrets). */
     readonly command: string;
-    /** Its exit status; null when a signal ended it (`signal`). */
+    /** Its exit status; null when a signal ended it (`signal`), and when the session dropped before it ended (no `signal`): what became of it is unknown then. */
     readonly code: number | null;
     readonly signal?: string;
     readonly stdout: string;
@@ -86,7 +86,7 @@ export class RemoteCommandError extends Error {
 
     constructor(login: string, command: string, result: { code: number | null, signal?: string | null, stdout: string, stderr: string }) {
         const said = (result.stderr.trim() || result.stdout.trim()).split('\n').slice(-3).join('\n');
-        super(`${login}: \`${command}\` ${result.code === null ? `was ended by ${result.signal || 'a signal'}` : `exited ${result.code}`}${said ? `: ${said}` : ''}`);
+        super(`${login}: \`${command}\` ${result.code !== null ? `exited ${result.code}` : result.signal ? `was ended by ${result.signal}` : 'had not ended when the session did'}${said ? `: ${said}` : ''}`);
         this.name = 'RemoteCommandError';
         this.login = login;
         this.command = command;

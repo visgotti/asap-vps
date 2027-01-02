@@ -7,6 +7,16 @@ import { HostKeyError } from '../errors';
 import type { SSHEndpoint, SSHHostKey, SSHRetryOptions } from '../types';
 import { asyncTimeout, HOST_KEY_ALGORITHMS, hostKeyOf, readHostKey } from './utils';
 
+/**
+ * How a session finds out that its machine is gone: switched off, deleted, or
+ * out of reach, since this computer slept or changed networks. Nothing says so
+ * by itself, and a command would be waited for without end. So the machine is
+ * asked every twenty seconds, whatever runs on it, and a session that had no
+ * answer to three questions in a row ends with the next one: what runs on it
+ * fails then, as it does when the connection drops.
+ */
+const KEEPALIVE = { keepaliveInterval: 20_000, keepaliveCountMax: 3 };
+
 /** The host key algorithms a session asks for: those of the key it expects first, so that a machine with several keys shows that one. */
 function algorithmsFor(type: keyof typeof HOST_KEY_ALGORITHMS) {
     return [...new Set([HOST_KEY_ALGORITHMS[type], ...Object.values(HOST_KEY_ALGORITHMS)].flat())];
@@ -30,6 +40,7 @@ export async function openSession(to: SSHEndpoint, privateKey: string, retry: SS
                 port: to.port,
                 username: to.username,
                 privateKey,
+                ...KEEPALIVE,
                 // An sshd that asks for keyboard-interactive first is answered with nothing: the key is the only way in.
                 tryKeyboard: true,
                 onKeyboardInteractive: (_name, _instructions, _lang, _prompts, finish) => finish([]),

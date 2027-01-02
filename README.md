@@ -202,6 +202,8 @@ await machine.close();
 | `hostKey` | The host key the machine showed: `{ type, fingerprint, publicKey }`. |
 | `ssh` | The session itself (node-ssh's `NodeSSH`), for what this has no word for. |
 
+A session finds out by itself that its machine is gone: switched off, deleted, or out of reach since this computer slept or changed networks. After eighty seconds without an answer it ends, and the command on it throws `RemoteCommandError` with `code` null and no `signal`, since nobody heard how it ended.
+
 ### Host keys
 
 A machine says who it is by its host key. A session with none named trusts whoever answers at the address with your commands, files and environment. So keep the key the machine showed the first time, and name it from then on:

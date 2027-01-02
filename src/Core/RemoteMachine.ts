@@ -61,7 +61,7 @@ export type RunOptions = {
 export type RunResult = {
     stdout: string,
     stderr: string,
-    /** Its exit status; null when a signal ended it. */
+    /** Its exit status; null when a signal ended it, or the session dropped before it ended. */
     code: number | null,
 };
 
@@ -191,8 +191,7 @@ export class RemoteMachine {
     async readFile(path: string, o: { sudo?: boolean } = {}): Promise<string> {
         const read = `cat -- ${shellQuote(path)}`;
         // As it is, to its last line break: nothing of the file is trimmed.
-        const r = await this.ssh.execCommand(o.sudo && this.endpoint.username !== 'root' ? rootCommand(read) : read, { noTrim: true });
-        return this.checked(read, r, true).stdout;
+        return this.checked(read, await this.talk(o.sudo && this.endpoint.username !== 'root' ? rootCommand(read) : read), true).stdout;
     }
 
     /**
@@ -270,8 +269,10 @@ export class RemoteMachine {
         return RemoteMachine.connect(this.endpoint, { ...login, hostKey: login.hostKey ?? this.hostKey, username });
     }
 
-    /** Ends the session. */
+    /** Ends the session, and with it what still runs on it: at once, also where the machine is gone and never says that it let go. */
     async close(): Promise<void> {
+        // Ahead of node-ssh's own goodbye: ssh2 waits for the machine's answer to that, and lets nobody end the connection meanwhile.
+        this.ssh.connection?.destroy();
         await this.ssh.dispose();
     }
 
@@ -311,8 +312,20 @@ export class RemoteMachine {
     }
 
     private async exec(command: string, script: string, o: RunOptions): Promise<RunResult> {
-        const r = await this.ssh.execCommand(script, o.stdin !== undefined ? { stdin: o.stdin } : {});
-        return this.checked(command, r, o.check !== false);
+        const r = await this.talk(script, o.stdin);
+        return this.checked(command, { ...r, stdout: r.stdout.trim(), stderr: r.stderr.trim() }, o.check !== false);
+    }
+
+    /**
+     * Sends a script, and returns what it wrote as it is. node-ssh makes text
+     * of each piece that arrives, and a letter whose bytes lie across two of
+     * them is lost that way: so it is asked for the bytes (latin1: a character
+     * each), and they are read as text here, where all of them are there.
+     */
+    private async talk(script: string, stdin?: string) {
+        const r = await this.ssh.execCommand(script, { encoding: 'latin1', noTrim: true, ...(stdin !== undefined ? { stdin } : {}) });
+        const text = (bytes: string) => Buffer.from(bytes, 'latin1').toString('utf8');
+        return { ...r, stdout: text(r.stdout), stderr: text(r.stderr) };
     }
 
     /** What a command returned, or the error of one that did not exit 0. */

@@ -123,6 +123,10 @@ const wanted = (process.env.ASAP_VPS_LOCAL ?? '').split(',').map((s) => s.trim()
         expect([readFileSync(path, 'utf8'), (statSync(path).mode & 0o777).toString(8), await machine.readFile(path)]).toEqual([text, '640', text]);
         await machine.writeFile(path, '');
         expect(await machine.readFile(path)).toBe('');
+        // A text of many packets, whose letters are of several bytes: none is lost where one packet ends and the next begins.
+        const long = `x${'жук '.repeat(60_000)}`;
+        await machine.writeFile(path, long);
+        expect([(await machine.readFile(path)) === long, (await machine.run(`cat '${path.replace(/'/g, `'\\''`)}'`)).stdout === long.trim()]).toEqual([true, true]);
         await expect(machine.readFile(join(dir, 'no such file'))).rejects.toBeInstanceOf(RemoteCommandError);
         await expect(machine.writeFile(join(dir, 'no-such-dir', 'x'), 'text')).rejects.toBeInstanceOf(RemoteCommandError);
     });
