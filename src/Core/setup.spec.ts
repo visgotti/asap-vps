@@ -125,10 +125,9 @@ describe('configureFirewall', () => {
     const WEB = [{ port: 80 }, { port: 443, protocol: 'tcp' as const }, { port: 51820, protocol: 'udp' as const }];
 
     it('with ufw: SSH is let in first, everything else is closed but what the rules open, and it is turned on last', async () => {
-        const b = box({ username: 'ubuntu', tools: { 'apt-get': '', ufw: '[ "$1" != status ] || echo "Status: active"' } });
+        const b = box({ username: 'ubuntu', tools: { ufw: '[ "$1" != status ] || echo "Status: active"' } });
         expect(await configureFirewall(b.machine, [...WEB, { port: 8080, allow: false }])).toBe('Status: active');
         expect(b.calls()).toEqual([
-            'root: apt-get update -y', 'root: apt-get -o DPkg::Lock::Timeout=600 install -y ufw',
             'root: ufw allow 22/tcp', 'root: ufw default deny incoming', 'root: ufw default allow outgoing',
             'root: ufw allow 80/tcp', 'root: ufw allow 443/tcp', 'root: ufw allow 51820/udp', 'root: ufw deny 8080/tcp',
             'root: ufw --force enable', 'root: ufw status',
@@ -138,15 +137,32 @@ describe('configureFirewall', () => {
     it('with firewalld: one that is not running is told of the SSH port before it starts, one that is running is changed as it is', async () => {
         const started = '[ "$1" != --state ] || [ -f "$HOME/on" ]\ncode=$?\n[ "$1" != --list-all ] || echo "public (active)"\nexit $code';
         const rules = ['--add-port=2222/tcp', '--add-port=80/tcp', '--add-port=443/tcp', '--add-port=51820/udp', '--remove-port=9090/tcp'].map((r) => `root: firewall-cmd --permanent ${r}`);
-        const b = box({ release: ROCKY, port: 2222, tools: { dnf: '', systemctl: 'touch "$HOME/on"', 'firewall-cmd': started, 'firewall-offline-cmd': '' } });
+        const b = box({ release: ROCKY, port: 2222, tools: { systemctl: 'touch "$HOME/on"', 'firewall-cmd': started, 'firewall-offline-cmd': '' } });
         expect(await configureFirewall(b.machine, [...WEB, { port: 9090, allow: false }])).toBe('public (active)');
         expect(b.calls()).toEqual([
-            'root: dnf install -y firewalld', 'root: firewall-cmd --state', 'root: firewall-offline-cmd --add-port=2222/tcp', 'root: systemctl enable --now firewalld',
+            'root: firewall-cmd --state', 'root: firewall-offline-cmd --add-port=2222/tcp', 'root: systemctl enable --now firewalld',
             ...rules, 'root: firewall-cmd --reload', 'root: firewall-cmd --list-all',
         ]);
         const before = b.calls().length;
         await configureFirewall(b.machine, [...WEB, { port: 9090, allow: false }]);
-        expect(b.calls().slice(before)).toEqual(['root: dnf install -y firewalld', 'root: firewall-cmd --state', ...rules, 'root: firewall-cmd --reload', 'root: firewall-cmd --list-all']);
+        expect(b.calls().slice(before)).toEqual(['root: firewall-cmd --state', ...rules, 'root: firewall-cmd --reload', 'root: firewall-cmd --list-all']);
+    });
+
+    it('a machine that has no firewall is given one; one that has it is asked for no packages, which may be locked or out of reach', async () => {
+        /** A package manager that puts `program` there: another stand-in, which does what `body` says. */
+        const puts = (program: string, body: string) => `case "$*" in *install*) printf '%s\\n' '${body}' > "$DOES/${program}"; cp "$PATH/sudo" "$PATH/${program}"; chmod 755 "$PATH/${program}" ;; esac`;
+        const debian = box({ tools: { 'apt-get': puts('ufw', '[ "$1" != status ] || echo "Status: active"') } });
+        expect(await configureFirewall(debian.machine, [{ port: 80 }])).toBe('Status: active');
+        expect(debian.calls().slice(0, 3)).toEqual(['root: apt-get update -y', 'root: apt-get -o DPkg::Lock::Timeout=600 install -y ufw', 'root: ufw allow 22/tcp']);
+        const before = debian.calls().length;
+        await configureFirewall(debian.machine, [{ port: 80 }, { port: 443 }]);
+        expect(debian.calls().slice(before)).toEqual(['root: ufw allow 22/tcp', 'root: ufw default deny incoming', 'root: ufw default allow outgoing', 'root: ufw allow 80/tcp', 'root: ufw allow 443/tcp', 'root: ufw --force enable', 'root: ufw status']);
+
+        const rocky = box({ release: ROCKY, tools: { dnf: puts('firewall-cmd', ':') } });
+        await configureFirewall(rocky.machine, []);
+        expect(rocky.calls().slice(0, 2)).toEqual(['root: dnf install -y firewalld', 'root: firewall-cmd --state']);
+        const offline = box({ tools: { 'apt-get': 'echo "E: Could not resolve host" >&2; exit 100' } });
+        await expect(configureFirewall(offline.machine, [{ port: 80 }])).rejects.toMatchObject({ name: 'RemoteCommandError', command: 'sh -s -- ufw', code: 100 });
     });
 
     it('the port the session came in by is the machine\'s own, not the one dialed; a rule that closes it is refused, and nothing is changed', async () => {

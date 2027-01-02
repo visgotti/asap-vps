@@ -114,6 +114,8 @@ console.log(await configureFirewall(machine, [{ port: 80 }, { port: 443 }]));
 await machine.close();
 ```
 
+Each can be called again: `configureFirewall` opens a port more on a machine that runs already, and asks for its package only where the machine has none.
+
 A firewall and an init system are a machine's, so `installDocker` and `configureFirewall` are for VMs: a container (RunPod, Vast) has neither.
 
 ## Rent, log in and set up in one call

@@ -42,6 +42,15 @@ export async function installPackages(machine: RemoteMachine, packages: string[]
 }
 
 /**
+ * Installs the package `name` where the machine does not have its `program`.
+ * One that has it is asked for nothing of its package sources, which may be
+ * locked for minutes or out of reach.
+ */
+async function ensure(machine: RemoteMachine, program: string, name: string): Promise<void> {
+    if ((await machine.sudo(`command -v ${program}`, { check: false })).code !== 0) await installPackages(machine, [name]);
+}
+
+/**
  * Installs Docker, starts it and has it start with the machine; a machine
  * that has it already is left as it is. Returns its version, as it says it.
  */
@@ -102,8 +111,9 @@ export async function installNode(machine: RemoteMachine, version: string = 'lts
  * Turns the machine's firewall on (ufw on a Debian family system, firewalld on
  * a Red Hat one): what `rules` opens gets in, and nothing else does. The port
  * this session came in by always stays open, whatever the rules say: one that
- * closes it is refused before anything is changed. Returns the firewall's own
- * account of itself.
+ * closes it is refused before anything is changed. The firewall is installed
+ * where the machine has none, and only there: a port can be opened at any time.
+ * Returns the firewall's own account of itself.
  */
 export async function configureFirewall(machine: RemoteMachine, rules: FirewallRule[]): Promise<string> {
     for (const { port, protocol = 'tcp' } of rules) {
@@ -118,7 +128,7 @@ export async function configureFirewall(machine: RemoteMachine, rules: FirewallR
     const login = `${ssh}/tcp`;
     const others = rules.map((r) => ({ allow: r.allow !== false, port: `${r.port}/${r.protocol ?? 'tcp'}` })).filter((r) => r.port !== login);
     if (await familyOf(machine, 'a firewall') === 'debian') {
-        await installPackages(machine, ['ufw']);
+        await ensure(machine, 'ufw', 'ufw');
         // The way in first: a firewall that is on already takes each of these as it comes.
         await machine.sudo(`ufw allow ${login}`);
         await machine.sudo('ufw default deny incoming');
@@ -127,7 +137,7 @@ export async function configureFirewall(machine: RemoteMachine, rules: FirewallR
         await machine.sudo('ufw --force enable');
         return (await machine.sudo('ufw status')).stdout;
     }
-    await installPackages(machine, ['firewalld']);
+    await ensure(machine, 'firewall-cmd', 'firewalld');
     // One that is not running yet is told of the SSH port before it starts: it lets in port 22 by itself, and no other.
     if ((await machine.sudo('firewall-cmd --state', { check: false })).code !== 0) {
         await machine.sudo(`firewall-offline-cmd --add-port=${login}`);
