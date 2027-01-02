@@ -39,7 +39,7 @@ describe('openSession', () => {
         const { ssh } = await openSession(TO, 'PEM', { maxRetries: 1, retryTimeout: 0 });
         expect([ssh instanceof NodeSSH, ssh.isConnected(), connect.mock.calls.length]).toEqual([true, true, 1]);
         const [config] = connect.mock.calls[0];
-        expect(config).toEqual({ ...TO, privateKey: 'PEM', tryKeyboard: true, onKeyboardInteractive: expect.any(Function), hostVerifier: expect.any(Function) });
+        expect(config).toEqual({ ...TO, privateKey: 'PEM', keepaliveInterval: 20_000, keepaliveCountMax: 3, tryKeyboard: true, onKeyboardInteractive: expect.any(Function), hostVerifier: expect.any(Function) });
         const answers: string[][] = [];
         config.onKeyboardInteractive!('', '', '', [{ prompt: 'Password: ', echo: false }], (a) => void answers.push(a));
         expect(answers).toEqual([[]]);

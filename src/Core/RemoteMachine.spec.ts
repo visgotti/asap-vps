@@ -7,15 +7,17 @@
 
 import { spawnSync } from 'child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
+import type { Socket } from 'net';
 import { NodeSSH } from 'node-ssh';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { utils } from 'ssh2';
 import { HostKeyError, RemoteCommandError } from '../errors';
 import { testPublicKey } from '../testing/fakes/util';
-import { FAKE_HOST_KEY, fakeSSH } from '../testing/ssh';
+import { Asked, asNodeSSH, FAKE_HOST_KEY, fakeSSH, lineTo, sshServer } from '../testing/ssh';
 import type { Server, SSHEndpoint } from '../types';
 import { RemoteMachine, RemoteOS } from './RemoteMachine';
-import { addUserScript, authorizeKeysScript } from './utils';
+import { addUserScript, authorizeKeysScript, createSSHKeyPair } from './utils';
 
 const DIR = mkdtempSync(join(tmpdir(), 'asap-vps-remote-'));
 const BIN = join(DIR, 'bin');
@@ -26,17 +28,17 @@ writeFileSync(join(BIN, 'sudo'), `#!/bin/sh\necho "sudo $1" >> '${SUDO_LOG}'\n[ 
 chmodSync(join(BIN, 'sudo'), 0o755);
 afterAll(() => rmSync(DIR, { recursive: true, force: true }));
 
-type Sent = { command: string, options?: { stdin?: string, noTrim?: boolean } };
+/** A command, and the input it was sent with. */
+type Sent = { command: string, options: { stdin?: string } };
 
-/** A session whose commands are run by this machine's sh in DIR, as node-ssh returns them (trimmed unless noTrim). */
+/** A session whose commands are run by this machine's sh in DIR, as node-ssh returns them. */
 function localSession() {
     const sent: Sent[] = [];
     const ssh = {
-        execCommand: jest.fn(async (command: string, options?: Sent['options']) => {
-            sent.push({ command, ...(options !== undefined ? { options } : {}) });
-            const r = spawnSync('/bin/sh', ['-c', command], { cwd: DIR, input: options?.stdin ?? '', encoding: 'utf8', env: { PATH: `${BIN}:/bin:/usr/bin`, HOME: DIR } });
-            const text = (s: string) => (options?.noTrim ? s : s.trim());
-            return { stdout: text(r.stdout), stderr: text(r.stderr), code: r.status, signal: r.signal };
+        execCommand: jest.fn(async (command: string, { encoding, noTrim, ...options }: Asked = {}) => {
+            sent.push({ command, options });
+            const r = spawnSync('/bin/sh', ['-c', command], { cwd: DIR, input: options.stdin ?? '', encoding: 'utf8', env: { PATH: `${BIN}:/bin:/usr/bin`, HOME: DIR } });
+            return asNodeSSH({ stdout: r.stdout, stderr: r.stderr, code: r.status, signal: r.signal }, { encoding, noTrim });
         }),
         dispose: jest.fn(),
     };
@@ -47,9 +49,9 @@ function localSession() {
 function scriptedSession(answer: { stdout?: string, stderr?: string, code?: number | null, signal?: string | null } = {}) {
     const sent: Sent[] = [];
     const ssh = {
-        execCommand: jest.fn(async (command: string, options?: Sent['options']) => {
-            sent.push({ command, ...(options !== undefined ? { options } : {}) });
-            return { stdout: '', stderr: '', code: 0, signal: null, ...answer };
+        execCommand: jest.fn(async (command: string, { encoding, noTrim, ...options }: Asked = {}) => {
+            sent.push({ command, options });
+            return asNodeSSH({ stdout: '', stderr: '', code: 0, signal: null, ...answer }, { encoding, noTrim });
         }),
         dispose: jest.fn(),
     };
@@ -66,6 +68,18 @@ const UBUNTU: SSHEndpoint = { host: '198.51.100.9', port: 22, username: 'ubuntu'
 const CONTAINER: SSHEndpoint = { host: '192.0.2.44', port: 41022, username: 'root' };
 const server = (provider: string, ssh?: SSHEndpoint) => ({ id: 's-1', provider, name: 'box', status: 'running', ssh } as unknown as Server);
 const sudoLog = () => { try { return readFileSync(SUDO_LOG, 'utf8'); } catch { return ''; } };
+
+/** A session to a server in this process, over a line that can go quiet, and a command on it that has begun and does not end by itself. */
+async function training() {
+    const server = await sshServer([utils.generateKeyPairSync('ed25519').private], (command) => (command === 'train' ? undefined : []));
+    const line = await lineTo(server.port);
+    const { privateKey } = await createSSHKeyPair();
+    const machine = await RemoteMachine.connect({ host: '127.0.0.1', port: line.port, username: 'deploy' }, { privateKey, retry: { maxRetries: 1, retryTimeout: 0 } });
+    const running = machine.run('train');
+    // Answers come in order: once this one is there, the machine has said that it runs the other.
+    await machine.run('true');
+    return { machine, running, line, end: () => Promise.all([server.close(), line.close()]) };
+}
 
 describe('RemoteMachine', () => {
     beforeEach(() => rmSync(SUDO_LOG, { force: true }));
@@ -202,7 +216,7 @@ describe('RemoteMachine', () => {
             const { m, sent } = running('ID=debian\nVERSION_ID="12"\n');
             expect(await Promise.all([m.os(), m.os()])).toEqual([{ id: 'debian', version: '12', family: 'debian' }, { id: 'debian', version: '12', family: 'debian' }]);
             await m.os();
-            expect(sent).toEqual([{ command: `cat -- '/etc/os-release'`, options: { noTrim: true } }]);
+            expect(sent).toEqual([{ command: `cat -- '/etc/os-release'`, options: {} }]);
             const { ssh, mock } = scriptedSession({ stdout: 'ID=fedora\n' });
             mock.execCommand.mockRejectedValueOnce(new Error('Not connected to server'));
             const dropped = new RemoteMachine(ssh, ROOT);
@@ -280,6 +294,23 @@ describe('RemoteMachine', () => {
             expect(JSON.stringify([e.message, e.command])).not.toMatch(/hunter2|secret input/);
         });
 
+        it('what it wrote arrives whole, a letter whose bytes lie across two packets too: of a command, as the login or as root, and of a file', async () => {
+            const text = 'Straße, жук, 虫 \u00a0';
+            const bytes = Buffer.from(`${text}\n`);
+            // A cut after the first byte of ß, of ж, of 虫, and of the last one, a space whose second byte alone reads as a space too.
+            const cuts = ['ß', 'ж', '虫', '\u00a0'].map((letter) => bytes.indexOf(letter) + 1);
+            const server = await sshServer([utils.generateKeyPairSync('ed25519').private], () => [0, ...cuts].map((from, i) => bytes.subarray(from, cuts[i])));
+            const { privateKey } = await createSSHKeyPair();
+            try {
+                const at = { host: '127.0.0.1', port: server.port };
+                const [root, deploy] = [await RemoteMachine.connect(at, { privateKey }), await RemoteMachine.connect(at, { privateKey, username: 'deploy' })];
+                expect([(await root.run('cat motd')).stdout, (await deploy.sudo('cat motd')).stdout, await root.readFile('motd')]).toEqual(['Straße, жук, 虫', 'Straße, жук, 虫', `${text}\n`]);
+                await Promise.all([root.close(), deploy.close()]);
+            } finally {
+                await server.close();
+            }
+        });
+
         it('with check false it is returned as it ended, not thrown', async () => {
             const { ssh } = localSession();
             expect(await new RemoteMachine(ssh, ROOT).run('echo no; exit 7', { check: false })).toEqual({ stdout: 'no', stderr: '', code: 7 });
@@ -291,6 +322,34 @@ describe('RemoteMachine', () => {
             const e: RemoteCommandError = await m.run('stress').catch((x) => x);
             expect([e.message, e.code, e.signal]).toEqual(['root@203.0.113.7: `stress` was ended by SIGKILL: Killed', null, 'SIGKILL']);
             expect(await m.run('stress', { check: false })).toEqual({ stdout: '', stderr: 'Killed', code: null });
+        });
+
+        it('one on a machine that is gone fails, eighty seconds after the machine was last heard; one that takes long on a machine that answers is waited for', async () => {
+            jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+            const { machine, running, line, end } = await training();
+            try {
+                let failed: RemoteCommandError | undefined;
+                const over = running.catch((e) => void (failed = e));
+                // Ten times it is asked whether it is there, and says so: who listens here hears it after ssh2 has.
+                const { _sock: socket } = machine.ssh.connection as unknown as { _sock: Socket };
+                for (let asked = 0; asked < 10; asked++) {
+                    const answered = new Promise<void>((resolve) => void socket.once('data', () => resolve()));
+                    await jest.advanceTimersByTimeAsync(20_000);
+                    await answered;
+                }
+                expect([failed, machine.ssh.isConnected()]).toEqual([undefined, true]);
+
+                // Three questions without an answer are borne, and the fourth is the end.
+                line.goQuiet();
+                await jest.advanceTimersByTimeAsync(79_000);
+                expect([failed, machine.ssh.isConnected()]).toEqual([undefined, true]);
+                await jest.advanceTimersByTimeAsync(1_000);
+                await over;
+                expect([failed!.message, failed!.code, 'signal' in failed!, machine.ssh.isConnected()]).toEqual(['deploy@127.0.0.1: `train` had not ended when the session did', null, false, false]);
+            } finally {
+                jest.useRealTimers();
+                await end();
+            }
         });
 
         it('an environment variable whose name is not one is refused, and nothing is sent', async () => {
@@ -332,9 +391,9 @@ describe('RemoteMachine', () => {
             for (const tool of ['sh', 'cat', 'echo']) symlinkSync(['/bin', '/usr/bin'].map((d) => join(d, tool)).find((at) => existsSync(at))!, join(bare, tool));
             symlinkSync(join(BIN, 'sudo'), join(bare, 'sudo'));
             const on = (path: string) => {
-                const ssh = { execCommand: async (command: string, options?: { stdin?: string }) => {
-                    const r = spawnSync('/bin/sh', ['-c', command], { cwd: DIR, input: options?.stdin ?? '', encoding: 'utf8', env: { PATH: path, HOME: DIR } });
-                    return { stdout: r.stdout.trim(), stderr: r.stderr.trim(), code: r.status, signal: r.signal };
+                const ssh = { execCommand: async (command: string, options: Asked = {}) => {
+                    const r = spawnSync('/bin/sh', ['-c', command], { cwd: DIR, input: options.stdin ?? '', encoding: 'utf8', env: { PATH: path, HOME: DIR } });
+                    return asNodeSSH({ stdout: r.stdout, stderr: r.stderr, code: r.status, signal: r.signal }, options);
                 } };
                 return new RemoteMachine(ssh as unknown as NodeSSH, UBUNTU);
             };
@@ -364,7 +423,7 @@ describe('RemoteMachine', () => {
             expect(await m.readFile("conf dir's/app.env")).toBe(text);
             expect(sent.slice(1)).toEqual([
                 { command: `cat > 'conf dir'\\''s/app.env'`, options: { stdin: text } },
-                { command: `cat -- 'conf dir'\\''s/app.env'`, options: { noTrim: true } },
+                { command: `cat -- 'conf dir'\\''s/app.env'`, options: {} },
             ]);
             // Replaced, not added to; and an empty file is one.
             await m.writeFile("conf dir's/app.env", '');
@@ -627,5 +686,19 @@ describe('RemoteMachine', () => {
         const { ssh, mock } = scriptedSession();
         await new RemoteMachine(ssh, ROOT).close();
         expect(mock.dispose).toHaveBeenCalledTimes(1);
+    });
+
+    it('close ends what still runs on the session at once, also on a machine that is gone and never says that it let go', async () => {
+        for (const gone of [false, true]) {
+            const { machine, running, line, end } = await training();
+            try {
+                if (gone) line.goQuiet();
+                const failed = running.catch((e) => e);
+                await machine.close();
+                expect([gone, (await failed).message, machine.ssh.isConnected()]).toEqual([gone, 'deploy@127.0.0.1: `train` had not ended when the session did', false]);
+            } finally {
+                await end();
+            }
+        }
     });
 });

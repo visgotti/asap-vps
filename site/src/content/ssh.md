@@ -60,6 +60,8 @@ await machine.close();
 | `hostKey` | The host key the machine showed: `{ type, fingerprint, publicKey }`. |
 | `ssh` | The session itself (node-ssh's), for what this has no word for. |
 
+A session finds out by itself that its machine is gone: switched off, deleted, or out of reach since this computer slept or changed networks. After eighty seconds without an answer it ends, and the command on it throws `RemoteCommandError` with `code` null and no `signal`, since nobody heard how it ended.
+
 `addUser` makes an ordinary user: a home, no password, the keys that log in as it, and with `sudo: true` the right to run anything as root (`sudo: false` takes it back). It is the same call on a Debian, an Alpine or a Red Hat family image, a VM or a container, and done again it changes nothing. To have the user from a server's first start, with no login at all, pass the same script as user data: `userData: "#!/bin/sh\n" + addUserScript("deploy", { publicKeys, sudo: true })`.
 
 ## The machine's host key
