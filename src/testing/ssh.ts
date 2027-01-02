@@ -1,13 +1,16 @@
 // The far end of an SSH session, for tests: a stand-in for the server that
-// node-ssh talks to (fakeSSH), and a machine to set up that changes nothing
-// (standInMachine). What the library does up to that edge is all its own:
-// how it logs in, the commands it makes, how it reads what comes back.
+// node-ssh talks to (fakeSSH), an SSH server in this process for what only a
+// real handshake shows (sshServer), and a machine to set up that changes
+// nothing (standInMachine). What the library does up to that edge is all its
+// own: how it logs in, the commands it makes, how it reads what comes back.
 
 import { spawnSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import type { AddressInfo } from 'net';
 import { NodeSSH } from 'node-ssh';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { Connection, Server, ServerConfig } from 'ssh2';
 import { RemoteMachine } from '../Core/RemoteMachine';
 
 /** A login, as it was dialed. */
@@ -23,17 +26,24 @@ export type FakeSSH = {
     closed: number,
 };
 
+/** The host key a machine of fakeSSH's shows unless the test says: its public key line. */
+export const FAKE_HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPEPwpQvVjIMk2kYphXbAGhiiMOd3ezqSuAodiu1C6Eq';
+
 /**
  * Answers every session the library opens, until jest.restoreAllMocks():
- * `login` may refuse one (by throwing), `answer` says what a command wrote and
- * how it ended (by default nothing, and 0).
+ * `hostKey` says which key the machine dialed shows (FAKE_HOST_KEY by
+ * default), which the library may refuse, as node-ssh then says; `login` may
+ * refuse one (by throwing), `answer` says what a command wrote and how it
+ * ended (by default nothing, and 0).
  */
-export function fakeSSH(o: { login?(to: Dialed): void, answer?(command: string, to: Dialed): Answer | void } = {}): FakeSSH {
+export function fakeSSH(o: { hostKey?(to: Dialed): string, login?(to: Dialed): void, answer?(command: string, to: Dialed): Answer | void } = {}): FakeSSH {
     const seen: FakeSSH = { dialed: [], sent: [], closed: 0 };
     const at = new WeakMap<NodeSSH, Dialed>();
     jest.spyOn(NodeSSH.prototype, 'connect').mockImplementation(async function (this: NodeSSH, c) {
         const to: Dialed = { host: c.host!, port: c.port!, username: c.username!, privateKey: c.privateKey as string };
         seen.dialed.push(to);
+        const shown = Buffer.from((o.hostKey?.(to) ?? FAKE_HOST_KEY).split(' ')[1], 'base64');
+        if ((c.hostVerifier as ((key: Buffer) => boolean) | undefined)?.(shown) === false) throw new Error('Host denied (verification failed)');
         o.login?.(to);
         at.set(this, to);
         return this;
@@ -44,6 +54,44 @@ export function fakeSSH(o: { login?(to: Dialed): void, answer?(command: string, 
     });
     jest.spyOn(NodeSSH.prototype, 'dispose').mockImplementation(() => void seen.closed++);
     return seen;
+}
+
+export type SSHServer = {
+    port: number,
+    /** Every connection made to it, in order: whom it asked to log in as, each time it asked. */
+    connections: string[][],
+    close(): Promise<void>,
+};
+
+/**
+ * An SSH server in this process, on 127.0.0.1, whose own keys are `hostKeys`
+ * (private keys, as ssh-keygen writes them). It lets every login in, and runs
+ * nothing: what is real is the handshake, where a client is shown a host key
+ * and has yet to say who it is.
+ */
+export async function sshServer(hostKeys: ServerConfig['hostKeys']): Promise<SSHServer> {
+    const connections: string[][] = [];
+    const open = new Set<Connection>();
+    const server = new Server({ hostKeys }, (client) => {
+        const logins: string[] = [];
+        connections.push(logins);
+        open.add(client);
+        client.on('authentication', (ctx) => {
+            logins.push(ctx.username);
+            ctx.accept();
+        });
+        // A client that leaves in the middle of a handshake is an error here, and is the point of the test.
+        client.on('error', () => undefined).on('close', () => void open.delete(client));
+    });
+    await new Promise<void>((resolve) => void server.listen(0, '127.0.0.1', resolve));
+    return {
+        port: (server.address() as AddressInfo).port,
+        connections,
+        close: () => new Promise((resolve) => {
+            server.close(() => resolve());
+            for (const client of open) client.end();
+        }),
+    };
 }
 
 export type StandInMachine = {

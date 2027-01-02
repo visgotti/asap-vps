@@ -23,6 +23,20 @@ export type SSHEndpoint = {
     username: string,
 }
 
+/**
+ * A machine's host key: its sshd's own key, by which it says who it is before
+ * anyone says so to it. What a session was shown (`machine.hostKey`), and what
+ * the next one is held to (RemoteLogin.hostKey).
+ */
+export type SSHHostKey = {
+    /** 'ssh-ed25519', 'ecdsa-sha2-nistp256', 'ssh-rsa', ...: a machine commonly has one of each, and shows its Ed25519 key unless another's type is asked for. */
+    type: string,
+    /** OpenSSH's `SHA256:...`, as `ssh-keygen -lf` prints it. */
+    fingerprint: string,
+    /** Its OpenSSH public key line, `<type> <base64>`. */
+    publicKey: string,
+}
+
 // ── setup over SSH (SetupPipeline, ServerProvisioner) ────────────────────
 
 /** One port of configureFirewall's: opened, unless `allow` is false. */

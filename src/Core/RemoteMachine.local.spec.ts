@@ -5,18 +5,19 @@
 // only when asked for:
 //   npm run test:ssh        (ASAP_VPS_LOCAL=sshd jest RemoteMachine.local)
 // It logs in as whoever runs the test, so it proves what needs no root:
-// logins, commands, their input and failures, files, SFTP. What needs root
-// (users, sudo, a container's SSH server) is run for real against stand-in
-// tools in utils/sshd.spec.ts, and on rented machines by the *Ssh.live suites.
+// logins, the host key a session is held to, commands, their input and
+// failures, files, SFTP. What needs root (users, sudo, a container's SSH
+// server) is run for real against stand-in tools in utils/sshd.spec.ts, and on
+// rented machines by the *Ssh.live suites.
 
 import { ChildProcess, execFileSync, spawn } from 'child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { createServer } from 'net';
 import { tmpdir, userInfo } from 'os';
 import { join } from 'path';
-import { RemoteCommandError } from '../errors';
-import type { SSHEndpoint, SSHKeyPair } from '../types';
-import { RemoteMachine } from './RemoteMachine';
+import { HostKeyError, RemoteCommandError } from '../errors';
+import type { SSHEndpoint, SSHHostKey, SSHKeyPair } from '../types';
+import { ConnectedMachine, RemoteMachine } from './RemoteMachine';
 import { createSSHKeyPair } from './utils';
 
 const wanted = (process.env.ASAP_VPS_LOCAL ?? '').split(',').map((s) => s.trim()).includes('sshd');
@@ -27,8 +28,36 @@ const wanted = (process.env.ASAP_VPS_LOCAL ?? '').split(',').map((s) => s.trim()
     let sshd: ChildProcess;
     let endpoint: SSHEndpoint;
     let key: SSHKeyPair;
-    let machine: RemoteMachine;
+    let machine: ConnectedMachine;
     const log: string[] = [];
+    const SOON = { maxRetries: 40, retryTimeout: 250 };
+
+    /** A host key of `type` for the machine, made by ssh-keygen: what ssh-keygen says of it. */
+    const hostKeyOf = (name: string, type: string): SSHHostKey => {
+        if (!existsSync(join(dir, name))) execFileSync('ssh-keygen', ['-q', '-t', type, '-N', '', '-f', join(dir, name)]);
+        const publicKey = readFileSync(join(dir, `${name}.pub`), 'utf8').trim().split(' ').slice(0, 2).join(' ');
+        const [, fingerprint] = execFileSync('ssh-keygen', ['-lf', join(dir, `${name}.pub`)], { encoding: 'utf8' }).split(' ');
+        return { type: publicKey.split(' ')[0], fingerprint, publicKey };
+    };
+
+    /** Starts the machine's sshd, on the same port each time, with these of its host keys: as a boot does, or a container's start. */
+    const boot = (...hostKeys: string[]) => {
+        // Its own host keys, its own list of keys, this machine's loopback alone, and nothing but keys: nobody else's way in. Its log says who asked to log in, too.
+        writeFileSync(join(dir, 'sshd_config'), [
+            `Port ${endpoint.port}`, 'ListenAddress 127.0.0.1', ...hostKeys.map((name) => `HostKey ${join(dir, name)}`), `PidFile ${join(dir, 'sshd.pid')}`, 'LogLevel VERBOSE',
+            `AuthorizedKeysFile ${join(dir, 'authorized_keys')}`, 'PubkeyAuthentication yes', 'PasswordAuthentication no', 'KbdInteractiveAuthentication no',
+            'UsePAM no', 'StrictModes no', 'Subsystem sftp internal-sftp', '',
+        ].join('\n'));
+        sshd = spawn('/usr/sbin/sshd', ['-D', '-e', '-f', join(dir, 'sshd_config')], { stdio: ['ignore', 'ignore', 'pipe'] });
+        sshd.stderr!.on('data', (d) => log.push(String(d)));
+    };
+    /** Ends it, and starts it again with these host keys: nobody new gets in meanwhile. */
+    const reboot = async (...hostKeys: string[]) => {
+        const gone = new Promise((resolve) => sshd.once('exit', resolve));
+        sshd.kill();
+        await gone;
+        boot(...hostKeys);
+    };
 
     beforeAll(async () => {
         dir = mkdtempSync(join(tmpdir(), 'asap-vps-local-sshd-'));
@@ -39,18 +68,11 @@ const wanted = (process.env.ASAP_VPS_LOCAL ?? '').split(',').map((s) => s.trim()
                 probe.close(() => resolve(free));
             });
         });
-        execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', join(dir, 'host_key')]);
         writeFileSync(join(dir, 'authorized_keys'), `${key.publicKey}\n`, { mode: 0o600 });
-        // Its own host key, its own list of keys, this machine's loopback alone, and nothing but keys: nobody else's way in.
-        writeFileSync(join(dir, 'sshd_config'), [
-            `Port ${port}`, 'ListenAddress 127.0.0.1', `HostKey ${join(dir, 'host_key')}`, `PidFile ${join(dir, 'sshd.pid')}`,
-            `AuthorizedKeysFile ${join(dir, 'authorized_keys')}`, 'PubkeyAuthentication yes', 'PasswordAuthentication no', 'KbdInteractiveAuthentication no',
-            'UsePAM no', 'StrictModes no', 'Subsystem sftp internal-sftp', '',
-        ].join('\n'));
-        sshd = spawn('/usr/sbin/sshd', ['-D', '-e', '-f', join(dir, 'sshd_config')], { stdio: ['ignore', 'ignore', 'pipe'] });
-        sshd.stderr!.on('data', (d) => log.push(String(d)));
         endpoint = { host: '127.0.0.1', port, username: userInfo().username };
-        machine = await RemoteMachine.connect(endpoint, { privateKey: key.privateKey, retry: { maxRetries: 40, retryTimeout: 250 } }).catch((e) => {
+        hostKeyOf('host_key', 'ed25519');
+        boot('host_key');
+        machine = await RemoteMachine.connect(endpoint, { privateKey: key.privateKey, retry: SOON }).catch((e) => {
             throw new Error(`no session to the local sshd: ${e.message}\n${log.join('')}`);
         });
     }, 120_000);
@@ -124,5 +146,81 @@ const wanted = (process.env.ASAP_VPS_LOCAL ?? '').split(',').map((s) => s.trim()
         expect((await machine.run('echo still-open')).stdout).toBe('still-open');
         const stranger = await createSSHKeyPair('stranger');
         await expect(RemoteMachine.connect(endpoint, { privateKey: stranger.privateKey, retry: { maxRetries: 1, retryTimeout: 0 } })).rejects.toThrow();
+    });
+
+    it('says which host key the machine showed, as ssh-keygen prints it; kept, and named the next time by any of its forms, it lets the session open', async () => {
+        const shown = hostKeyOf('host_key', 'ed25519');
+        expect([machine.hostKey, shown.type]).toEqual([shown, 'ssh-ed25519']);
+        for (const hostKey of [machine.hostKey, shown.fingerprint, shown.publicKey, `${shown.publicKey} root@web-1`]) {
+            const again = await RemoteMachine.connect(endpoint, { privateKey: key.privateKey, hostKey, retry: { maxRetries: 1, retryTimeout: 0 } });
+            try {
+                expect([(await again.run('echo in')).stdout, again.hostKey]).toEqual(['in', shown]);
+            } finally {
+                await again.close();
+            }
+        }
+    });
+
+    it('a machine that shows another host key than the one named is refused at once, before any login: the error says which was expected and which was seen', async () => {
+        const [shown, other] = [hostKeyOf('host_key', 'ed25519'), hostKeyOf('other_host_key', 'ed25519')];
+        for (const [hostKey, said] of [[other.fingerprint, other.fingerprint], [other.publicKey, `${other.fingerprint} (ssh-ed25519)`]]) {
+            const before = log.join('').length;
+            // Tried once: another try would come in a minute, long after this test's time is up.
+            const refused: HostKeyError = await RemoteMachine.connect(endpoint, { privateKey: key.privateKey, hostKey, retry: { maxRetries: 5, retryTimeout: 60_000 } }).catch((e) => e);
+            expect(refused).toBeInstanceOf(HostKeyError);
+            expect([refused.login, refused.expected, refused.seen]).toEqual([`${machine.login}:${endpoint.port}`, other.fingerprint, shown]);
+            expect(refused.message).toBe(`${machine.login}:${endpoint.port}: its host key is ${shown.fingerprint} (ssh-ed25519), not ${said}, the one expected: another machine answers there, or this one has a new key (no login was tried)`);
+            // sshd's own word for it: someone connected and left, and nobody asked to log in (it writes that down, as the next session shows).
+            const known = await RemoteMachine.connect(endpoint, { privateKey: key.privateKey, hostKey: shown, retry: { maxRetries: 1, retryTimeout: 0 } });
+            await known.close();
+            const since = () => log.join('').slice(before);
+            while (!/^Accepted publickey for/m.test(since())) await new Promise((r) => setTimeout(r, 20));
+            const [stranger, friend] = [...since().matchAll(/^Connection from 127\.0\.0\.1 port (\d+) /gm)].map((m) => since().split('\n').filter((l) => l.includes(`port ${m[1]}`) && /\bfor\b|authenticating/.test(l)));
+            expect([stranger, friend.some((l) => l.startsWith(`Accepted publickey for ${endpoint.username} `))]).toEqual([[], true]);
+        }
+    });
+
+    it('a machine that boots again has the key it had, and is logged in to by it; one that comes back with another (a container whose disk was wiped, someone else at its address) is refused, until its new key is the one named', async () => {
+        const [kept, made] = [hostKeyOf('host_key', 'ed25519'), hostKeyOf('host_key_made_anew', 'ed25519')];
+        const login = (hostKey?: SSHHostKey) => RemoteMachine.connect(endpoint, { privateKey: key.privateKey, hostKey, retry: SOON });
+        try {
+            await reboot('host_key');
+            const again = await login(kept);
+            expect([(await again.run('echo back')).stdout, again.hostKey]).toEqual(['back', kept]);
+            await again.close();
+            await reboot('host_key_made_anew');
+            expect(await login(kept).catch((e) => e)).toMatchObject({ name: 'HostKeyError', expected: kept.fingerprint, seen: made });
+            // A second session to the same machine is held to the key the first one saw, with nothing named.
+            expect(await again.as(endpoint.username, { privateKey: key.privateKey, retry: SOON }).catch((e) => e)).toMatchObject({ name: 'HostKeyError', expected: kept.fingerprint, seen: made });
+            // Named by none, whoever answers is logged in to, and its key read: the one to name from now on.
+            const first = await login();
+            expect(first.hostKey).toEqual(made);
+            await first.close();
+            const next = await login(first.hostKey);
+            expect((await next.run('echo known again')).stdout).toBe('known again');
+            await next.close();
+        } finally {
+            await reboot('host_key');
+        }
+    });
+
+    it('a machine has a host key of each type, and shows the type of the one named by its public key; a fingerprint does not say its type, so it must be of the key shown by itself', async () => {
+        const [ed25519, ecdsa, rsa] = [hostKeyOf('host_key', 'ed25519'), hostKeyOf('host_key_ecdsa', 'ecdsa'), hostKeyOf('host_key_rsa', 'rsa')];
+        expect([ecdsa.type, rsa.type]).toEqual(['ecdsa-sha2-nistp256', 'ssh-rsa']);
+        const login = async (hostKey?: SSHHostKey | string) => {
+            const m = await RemoteMachine.connect(endpoint, { privateKey: key.privateKey, hostKey, retry: SOON });
+            await m.close();
+            return m.hostKey;
+        };
+        try {
+            await reboot('host_key_rsa', 'host_key_ecdsa', 'host_key');
+            expect([await login(), await login(ecdsa), await login(rsa.publicKey), await login(ed25519.fingerprint)]).toEqual([ed25519, ecdsa, rsa, ed25519]);
+            expect(await login(rsa.fingerprint).catch((e) => e)).toMatchObject({ name: 'HostKeyError', expected: rsa.fingerprint, seen: ed25519 });
+            // One that has no key of that type any more shows another: refused, and both are said.
+            await reboot('host_key_rsa');
+            expect(await login(ecdsa).catch((e) => e)).toMatchObject({ name: 'HostKeyError', expected: ecdsa.fingerprint, seen: rsa });
+        } finally {
+            await reboot('host_key');
+        }
     });
 });

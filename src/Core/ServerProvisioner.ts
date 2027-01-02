@@ -1,7 +1,7 @@
 import type { Capable, ComputeTraits, ICompute, ISSHKeys, SSHKeyTraits } from '../capabilities';
 import { ProviderError } from '../errors';
-import type { CreateServerOptions, PlatformTypes, Server, SetupPipelineOptions, SetupStepResult, SSHKey, SSHKeyPair, SSHRetryOptions, WaitOptions } from '../types';
-import { RemoteMachine } from './RemoteMachine';
+import type { CreateServerOptions, PlatformTypes, Server, SetupPipelineOptions, SetupStepResult, SSHHostKey, SSHKey, SSHKeyPair, SSHRetryOptions, WaitOptions } from '../types';
+import { ConnectedMachine, RemoteLogin, RemoteMachine } from './RemoteMachine';
 import { SetupPipeline } from './SetupPipeline';
 import { createSSHKeyPair } from './utils';
 
@@ -21,6 +21,8 @@ export type ProvisionTarget<T extends PlatformTypes = PlatformTypes> = ICompute<
 export class ProvisionError extends Error {
     readonly server: Server;
     readonly sshKeyData: SSHKeyPair;
+    /** The host key the server showed (RemoteLogin.hostKey), where it was logged in to. */
+    readonly hostKey?: SSHHostKey;
     /** What each step came to, as far as the setup got: empty when it never began. */
     readonly setupResults: SetupStepResult[];
     /** The key at the provider, when it is kept for the server (cleanupProviderKey false, as on success). */
@@ -31,7 +33,7 @@ export class ProvisionError extends Error {
     readonly cleanupError?: unknown;
     readonly cause: unknown;
 
-    constructor(cause: unknown, o: Pick<ProvisionError, 'server' | 'sshKeyData' | 'setupResults' | 'kept' | 'cleanupError' | 'providerKey'>) {
+    constructor(cause: unknown, o: Pick<ProvisionError, 'server' | 'sshKeyData' | 'hostKey' | 'setupResults' | 'kept' | 'cleanupError' | 'providerKey'>) {
         const why = (cause as Error)?.message ?? String(cause);
         super(o.kept
             ? `${why} (server ${o.server.id} is kept, as deleteOnFailure is false: the error's sshKeyData logs in to it)`
@@ -42,6 +44,7 @@ export class ProvisionError extends Error {
         this.setupResults = o.setupResults;
         this.kept = o.kept;
         this.cause = cause;
+        if (o.hostKey) this.hostKey = o.hostKey;
         if (o.cleanupError !== undefined) this.cleanupError = o.cleanupError;
         if (o.providerKey) this.providerKey = o.providerKey;
     }
@@ -51,6 +54,8 @@ export class ProvisionError extends Error {
 export type ProvisionResult<T extends PlatformTypes = PlatformTypes> = {
     server: Server<T>,
     sshKeyData: SSHKeyPair,
+    /** The host key the server showed: what to name when it is logged in to again (RemoteLogin.hostKey). */
+    hostKey: SSHHostKey,
     setupResults: SetupStepResult[],
     /** The key at the provider, when it was kept (cleanupProviderKey false). */
     providerKey?: SSHKey<T>,
@@ -60,6 +65,8 @@ export type ProvisionOptions<T extends PlatformTypes = PlatformTypes> = {
     /** What to rent. The provisioner authorizes its own key, so no sshKeys. */
     serverOptions: Omit<CreateServerOptions<T>, 'sshKeys'>,
     sshKeyName?: string,
+    /** The host key the server must show (RemoteLogin.hostKey): for one whose user data, or whose image, gives it a key you know. */
+    hostKey?: RemoteLogin['hostKey'],
     pipelineOptions?: SetupPipelineOptions,
     /**
      * Delete the key it registered at the provider once the setup is done.
@@ -115,21 +122,21 @@ export class ServerProvisioner<T extends PlatformTypes = PlatformTypes> {
         const sshKeyData = await createSSHKeyPair();
         const key = await p.addSSHKey(sshKeyData.publicKey, sshKeyName);
         let server: Server<T> | undefined;
-        let machine: RemoteMachine | undefined;
+        let machine: ConnectedMachine | undefined;
         let setupResults: SetupStepResult[] = [];
         // The key goes, unless a server it logs in to is left for the caller (made, or kept), where cleanupProviderKey says.
         let keepKey = false;
         try {
             server = await p.createServer({ ...options.serverOptions, sshKeys: [key] } as CreateServerOptions<T>);
             server = await p.waitUntilRunning(server, options.wait);
-            machine = await RemoteMachine.connect(server, { privateKey: sshKeyData.privateKey, retry: sshRetry });
+            machine = await RemoteMachine.connect(server, { privateKey: sshKeyData.privateKey, hostKey: options.hostKey, retry: sshRetry });
             const pipeline = new SetupPipeline(options.pipelineOptions);
             await configurePipeline(pipeline, server);
             setupResults = await pipeline.execute(machine);
             const failed = setupResults.find((r) => !r.success);
             if (failed) throw new ProviderError(p.id, `setup step "${failed.step}" failed: ${failed.error?.message}`, { cause: failed.error });
             keepKey = !cleanupProviderKey;
-            return { server, sshKeyData, setupResults, ...(keepKey ? { providerKey: key } : {}) };
+            return { server, sshKeyData, hostKey: machine.hostKey, setupResults, ...(keepKey ? { providerKey: key } : {}) };
         } catch (e) {
             if (!server) throw e;
             let cleanupError: unknown;
@@ -142,7 +149,7 @@ export class ServerProvisioner<T extends PlatformTypes = PlatformTypes> {
                 if (gone) throw e;
             }
             keepKey = !cleanupProviderKey;
-            throw new ProvisionError(e, { server, sshKeyData, setupResults, kept: !deleteOnFailure, cleanupError, ...(keepKey ? { providerKey: key } : {}) });
+            throw new ProvisionError(e, { server, sshKeyData, hostKey: machine?.hostKey, setupResults, kept: !deleteOnFailure, cleanupError, ...(keepKey ? { providerKey: key } : {}) });
         } finally {
             await machine?.close();
             if (!keepKey) await p.deleteSSHKey(key).catch(() => undefined);

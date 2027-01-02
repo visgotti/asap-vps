@@ -3,6 +3,8 @@
 // region" (CapacityError) from "this account cannot create anything right now"
 // (QuotaError) from "the key is wrong" (AuthError), whatever the provider.
 
+import type { SSHHostKey } from './types';
+
 export type ProviderErrorOptions = { status?: number, code?: string, retriable?: boolean, cause?: unknown };
 
 export class ProviderError extends Error {
@@ -92,6 +94,32 @@ export class RemoteCommandError extends Error {
         if (result.signal) this.signal = result.signal;
         this.stdout = result.stdout;
         this.stderr = result.stderr;
+    }
+}
+
+/**
+ * A machine showed another host key than the one it was to show
+ * (RemoteLogin.hostKey): another machine answers at the address, or this one
+ * has a new key (a server installed anew, a container that makes one each time
+ * it starts). It was refused before any login, so nothing was sent to it, and
+ * it was not tried again. `seen` is the key to name from now on, once it is
+ * known to be the machine's own.
+ */
+export class HostKeyError extends Error {
+    /** `<user>@<host>:<port>`: the login that was not tried. */
+    readonly login: string;
+    /** The fingerprint of the key expected (`SHA256:...`). */
+    readonly expected: string;
+    /** The key the machine showed. */
+    readonly seen: SSHHostKey;
+
+    constructor(login: string, expected: Pick<SSHHostKey, 'fingerprint'> & Partial<SSHHostKey>, seen: SSHHostKey) {
+        super(`${login}: its host key is ${seen.fingerprint} (${seen.type}), not ${expected.fingerprint}${expected.type ? ` (${expected.type})` : ''}, the one expected: `
+            + 'another machine answers there, or this one has a new key (no login was tried)');
+        this.name = 'HostKeyError';
+        this.login = login;
+        this.expected = expected.fingerprint;
+        this.seen = seen;
     }
 }
 

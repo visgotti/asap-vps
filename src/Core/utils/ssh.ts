@@ -1,10 +1,11 @@
 // SSH keys in OpenSSH's formats, in-process (no ssh-keygen): how a pair is
-// made, and how every provider reads and fingerprints the keys it holds.
+// made, how every provider reads and fingerprints the keys it holds, and how a
+// machine's own key is read and named.
 
 import { createHash, generateKeyPair, KeyObject } from 'crypto';
 import { promisify } from 'util';
 import { NotFoundError } from '../../errors';
-import type { SSHKey, SSHKeyPair } from '../../types';
+import type { SSHHostKey, SSHKey, SSHKeyPair } from '../../types';
 
 export type ParsedSSHPublicKey = { type: string, blob: string, comment: string };
 
@@ -63,6 +64,48 @@ export function pickSSHKeys<K extends SSHKey>(keys: K[], refs: string[], provide
         if (!k) throw new NotFoundError(provider, `no SSH key "${ref}" on the account (addSSHKey adds one)`);
         return k;
     });
+}
+
+/**
+ * The types of host key a session can be held to, each with the algorithms a
+ * machine proves one with (an RSA key signs with SHA-2 where both sides can:
+ * RFC 8332). In the order a session asks for them, ssh2's own: a machine with
+ * several keys shows the first of these it has.
+ */
+export const HOST_KEY_ALGORITHMS = Object.freeze({
+    'ssh-ed25519': ['ssh-ed25519'],
+    'ecdsa-sha2-nistp256': ['ecdsa-sha2-nistp256'],
+    'ecdsa-sha2-nistp384': ['ecdsa-sha2-nistp384'],
+    'ecdsa-sha2-nistp521': ['ecdsa-sha2-nistp521'],
+    'ssh-rsa': ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa'],
+} as const);
+
+/** The key a machine shows, as it goes over the wire (RFC 4253, 6.6: its type, then the key's own fields). */
+export function hostKeyOf(blob: Buffer): SSHHostKey {
+    const type = blob.toString('latin1', 4, 4 + blob.readUInt32BE(0));
+    const publicKey = `${type} ${blob.toString('base64')}`;
+    return { type, fingerprint: sshKeyFingerprint(publicKey), publicKey };
+}
+
+/**
+ * The host key `ref` names, as a session reported it, by its SHA256
+ * fingerprint, or by its public key line, whatever its comment: its
+ * fingerprint, and its type where the whole key says it. Anything else (an MD5
+ * fingerprint, a host's name, nothing) is refused: read as no key, it would
+ * hold the session to none.
+ */
+export function readHostKey(ref: SSHHostKey | string): { fingerprint: string, type?: keyof typeof HOST_KEY_ALGORITHMS } {
+    const text = String((typeof ref === 'object' ? ref?.publicKey : ref) ?? '').trim();
+    const fingerprint = /^(SHA256:[A-Za-z0-9+/]{43})=?$/.exec(text)?.[1];
+    if (fingerprint) return { fingerprint };
+    try {
+        const line = parseSSHPublicKey(text);
+        const key = hostKeyOf(Buffer.from(line.blob, 'base64'));
+        if (key.type === line.type && key.type in HOST_KEY_ALGORITHMS) return { type: key.type as keyof typeof HOST_KEY_ALGORITHMS, fingerprint: key.fingerprint };
+    } catch {
+        // No key's line, or none that is whole.
+    }
+    throw new Error(`bad host key ${JSON.stringify(typeof ref === 'string' ? ref.slice(0, 60) : ref)}: name it by its SHA256 fingerprint (SHA256:...) or its public key line (ssh-ed25519 AAAA...)`);
 }
 
 /** A public key as an authorized_keys line: `ssh-rsa AAAA... comment` (RSA or Ed25519). */

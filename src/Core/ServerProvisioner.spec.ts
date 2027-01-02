@@ -4,19 +4,21 @@
 
 import { createPublicKey } from 'crypto';
 import { MACHINE_TYPES } from '../constants';
-import { CapacityError, NotSupportedError, ProviderError, RemoteCommandError } from '../errors';
+import { CapacityError, HostKeyError, NotSupportedError, ProviderError, RemoteCommandError } from '../errors';
 import { DigitalOcean } from '../Providers/DigitalOcean/DigitalOcean';
 import { LambdaCloud } from '../Providers/LambdaCloud/LambdaCloud';
 import { RunPod } from '../Providers/RunPod/RunPod';
 import { fakeDigitalOcean } from '../testing/fakes/digitalocean';
 import { fakeLambda } from '../testing/fakes/lambda';
 import { fakeRunPod } from '../testing/fakes/runpod';
+import { testPublicKey } from '../testing/fakes/util';
 import { fakeVast } from '../testing/fakes/vast';
 import { VastAI } from '../Providers/VastAI/VastAI';
 import { FAKE_SCALEWAY_PROJECT, fakeScaleway } from '../testing/fakes/scaleway';
 import { Scaleway } from '../Providers/Scaleway/Scaleway';
-import { Answer, FakeSSH, fakeSSH } from '../testing/ssh';
+import { Answer, FAKE_HOST_KEY, FakeSSH, fakeSSH } from '../testing/ssh';
 import { ProvisionError, ProvisionTarget, ServerProvisioner } from './ServerProvisioner';
+import type { SetupPipeline } from './SetupPipeline';
 import { sshKeyFingerprint, toOpenSSHPublicKey } from './utils';
 
 const noSleep = async () => {};
@@ -79,6 +81,34 @@ describe('ServerProvisioner', () => {
         expect(r.setupResults).toEqual([{ step: 'uptime', success: true }]);
         expect(fake.calls.find((c) => c.method === 'POST' && c.path === '/v2/droplets')?.body).toMatchObject({ size: offer.id, image: DigitalOcean.CPU_IMAGE });
         expect(await p.listSSHKeys()).toEqual([]);
+    });
+
+    it('the host key the server showed comes back with it, to be named at the next login: with one that is kept after a failure too, where it was logged in to', async () => {
+        const { p } = digitalOcean();
+        const [offer] = await p.listOffers({ kind: 'cpu' });
+        // FAKE_HOST_KEY, as ssh-keygen prints it (recorded).
+        const shown = { type: 'ssh-ed25519', fingerprint: 'SHA256:RwFhXYP0Izk5bjP4Tmcsp4o/mryr8SkNFyKzssPmnQI', publicKey: FAKE_HOST_KEY };
+        const r = await new ServerProvisioner(p).provision({ serverOptions: { name: 'web-1', offer }, ...quick }, () => {});
+        expect(r.hostKey).toEqual(shown);
+        const keep = (configure: (pipeline: SetupPipeline) => void) => new ServerProvisioner(p).provision({ serverOptions: { name: 'web-2', offer }, deleteOnFailure: false, ...quick }, configure)
+            .then(() => undefined as never, (e: ProvisionError) => e);
+        expect((await keep((pipeline) => void pipeline.addStep('bad', async () => { throw new Error('no'); }))).hostKey).toEqual(shown);
+        refuse = 'connect ECONNREFUSED';
+        expect('hostKey' in await keep(() => {})).toBe(false);
+    });
+
+    it('a server that does not show the host key it was given is logged in to by nobody and runs no step: it is deleted, and the HostKeyError is thrown as it is', async () => {
+        const { p, fake } = digitalOcean();
+        const before = fake.liveServers();
+        const [offer] = await p.listOffers({ kind: 'cpu' });
+        const named = sshKeyFingerprint(testPublicKey('the one its user data gave it'));
+        const provision = (hostKey: string) => new ServerProvisioner(p).provision({ serverOptions: { name: 'web-1', offer }, hostKey, ...quick, sshRetry: { maxRetries: 3, retryTimeout: 0 } },
+            (pipeline) => void pipeline.addStep('secret', (m) => m.writeFile('/etc/app.env', 'TOKEN=secret')));
+        const e: HostKeyError = await provision(named).then(() => undefined as never, (x) => x);
+        expect([e instanceof HostKeyError, e.expected, e.seen.publicKey]).toEqual([true, named, FAKE_HOST_KEY]);
+        expect([ssh.dialed.length, ssh.sent, fake.liveServers(), await p.listSSHKeys()]).toEqual([1, [], before, []]);
+        // Shown the one it was given, it is set up.
+        expect((await provision(FAKE_HOST_KEY)).setupResults).toEqual([{ step: 'secret', success: true }]);
     });
 
     it('cleanupProviderKey false keeps the key on a provider that would delete it by default, and it comes back', async () => {

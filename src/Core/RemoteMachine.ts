@@ -11,7 +11,7 @@ import { stat } from 'fs/promises';
 import type { NodeSSH } from 'node-ssh';
 import { posix } from 'path';
 import { RemoteCommandError } from '../errors';
-import type { Server, SSHEndpoint, SSHRetryOptions } from '../types';
+import type { Server, SSHEndpoint, SSHHostKey, SSHRetryOptions } from '../types';
 import { openSession } from './session';
 import { addUserScript, authorizeKeysScript, checkLoginName, RemoteUser, shellQuote } from './utils';
 
@@ -20,6 +20,21 @@ export type RemoteLogin = {
     privateKey: string,
     /** Whom to log in as (default: the endpoint's own login, `server.ssh.username`: root, or ubuntu on Lambda). */
     username?: string,
+    /**
+     * The host key the machine must show: as `machine.hostKey` gave it in an
+     * earlier session, or by its SHA256 fingerprint ('SHA256:...', as
+     * `ssh-keygen -lf` prints it) or its public key line ('ssh-ed25519
+     * AAAA...'). A machine that shows another is refused with a HostKeyError,
+     * before any login and without another try. Without one, whoever answers at
+     * the address is trusted with what is sent: read `machine.hostKey`, keep
+     * it, and name it from then on.
+     *
+     * A machine keeps its host key through a restart, and through a stop and a
+     * start where its disk is kept. A container whose disk a stop wipes
+     * (`capabilities.power.disk` 'wiped', RunPod) makes a new one each time it
+     * starts, and a new server has a new one.
+     */
+    hostKey?: SSHHostKey | string,
     /**
      * How often to try, and how long apart: a machine that has just come up
      * may not take logins yet. Default for a server (RemoteMachine.FIRST_LOGIN):
@@ -75,6 +90,9 @@ export type RemoteOS = {
     family: 'debian' | 'rhel' | 'other',
 };
 
+/** A machine as `connect` returns it: one whose host key was seen. */
+export type ConnectedMachine = RemoteMachine & { readonly hostKey: Readonly<SSHHostKey> };
+
 /** Where a machine is: a server of any provider, or its address, with sshd's port (default 22) and the login (default root). */
 export type RemoteTarget = Server<any> | (Pick<SSHEndpoint, 'host'> & Partial<SSHEndpoint>);
 
@@ -90,14 +108,23 @@ export class RemoteMachine {
 
     /** Where the session is, and whom it is logged in as. */
     readonly endpoint: Readonly<SSHEndpoint>;
+    /**
+     * The host key the machine showed when the session was opened, which it has
+     * proven its own: what to keep, and to name as `hostKey` the next time, so
+     * that no other machine passes for this one. Undefined for a session
+     * someone else opened and did not say it of.
+     */
+    readonly hostKey?: Readonly<SSHHostKey>;
     private release?: Promise<RemoteOS>;
 
     /**
      * A session someone else opened, as a RemoteMachine: `ssh` is node-ssh's,
-     * `endpoint` where it is and whom it is logged in as.
+     * `endpoint` where it is and whom it is logged in as, `hostKey` the key the
+     * machine showed, where that is known.
      */
-    constructor(readonly ssh: NodeSSH, endpoint: SSHEndpoint) {
+    constructor(readonly ssh: NodeSSH, endpoint: SSHEndpoint, hostKey?: SSHHostKey) {
         this.endpoint = Object.freeze({ ...endpoint });
+        if (hostKey) this.hostKey = Object.freeze({ ...hostKey });
     }
 
     /**
@@ -105,9 +132,10 @@ export class RemoteMachine {
      * and have been created with a key this is the private half of), or to an
      * endpoint given as it is. As the endpoint's own login unless
      * `login.username` names another (a user made with addUser, or any login
-     * the machine has).
+     * the machine has). `login.hostKey` says which machine it must be: one that
+     * shows another host key is sent nothing (HostKeyError).
      */
-    static async connect(target: RemoteTarget, login: RemoteLogin): Promise<RemoteMachine> {
+    static async connect(target: RemoteTarget, login: RemoteLogin): Promise<ConnectedMachine> {
         const at = 'host' in target ? target : target.ssh;
         if (!at) {
             const server = target as Server<any>;
@@ -116,7 +144,8 @@ export class RemoteMachine {
         const to: SSHEndpoint = { host: at.host, port: at.port ?? 22, username: checkLoginName(login.username ?? at.username ?? 'root') };
         // A server may have come up this moment: its first login is given the time its SSH server takes to (FIRST_LOGIN).
         const retry = login.retry ?? ('host' in target ? { maxRetries: 10, retryTimeout: 5000 } : RemoteMachine.FIRST_LOGIN);
-        return new RemoteMachine(await openSession(to, login.privateKey, retry), to);
+        const { ssh, hostKey } = await openSession(to, login.privateKey, retry, login.hostKey);
+        return new RemoteMachine(ssh, to, hostKey) as ConnectedMachine;
     }
 
     /** Whom the session is logged in as. */
@@ -236,9 +265,9 @@ export class RemoteMachine {
         await (user === this.endpoint.username ? this.run('sh -s', { stdin: script }) : this.sudo('sh -s', { stdin: script }));
     }
 
-    /** A second session to the same machine as another user (one of its keys' private half), this one left open. */
-    as(username: string, login: Omit<RemoteLogin, 'username'>): Promise<RemoteMachine> {
-        return RemoteMachine.connect(this.endpoint, { ...login, username });
+    /** A second session to the same machine as another user (one of its keys' private half), this one left open. The same machine is one that shows the same host key, unless `login` names another. */
+    as(username: string, login: Omit<RemoteLogin, 'username'>): Promise<ConnectedMachine> {
+        return RemoteMachine.connect(this.endpoint, { ...login, hostKey: login.hostKey ?? this.hostKey, username });
     }
 
     /** Ends the session. */

@@ -13,7 +13,7 @@ export type { AskedMount, AskedOffer, EnumTranslations } from './Core/BaseProvid
 
 // A machine behind SSH, whichever provider rented it
 export { RemoteMachine } from './Core/RemoteMachine';
-export type { RemoteFileOptions, RemoteLogin, RemoteOS, RemoteTarget, RunOptions, RunResult } from './Core/RemoteMachine';
+export type { ConnectedMachine, RemoteFileOptions, RemoteLogin, RemoteOS, RemoteTarget, RunOptions, RunResult } from './Core/RemoteMachine';
 
 // Setting one up: what it is commonly given, named steps, and a server rented and set up in one go
 export { configureFirewall, installCertificate, installDocker, installNode, installPackages } from './Core/setup';

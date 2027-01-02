@@ -48,7 +48,7 @@ await machine.close();
 
 | Call | What it does |
 |---|---|
-| `RemoteMachine.connect(server, { privateKey, username?, retry? })` | A session to a running server, or to an `{ host, port?, username? }` given as it is. As the server's own login unless `username` names another. A server's first login is tried for three minutes, since its SSH server may still be coming up. |
+| `RemoteMachine.connect(server, { privateKey, username?, hostKey?, retry? })` | A session to a running server, or to an `{ host, port?, username? }` given as it is. As the server's own login unless `username` names another. `hostKey` says which machine it must be (below). A server's first login is tried for three minutes, since its SSH server may still be coming up. |
 | `run(command, { cwd?, env?, stdin?, check? })` | The command as the login: `{ stdout, stderr, code }`. One that does not exit 0 throws `RemoteCommandError` (who ran what where, its status, all it wrote) unless `check` is false. |
 | `sudo(command, o?)` | The command as root: as it is where the login is root, through passwordless `sudo` where it is not. |
 | `os()` | What it runs: `{ id, version, family }`, from its `/etc/os-release`. |
@@ -57,9 +57,41 @@ await machine.close();
 | `addUser(name, { publicKeys?, sudo?, shell? })` | Makes a user, or brings one that exists to what is asked. |
 | `authorizeKeys(publicKeys, user?)` | Adds keys to the ones that log in as `user` (default: the login itself), each once. |
 | `as(name, { privateKey })` | A second session to the same machine, as another user. |
+| `hostKey` | The host key the machine showed: `{ type, fingerprint, publicKey }`. |
 | `ssh` | The session itself (node-ssh's), for what this has no word for. |
 
 `addUser` makes an ordinary user: a home, no password, the keys that log in as it, and with `sudo: true` the right to run anything as root (`sudo: false` takes it back). It is the same call on a Debian, an Alpine or a Red Hat family image, a VM or a container, and done again it changes nothing. To have the user from a server's first start, with no login at all, pass the same script as user data: `userData: "#!/bin/sh\n" + addUserScript("deploy", { publicKeys, sudo: true })`.
+
+## The machine's host key
+
+A machine says who it is by its host key, before anyone logs in. A session with none named trusts whoever answers at the address: your commands, your files and your environment go there. So keep the key the machine showed the first time, and name it from then on. A machine that shows another is refused with a `HostKeyError`, before any login and without another try:
+
+```ts on="compute" title="The same machine as last time, or nobody"
+import { createProvider, HostKeyError, RemoteMachine } from "asap-vps";
+
+const cloud = createProvider("lambda");
+const login = { privateKey: process.env.PRIVATE_KEY! };
+const server = await cloud.waitUntilRunning("the-id-of-the-server");
+
+const machine = await RemoteMachine.connect(server, login);
+const { hostKey } = machine; // { type: "ssh-ed25519", fingerprint: "SHA256:...", publicKey: "ssh-ed25519 AAAA..." }: keep it beside the server's id
+await machine.close();
+
+try {
+  const same = await RemoteMachine.connect(server, { ...login, hostKey }); // or its fingerprint, or its public key line
+  await same.close();
+} catch (e) {
+  if (!(e instanceof HostKeyError)) throw e;
+  console.error(`expected ${e.expected}, seen ${e.seen.fingerprint}`); // it was sent nothing
+}
+```
+
+- **A server keeps its host key as long as it keeps its disk**: through a restart, and through a stop and a start. Where a stop wipes the disk (`capabilities.power.disk` is `'wiped'`: RunPod, whose restarts wipe it too), the container makes a new one each time it starts: connect with none named then, and keep the new one.
+- **A machine commonly has a host key of each type**, and shows its Ed25519 one. Any of them can be named by its public key, whose type the session then asks for. A fingerprint does not say its type, so it must be that of the key shown: `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints it on the machine.
+- **The first login can be held to a key too**, where you give the machine one you know: cloud-init's [`ssh_keys`](https://docs.cloud-init.io/en/latest/reference/modules.html#ssh) in a VM's `userData`, which the account and the server can read.
+- **An image with host keys in it** gives them to every container made from it, so they say which image a container is of, and not which container it is. A VM's image does not: cloud-init makes new ones on each server.
+
+`as()` holds its session to the host key of the first, and `ServerProvisioner` returns the one it saw, as `hostKey`.
 
 ## Setting a machine up
 
