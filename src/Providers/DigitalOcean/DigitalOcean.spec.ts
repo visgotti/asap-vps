@@ -59,6 +59,19 @@ describe('DigitalOcean', () => {
         expect(offers.find((o) => o.id === 'gpu-mi300x1-192gb')).toMatchObject({ gpu: 'MI300X', vendor: 'amd', regions: ['atl1'] });
     });
 
+    it('a CPU droplet that has run for months costs 672 hours of each at the most, as DigitalOcean bills a bundled plan; a GPU droplet costs every hour', async () => {
+        const { p, fake } = make();
+        // The account's own, made on the 1st of January 2026 at $0.14286 an hour.
+        const [api] = (await p.listServers({ kind: 'cpu' })).filter((s) => s.name === 'api-1');
+        expect([api.offerId, api.pricePerHour, api.billing]).toEqual(['s-8vcpu-16gb', 0.14286, DigitalOcean.BUNDLED_BILLING]);
+        // By the 11th of February: January's 744 hours come to 672, and ten days of February to 240.
+        const cost = await p.getServerCost(api, Date.parse('2026-02-11T00:00:00Z'));
+        expect(cost).toMatchObject({ from: Date.parse('2026-01-01T00:00:00Z'), billedSeconds: 912 * 3600, usd: expect.closeTo(130.28832, 9) });
+        const gpu = await p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', region: 'tor1' });
+        fake.state.droplets.get(gpu.id)!.created_at = '2026-01-01T00:00:00Z';
+        expect(await p.getServerCost(gpu, Date.parse('2026-02-11T00:00:00Z'))).toMatchObject({ billedSeconds: 984 * 3600, usd: expect.closeTo(747.84, 9) });
+    });
+
     it('lists GPU droplets by kind: the account\'s other droplets are not GPU servers', async () => {
         const { p, fake } = make();
         const s = await p.createServer({ name: 'gpu-1', offer: 'gpu-4000adax1-20gb', region: 'tor1' });

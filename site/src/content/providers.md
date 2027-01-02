@@ -11,7 +11,7 @@ The calls, the options and what they mean are the same everywhere. This page is 
 | Its keys | the ones named | every key of the Project | the ones named (at least one) | the ones named | the ones named |
 | Its disk | the size's | sized by `diskGb` | the type's | sized by `diskGb`; wiped by a stop | sized by `diskGb` |
 | Stopped, it bills | in full | its volumes and addresses | (no stop) | its volumes | its disk |
-| Its time is counted | per second, at least 60 s or $0.01 | per minute with a GPU, per hour without | per minute | per second | per second |
+| Its time is counted | per second, at least 60 s or $0.01; 672 hours of a month at most on a bundled CPU plan | per minute with a GPU, per hour without | per minute | per second | per second |
 | Its images | snapshots, by region | snapshots, by zone | none | none | snapshots, in a registry of yours |
 | Its volumes | block, and shared over NFS | block, and shared (in Paris) | shared, growing as they fill | shared | block, on one machine |
 
@@ -20,6 +20,7 @@ Each platform's own create fields go in `providerOptions`, typed by its API, and
 ## DigitalOcean
 
 - **A stopped droplet bills in full**: its CPU and memory stay reserved. Delete it to stop paying; an [image](#/images) keeps its disk.
+- **A bundled CPU plan has a monthly cap**: 672 hours of a calendar month. A GPU droplet and a v5 one (`g5-`, `s5-`) have none. See [what a server costs](#/costs).
 - `{ os, cuda }` is its NVIDIA image, which exists for Ubuntu 24.04 alone. An AMD size boots its ROCm image by default, and refuses `cuda`.
 - Shared volumes (NFS) exist in `nyc2`, `ams3`, `atl1`, `ric1`, `mkc1` and `mem1`. Droplets of the region's default VPC mount one.
 

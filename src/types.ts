@@ -198,14 +198,21 @@ export type ComputeKind = (typeof COMPUTE_KINDS)[number];
 
 /**
  * How a provider bills a server's time, from its docs: the time is counted in
- * steps of `incrementSeconds` (1 per second, 60 per minute, 3600 per hour) and
- * never less than `minimumSeconds`.
+ * steps of `incrementSeconds` (1 per second, 60 per minute, 3600 per hour),
+ * never less than `minimumSeconds`, and no more of any one month than
+ * `monthlyCapSeconds`.
  */
 export type Billing = {
     incrementSeconds: number,
     minimumSeconds: number,
     /** A run never costs less than `minimumUsd` (DigitalOcean: 60 s or $0.01, whichever is higher). */
     minimumUsd?: number,
+    /**
+     * The most that is billed of each calendar month (UTC), where the provider
+     * stops counting there: 2419200, which is 672 hours or 28 days, for a
+     * bundled CPU droplet of DigitalOcean's. Absent: every hour of it bills.
+     */
+    monthlyCapSeconds?: number,
 };
 
 /**
@@ -220,7 +227,7 @@ export type CostEstimate = {
     /** The billed run, epoch ms: from when it began billing to the moment estimated. */
     from: number,
     to: number,
-    /** The elapsed time rounded up to the billing increment, never under its minimum. */
+    /** The elapsed time rounded up to the billing increment, never under its minimum, less what any month has over its cap. */
     billedSeconds: number,
 };
 

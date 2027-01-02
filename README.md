@@ -409,13 +409,15 @@ estimateCost(offer.pricePerHour, 0, 90_000, offer.billing); // a 90 s job, befor
 
 | Provider | Counted | A run bills from | While stopped |
 |---|---|---|---|
-| DigitalOcean | per second, at least 60 s or $0.01 | its creation, until deleted | the run goes on (bills in full) |
+| DigitalOcean | per second, at least 60 s or $0.01; of a bundled CPU plan, at most 672 hours of a calendar month | its creation, until deleted | the run goes on (bills in full) |
 | Scaleway | per minute with a GPU (RENDER-S per hour), per hour without | its last change of state | `null` (only volumes and addresses bill) |
 | RunPod | per second | its last start | `null` (only its volumes bill) |
 | Vast.ai | per second | the rental's start; a stop and start doesn't move it, so the estimate is then an upper bound | `null` (only the disk bills) |
 | Lambda | per minute | its first passed health check | no stop |
 
-Estimates cover the server's rate only. Disks, bandwidth and addresses bill on top, and the invoice is the truth.
+- DigitalOcean caps the month of its bundled CPU plans alone: a GPU droplet and a v5 one (`g5-`, `s5-`) bill every hour. An offer with the cap has it as `billing.monthlyCapSeconds`.
+- The cap is a calendar month's (UTC), and an estimate applies it month by month. So price a job of weeks from the day it starts, not from 0.
+- Estimates cover the server's rate only. Disks, bandwidth and addresses bill on top, and the invoice is the truth.
 
 ## Errors
 

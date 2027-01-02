@@ -5,7 +5,7 @@
 
 import { sshKeyFingerprint } from '../../Core/utils';
 import { testPublicKey } from '../../testing/fakes/util';
-import { BLOCK_TAG, blockMount, countryOf, DIGITALOCEAN_ENUMS, mountTag, NFS_TAG, shareMount, toImage, toNfsVolume, toOffer, toServer, toSSHKey, toVolume, volumeMountPath } from './mappers';
+import { BLOCK_TAG, blockMount, BUNDLED_BILLING, countryOf, DIGITALOCEAN_BILLING, DIGITALOCEAN_ENUMS, mountTag, NFS_TAG, shareMount, toImage, toNfsVolume, toOffer, toServer, toSSHKey, toVolume, volumeMountPath } from './mappers';
 import type { DigitalOceanDropletData, DigitalOceanImageData, DigitalOceanNfsShare, DigitalOceanSizeData, DigitalOceanVolumeData } from './types';
 
 const size = (o: Partial<DigitalOceanSizeData> = {}) => ({ slug: 's-1vcpu-1gb', price_hourly: 0.00893, available: true, regions: ['nyc3'], vcpus: 1, memory: 1024, disk: 25, ...o }) as DigitalOceanSizeData;
@@ -48,6 +48,19 @@ describe('DigitalOcean sizes as offers', () => {
         const unknown = toOffer(size({ slug: 'gpu-acme-z9', gpu_info: { model: 'acme_z9' } } as Partial<DigitalOceanSizeData>));
         expect(unknown).toMatchObject({ gpuCount: 1, vramGb: 0 });
         expect(toOffer(size({ slug: 'gpu-mi300x1-192gb', gpu_info: { count: 1, model: 'amd_mi300x' } } as Partial<DigitalOceanSizeData>)).vendor).toBe('amd');
+    });
+
+    it('a bundled CPU plan is billed for 672 hours of a calendar month at most; a GPU size and a v5 one (g5-, s5-) for all of them, and a droplet of each as its offer', () => {
+        // docs.digitalocean.com/products/droplets/details/pricing, read 2027-01-01.
+        expect(DIGITALOCEAN_BILLING).toEqual({ incrementSeconds: 1, minimumSeconds: 60, minimumUsd: 0.01 });
+        expect(BUNDLED_BILLING).toEqual({ incrementSeconds: 1, minimumSeconds: 60, minimumUsd: 0.01, monthlyCapSeconds: 2_419_200 });
+        const bundled = ['s-1vcpu-1gb', 's-8vcpu-16gb-amd', 'c-2', 'c2-2vcpu-4gb', 'g-2vcpu-8gb', 'gd-2vcpu-8gb-intel', 'm-2vcpu-16gb', 'm3-2vcpu-16gb', 'm6-2vcpu-16gb', 'so-2vcpu-16gb', 'so1_5-2vcpu-16gb-intel'];
+        const metered = ['gpu-4000adax1-20gb', 'gpu-h100x8-640gb', 'gpu-mi300x1-192gb', 'g5-2vcpu-8gb', 's5-1vcpu-2gb'];
+        for (const [slugs, billing] of [[bundled, BUNDLED_BILLING], [metered, DIGITALOCEAN_BILLING]] as const) {
+            for (const slug of slugs) expect([slug, toOffer(size({ slug })).billing, toServer(droplet({ size_slug: slug })).billing]).toEqual([slug, billing, billing]);
+        }
+        // One that does not say its size may have no cap: an estimate is then too high at the most, never too low.
+        expect(toServer(droplet()).billing).toEqual(DIGITALOCEAN_BILLING);
     });
 });
 
