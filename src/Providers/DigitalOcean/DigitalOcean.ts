@@ -48,8 +48,8 @@ export const DIGITALOCEAN_CAPABILITIES = {
     imageImport: { formats: ['raw', 'qcow2', 'vhdx', 'vdi', 'vmdk'], compressions: ['gzip', 'bzip2'], maxGb: 100 },
     // Block Storage: one droplet at a time. Network File Storage (shared): NFS shares many droplets of its VPC mount (nyc2, ams3, atl1, ric1, mkc1, mem1).
     volumes: { block: { size: 'fixed', minGb: 1, maxGb: 16384 }, shared: { size: 'fixed', minGb: 50, maxGb: 32768 } },
-    // A volume is attached to, and detached from, a droplet that runs, by a volume action.
-    volumeAttach: {},
+    // A Block Storage volume is attached to, and detached from, a droplet that runs, by a volume action. A share is attached to none: a droplet of its VPC mounts it over the network.
+    volumeAttach: { block: true, shared: false },
 } as const satisfies CapabilityDescriptor;
 
 type Caps = typeof DIGITALOCEAN_CAPABILITIES;

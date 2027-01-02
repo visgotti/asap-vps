@@ -1111,7 +1111,7 @@ describe('Scaleway configuration', () => {
         volumes: { block: { size: 'fixed', minGb: 1 }, shared: { size: 'fixed', minGb: 25, maxGb: 50000 } },
         imageCopy: {},
         imageImport: { formats: ['qcow2'], compressions: [], maxGb: 1000 },
-        volumeAttach: {},
+        volumeAttach: { block: true, shared: true },
         serverless: { gpu: false, cpu: true, registryAuth: false },
     });
     expect(Scaleway.capabilities).toBe(p.capabilities);

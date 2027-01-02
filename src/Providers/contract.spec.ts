@@ -14,7 +14,7 @@ import { COUNTRY_TYPES, CUDA_TYPES, MACHINE_TYPES, REGION_COUNTRIES, REGION_TYPE
 import { AuthError, CapacityError, NotSupportedError, ProviderError } from '../errors';
 import { commandLine, dockerStart, handedOver, testPublicKey } from '../testing/fakes/util';
 import { fakeSSH } from '../testing/ssh';
-import { CONTRACT_SUBJECTS } from '../testing/subjects';
+import { CONTRACT_SUBJECTS, ContractSubject } from '../testing/subjects';
 import type { VolumeKindTraits } from '../capabilities';
 import type { ComputeKind, ContainerSpec, CreateServerOptions, GpuVendor, Offer, OfferQuery, Server } from '../types';
 import type { Provider } from './registry';
@@ -46,6 +46,14 @@ const NO_ENTRYPOINTS = [
     { entrypoint: [], refusal: 'container.entrypoint [] is no entrypoint at all, which leaves container.command to run: pass one' },
     { entrypoint: ['', 'serve'], refusal: 'container.entrypoint: the first word of what runs is the program, and it is empty (no entrypoint at all is [])' },
 ];
+
+/** Where the servers that mount a volume of `kind` go: the subject's place for it, else the cheapest GPU offer, in its first region. */
+async function volumePlace(subject: ContractSubject, p: Provider, kind: 'block' | 'shared'): Promise<{ offer: Offer, region: string }> {
+    const placed = await subject.volumePlace?.(p, kind);
+    if (placed) return placed;
+    const [offer] = await p.listOffers(GPU);
+    return { offer, region: offer.regions[0] };
+}
 
 /** `rent`, and the server once it runs. */
 async function run(p: Provider, offer: Offer | string, o?: Partial<CreateServerOptions>): Promise<Server> {
@@ -741,13 +749,7 @@ describe('volumes where the platform has them, each kind it makes', () => {
                 });
                 continue;
             }
-            /** Where its servers go: the subject's place for the kind, else the cheapest GPU offer, in its first region. */
-            const place = async (provider: Provider) => {
-                const placed = await subject.volumePlace?.(provider, kind);
-                if (placed) return placed;
-                const [offer] = await provider.listOffers(GPU);
-                return { offer, region: offer.regions[0] };
-            };
+            const place = (provider: Provider) => volumePlace(subject, provider, kind);
             // The same options everywhere: a size, which a filesystem that grows as it fills needs none of, and the kind.
             const options = { sizeGb: Math.max(60, traits.minGb ?? 0), shared };
 
@@ -977,6 +979,35 @@ describe('attaching a volume to a server that runs, where the platform can', () 
     }
 
     for (const subject of withAttach) {
+        it(`${subject.name}: a volume of each kind it makes is attached and detached where capabilities.volumeAttach says so, and refused by both calls where it does not, with nothing changed`, async () => {
+            const { provider: made, fake } = subject.make();
+            const provider = requireCapability(requireCapability(made, 'volumes'), 'volumeAttach');
+            const { volumes, volumeAttach } = provider.capabilities;
+            const kinds = (['block', 'shared'] as const).filter((kind) => volumes[kind]);
+            // One it does not make it does not attach, and one that attached none would not have the capability.
+            expect(Object.entries(volumeAttach).filter(([kind, can]) => can && !kinds.includes(kind as 'block' | 'shared'))).toEqual([]);
+            expect(kinds.some((kind) => volumeAttach[kind])).toBe(true);
+            for (const kind of kinds) {
+                const { offer, region } = await volumePlace(subject, provider, kind);
+                const vol = await provider.createVolume({ name: `contract-${kind}`, region, sizeGb: Math.max(60, volumes[kind]!.minGb ?? 0), shared: kind === 'shared' });
+                const s = await run(provider, offer, { region });
+                const mounts = async () => (await provider.getServer(s))?.mounts;
+                if (volumeAttach[kind]) {
+                    await provider.attachVolume(vol, s, fast);
+                    expect([kind, await mounts()]).toEqual([kind, [{ volumeId: vol.id }]]);
+                    await provider.detachVolume(vol, s, fast);
+                } else {
+                    const asked = fake.calls.length;
+                    await expect(provider.attachVolume(vol, s, fast)).rejects.toBeInstanceOf(NotSupportedError);
+                    await expect(provider.detachVolume(vol, s, fast)).rejects.toBeInstanceOf(NotSupportedError);
+                    expect(fake.calls.slice(asked).filter((c) => c.method !== 'GET')).toEqual([]);
+                }
+                expect([kind, await mounts(), (await provider.getVolume(vol))?.status]).toEqual([kind, undefined, 'available']);
+                await provider.deleteServer(s, fast);
+                await provider.deleteVolume(vol, fast);
+            }
+        });
+
         it(`${subject.name}: attach and detach while it runs, both idempotent; an attached volume is the server's to mount, and outlives it`, async () => {
             const { provider: made, fake } = subject.make();
             const provider = requireCapability(requireCapability(made, 'volumes'), 'volumeAttach');

@@ -23,7 +23,7 @@ import type { LAMBDA_REGIONS } from './LambdaCloud/places';
 import type { RUNPOD_DATA_CENTERS } from './RunPod/places';
 import type { VastAI } from './VastAI/VastAI';
 import { supports } from '../capabilities';
-import type { TypesOf } from '../capabilities';
+import type { CapabilityDescriptor, TypesOf } from '../capabilities';
 import { COMPUTE_KINDS, COUNTRY_TYPES, CUDA_TYPES, MACHINE_TYPES, REGION_COUNTRIES, REGION_TYPES } from '../constants';
 import { ServerProvisioner } from '../Core/ServerProvisioner';
 import type { GpuName } from '../Core/utils';
@@ -171,6 +171,18 @@ describe('types: each provider offers what its platform honors', () => {
         isTrue<Create<DigitalOcean> extends never ? true : false>();
         isTrue<Create<LambdaCloud> extends never ? true : false>();
         isTrue<Create<VastAI> extends never ? true : false>();
+    });
+
+    it('volumeAttach: a provider says of each kind of volume whether it can be attached, and code typed for any provider asks of the one it has', () => {
+        isTrue<Equal<DigitalOcean['capabilities']['volumeAttach'], { readonly block: true, readonly shared: false }>>();
+        isTrue<Equal<Scaleway['capabilities']['volumeAttach'], { readonly block: true, readonly shared: true }>>();
+        accepts<CapabilityDescriptor>({ volumeAttach: { block: true, shared: false } });
+        // @ts-expect-error that it attaches volumes does not say which
+        accepts<CapabilityDescriptor>({ volumeAttach: {} });
+        // @ts-expect-error nor does one kind say anything of the other
+        accepts<CapabilityDescriptor>({ volumeAttach: { block: true } });
+        const attachable = (p: Provider, v: Volume) => supports(p, 'volumeAttach') && p.capabilities.volumeAttach[v.shared ? 'shared' : 'block'];
+        isTrue<Equal<ReturnType<typeof attachable>, boolean>>();
     });
 
     it('a call that names a record takes the record or its id, and no other platform\'s', () => {

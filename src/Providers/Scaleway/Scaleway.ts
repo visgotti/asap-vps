@@ -60,8 +60,8 @@ export const SCALEWAY_CAPABILITIES = {
     imageImport: { formats: ['qcow2'], compressions: [], maxGb: 1000 },
     // Block Storage: one server at a time. File Storage (shared): filesystems many Instances of its region (Paris) attach at once (types with max_file_systems).
     volumes: { block: { size: 'fixed', minGb: 1 }, shared: { size: 'fixed', minGb: 25, maxGb: 50000 } },
-    // A volume is attached to, and detached from, a server that runs.
-    volumeAttach: {},
+    // A volume of either kind is attached to, and detached from, a server that runs (a filesystem, one whose type takes it).
+    volumeAttach: { block: true, shared: true },
     // Serverless Containers: CPU only; a public image (any registry) or the Project's own registry's, no other login.
     serverless: { gpu: false, cpu: true, registryAuth: false },
 } as const satisfies CapabilityDescriptor;
