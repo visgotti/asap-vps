@@ -1,7 +1,7 @@
 // What asap-vps throws: each error named for its class, so a caller (or a log)
 // can tell them apart, and which of them are worth trying again.
 
-import { AuthError, CapacityError, isRetriable, NotFoundError, NotSupportedError, ProviderError, QuotaError, quotedMessage, RemoteCommandError, TransportError } from './errors';
+import { AuthError, CapacityError, HostKeyError, isRetriable, NotFoundError, NotSupportedError, ProviderError, QuotaError, quotedMessage, RemoteCommandError, TransportError } from './errors';
 
 describe('errors', () => {
     it('quotedMessage quotes an error of the same provider without its prefix, which the quoting error says once already; any other as it is', () => {
@@ -47,6 +47,14 @@ describe('errors', () => {
             const unnamed = new RemoteCommandError('root@h', 'train', { code: null, signal, stdout: '', stderr: '' });
             expect([unnamed.message, 'signal' in unnamed]).toEqual(['root@h: `train` was ended by a signal', false]);
         }
+    });
+
+    it('a HostKeyError says which key the machine showed and which it was to show, with its type where that is known; it is no retriable failure', () => {
+        const seen = { type: 'ssh-rsa', fingerprint: 'SHA256:seen', publicKey: 'ssh-rsa AAAA' };
+        const e = new HostKeyError('root@203.0.113.7:22', { fingerprint: 'SHA256:expected' }, seen);
+        expect([e.name, e instanceof Error, e.login, e.expected, e.seen, isRetriable(e)]).toEqual(['HostKeyError', true, 'root@203.0.113.7:22', 'SHA256:expected', seen, false]);
+        expect(e.message).toBe('root@203.0.113.7:22: its host key is SHA256:seen (ssh-rsa), not SHA256:expected, the one expected: another machine answers there, or this one has a new key (no login was tried)');
+        expect(new HostKeyError('root@h:22', { fingerprint: 'SHA256:expected', type: 'ssh-ed25519' }, seen).message).toMatch(/^root@h:22: its host key is SHA256:seen \(ssh-rsa\), not SHA256:expected \(ssh-ed25519\), the one expected: /);
     });
 
     it('isRetriable: only a ProviderError or TransportError that says so, nothing else whatever it carries', () => {

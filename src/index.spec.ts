@@ -12,9 +12,9 @@ describe('the package entry', () => {
         expect(names.filter((n) => (api as Record<string, unknown>)[n] === undefined)).toEqual([]);
     });
 
-    it('exports the SSH layer: a key pair, the machine, its error, what sets one up, and the scripts it sends', () => {
-        expect([typeof api.createSSHKeyPair, typeof api.RemoteMachine.connect, typeof api.RemoteCommandError, typeof api.ServerProvisioner, typeof api.SetupPipeline])
-            .toEqual(['function', 'function', 'function', 'function', 'function']);
+    it('exports the SSH layer: a key pair, the machine, its errors, what sets one up, and the scripts it sends', () => {
+        expect([typeof api.createSSHKeyPair, typeof api.RemoteMachine.connect, typeof api.RemoteCommandError, typeof api.HostKeyError, typeof api.ServerProvisioner, typeof api.SetupPipeline])
+            .toEqual(['function', 'function', 'function', 'function', 'function', 'function']);
         expect([typeof api.installPackages, typeof api.installDocker, typeof api.installNode, typeof api.configureFirewall, typeof api.installCertificate])
             .toEqual(['function', 'function', 'function', 'function', 'function']);
         const key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB2h04uLAaWyLHTRRBP775DMblS1LK+wSdC6ytS+iWjk a@laptop';

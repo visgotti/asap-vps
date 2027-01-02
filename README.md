@@ -36,7 +36,7 @@ await cloud.deleteServer(server); // returns once it is gone; the volume stays
 npm install asap-vps    # Node 22 or newer
 ```
 
-[Providers](#providers) · [What each can do](#what-each-provider-can-do) · [Creating a server](#creating-a-server) · [SSH](#logging-in-and-working-on-a-server) · [Setup](#setting-a-server-up) · [Containers](#containers) · [Images](#images) · [Volumes](#volumes) · [Serverless](#serverless-endpoints) · [Cost](#cost) · [Errors](#errors) · [Types](#types) · [Platform notes](#platform-notes) · [Development](#development) · [Tests](#tests)
+[Providers](#providers) · [What each can do](#what-each-provider-can-do) · [Creating a server](#creating-a-server) · [SSH](#logging-in-and-working-on-a-server) · [Host keys](#host-keys) · [Setup](#setting-a-server-up) · [Containers](#containers) · [Images](#images) · [Volumes](#volumes) · [Serverless](#serverless-endpoints) · [Cost](#cost) · [Errors](#errors) · [Types](#types) · [Platform notes](#platform-notes) · [Development](#development) · [Tests](#tests)
 
 ## Providers
 
@@ -190,7 +190,7 @@ await machine.close();
 
 | Method | What it does |
 |---|---|
-| `RemoteMachine.connect(server, { privateKey, username?, retry? })` | A session to a running server, or to an `{ host, port?, username? }` given as it is, as the server's own login unless `username` names another. A server's first login is tried for three minutes, since its SSH server may still be coming up. |
+| `RemoteMachine.connect(server, { privateKey, username?, hostKey?, retry? })` | A session to a running server, or to an `{ host, port?, username? }` given as it is, as the server's own login unless `username` names another. `hostKey` says [which machine it must be](#host-keys). A server's first login is tried for three minutes, since its SSH server may still be coming up. |
 | `run(command, { cwd?, env?, stdin?, check? })` | The command as the login: `{ stdout, stderr, code }`. An exit other than 0 throws `RemoteCommandError` unless `check` is false. A `cwd` that is not there ends the whole command. |
 | `sudo(command, o?)` | The command as root: as it is where the login is root, through passwordless `sudo` where it is not. |
 | `os()` | What it runs: `{ id, version, family }`. |
@@ -199,9 +199,42 @@ await machine.close();
 | `addUser(name, { publicKeys?, sudo?, shell? })` | Makes a user, or brings an existing one to what is asked: a home, no password, the keys that log in as it, and with `sudo: true` passwordless root (`sudo: false` takes it back). Done again, it changes nothing. |
 | `authorizeKeys(publicKeys, user?)` | Adds keys to the ones that log in as `user` (default: the login itself), each once. |
 | `as(name, { privateKey })` | A second session to the same machine as another user. |
+| `hostKey` | The host key the machine showed: `{ type, fingerprint, publicKey }`. |
 | `ssh` | The session itself (node-ssh's `NodeSSH`), for what this has no word for. |
 
-How the keys get in is the platform's business, and the library's where it has none:
+### Host keys
+
+A machine says who it is by its host key. A session with none named trusts whoever answers at the address with your commands, files and environment. So keep the key the machine showed the first time, and name it from then on:
+
+```ts on="compute"
+import { createProvider, HostKeyError, RemoteMachine } from "asap-vps";
+
+const cloud = createProvider("digitalocean");
+const login = { privateKey: process.env.PRIVATE_KEY! };
+const server = await cloud.waitUntilRunning("the-id-of-the-server");
+
+const machine = await RemoteMachine.connect(server, login);
+const { hostKey } = machine; // { type: "ssh-ed25519", fingerprint: "SHA256:...", publicKey: "ssh-ed25519 AAAA..." }: keep it beside the server's id
+await machine.close();
+
+try {
+  const same = await RemoteMachine.connect(server, { ...login, hostKey }); // or its fingerprint, or its public key line
+  await same.close();
+} catch (e) {
+  if (!(e instanceof HostKeyError)) throw e;
+  console.error(`expected ${e.expected}, seen ${e.seen.fingerprint}`); // refused before any login, and not tried again
+}
+```
+
+- **When it changes.** A server keeps its host key as long as it keeps its disk: through a restart, and through a stop and a start. Where a stop wipes the disk (`capabilities.power.disk` is `'wiped'`: RunPod, whose restarts wipe it too), the container makes a new one each time it starts, so connect with none named then, and keep the new one.
+- **Which one it is.** A machine commonly has a host key of each type, and shows its Ed25519 one. Any of them can be named by its public key, whose type the session then asks for. A fingerprint does not say its type, so it must be that of the key shown: `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints it on the machine.
+- **The first login** can be held to a key too, where you give the machine one you know: cloud-init's [`ssh_keys`](https://docs.cloud-init.io/en/latest/reference/modules.html#ssh) in a VM's `userData`.
+- **An image with host keys in it** gives them to every container made from it, so they say which image a container is of, and not which container it is. A VM's image does not: cloud-init makes new ones on each server.
+- `as()` holds its session to the host key of the first. `ServerProvisioner` takes a `hostKey` too, and returns the one it saw.
+
+### How the login keys get in
+
+That is the platform's business, and the library's where it has none:
 
 | Provider | Login | Where | How |
 |---|---|---|---|
@@ -244,6 +277,7 @@ console.log(server.ssh, sshKeyData.publicKey, setupResults);
 ```
 
 - A step is a name and a function of the machine. It fails by throwing; what it returns is its result's `output`.
+- The result's `hostKey` is the key the server showed: name it when you log in to it again ([Host keys](#host-keys)).
 - `deleteOnFailure: false` keeps a server whose setup failed. It comes back in the `ProvisionError`, with the key that logs in to it, and so does one that could not be verified deleted.
 - The key it registers is deleted from the account at the end, but on Scaleway, where that would lock the server out at its next boot: it is kept and returned as `providerKey`, for you to delete once the server is gone.
 
@@ -606,7 +640,7 @@ npm run docs:check     # type-check every block of every page and of this README
 |---|---|
 | `npm test` | Every spec, against fakes of the providers' APIs: no account, no key, nothing rented. |
 | `npm run test:coverage` | The same with coverage of the library. Fails below 90% of statements, branches, functions or lines, or below 100% on any Scaleway file. |
-| `npm run test:ssh` | Holds `RemoteMachine` to a real session: logins, commands, files, SFTP. It starts this machine's own `sshd` on 127.0.0.1 with a host key, a key list and a port of its own, then stops it. Costs nothing. |
+| `npm run test:ssh` | Holds `RemoteMachine` to a real session: logins, host keys, commands, files, SFTP. It starts this machine's own `sshd` on 127.0.0.1 with a host key, a key list and a port of its own, then stops it. Costs nothing. |
 | `npm run api:spec` | Holds each provider's endpoint table to the live OpenAPI specs and reference pages ([scripts/api-spec-check.ts](scripts/api-spec-check.ts)). |
 | `npm run scaleway:spec` | Holds the Scaleway provider to Scaleway's OpenAPI specs: endpoints, enums, fields and reference pages (`-- --live` also reads the public catalog). |
 | `npm run places:check` | Holds each provider's `places.ts`, and `COUNTRY_TYPES`, to their sources now ([scripts/places-check.ts](scripts/places-check.ts)): DigitalOcean's, RunPod's and Lambda's own listings, Scaleway's own list (its Go SDK's), a new sample of Vast's offers, and ISO's list. Read-only, and it rents nothing. A place added, gone or changed fails; what the data leaves out is listed. A provider without its key is skipped (`-- runpod lambda` checks those only). |

@@ -10,9 +10,9 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { NodeSSH } from 'node-ssh';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { RemoteCommandError } from '../errors';
+import { HostKeyError, RemoteCommandError } from '../errors';
 import { testPublicKey } from '../testing/fakes/util';
-import { fakeSSH } from '../testing/ssh';
+import { FAKE_HOST_KEY, fakeSSH } from '../testing/ssh';
 import type { Server, SSHEndpoint } from '../types';
 import { RemoteMachine, RemoteOS } from './RemoteMachine';
 import { addUserScript, authorizeKeysScript } from './utils';
@@ -143,12 +143,31 @@ describe('RemoteMachine', () => {
             expect(dialed).toEqual([]);
         });
 
-        it('wraps a session someone else opened, and keeps its own copy of where it is', () => {
+        it('says which host key the machine showed, and is held to the one it is given: a machine that shows another is refused before any login, and at once', async () => {
+            const logins: string[] = [];
+            const { dialed } = fakeSSH({ login: (to) => void logins.push(to.username) });
+            const m = await RemoteMachine.connect(server('vast', CONTAINER), PRIVATE);
+            // FAKE_HOST_KEY, as ssh-keygen prints it (recorded).
+            expect(m.hostKey).toEqual({ type: 'ssh-ed25519', fingerprint: 'SHA256:RwFhXYP0Izk5bjP4Tmcsp4o/mryr8SkNFyKzssPmnQI', publicKey: FAKE_HOST_KEY });
+            expect([Object.isFrozen(m.hostKey), (await RemoteMachine.connect(CONTAINER, { ...PRIVATE, hostKey: m.hostKey })).hostKey]).toEqual([true, m.hostKey]);
+            const other = testPublicKey('other');
+            dialed.length = logins.length = 0;
+            // A server's first login is given three minutes of tries: this is no machine that is not up yet.
+            const e: HostKeyError = await RemoteMachine.connect(server('vast', CONTAINER), { ...PRIVATE, hostKey: other }).then(() => undefined as never, (x) => x);
+            expect([e.name, e.login, e.seen, dialed.length, logins]).toEqual(['HostKeyError', 'root@192.0.2.44:41022', m.hostKey, 1, []]);
+            await expect(RemoteMachine.connect(CONTAINER, { ...PRIVATE, hostKey: 'web-1' })).rejects.toThrow(/^bad host key "web-1": /);
+            expect(dialed).toHaveLength(1);
+        });
+
+        it('wraps a session someone else opened, and keeps its own copy of where it is, and of its host key where that is known', () => {
             const { ssh } = scriptedSession();
             const endpoint = { ...UBUNTU };
             const m = new RemoteMachine(ssh, endpoint);
             endpoint.username = 'changed';
-            expect([m.ssh, m.endpoint, Object.isFrozen(m.endpoint)]).toEqual([ssh, UBUNTU, true]);
+            expect([m.ssh, m.endpoint, Object.isFrozen(m.endpoint), m.hostKey]).toEqual([ssh, UBUNTU, true, undefined]);
+            const hostKey = { type: 'ssh-ed25519', fingerprint: 'SHA256:RwFhXYP0Izk5bjP4Tmcsp4o/mryr8SkNFyKzssPmnQI', publicKey: FAKE_HOST_KEY };
+            const known = new RemoteMachine(ssh, UBUNTU, hostKey);
+            expect([known.hostKey, known.hostKey !== hostKey]).toEqual([hostKey, true]);
         });
     });
 
@@ -587,6 +606,20 @@ describe('RemoteMachine', () => {
             // The new user's root goes through its sudo; the first session is sent nothing, and stays open.
             await deploy.sudo('id -u');
             expect([far.sent, first.sent, first.mock.dispose.mock.calls.length]).toEqual([[asRootOf('id -u')], [], 0]);
+        });
+
+        it('as() holds the second session to the host key the first one was shown, unless it is given another; a first session that knows none takes what it is shown', async () => {
+            let shown = FAKE_HOST_KEY;
+            fakeSSH({ hostKey: () => shown });
+            const root = await RemoteMachine.connect(CONTAINER, { privateKey: 'PRIVATE' });
+            expect((await root.as('deploy', { privateKey: 'PRIVATE' })).hostKey).toEqual(root.hostKey);
+            // The address answers with another key from now on: not the machine the first session is on, and nobody said that it has a new one.
+            shown = testPublicKey('made anew').split(' ').slice(0, 2).join(' ');
+            for (const hostKey of [undefined, root.hostKey]) {
+                await expect(root.as('deploy', { privateKey: 'PRIVATE', hostKey })).rejects.toMatchObject({ name: 'HostKeyError', expected: root.hostKey.fingerprint, seen: { publicKey: shown } });
+            }
+            expect((await root.as('deploy', { privateKey: 'PRIVATE', hostKey: shown })).hostKey.publicKey).toBe(shown);
+            expect((await new RemoteMachine(scriptedSession().ssh, CONTAINER).as('deploy', { privateKey: 'PRIVATE' })).hostKey.publicKey).toBe(shown);
         });
     });
 

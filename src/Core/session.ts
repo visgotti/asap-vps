@@ -1,13 +1,28 @@
 // How the library opens an SSH session: node-ssh's, dialed until the machine
-// takes the login. RemoteMachine.connect is the one way in from outside.
+// takes the login, and held to the host key it is to show where that is known.
+// RemoteMachine.connect is the one way in from outside.
 
 import { NodeSSH } from 'node-ssh';
-import type { SSHEndpoint, SSHRetryOptions } from '../types';
-import { asyncTimeout } from './utils';
+import { HostKeyError } from '../errors';
+import type { SSHEndpoint, SSHHostKey, SSHRetryOptions } from '../types';
+import { asyncTimeout, HOST_KEY_ALGORITHMS, hostKeyOf, readHostKey } from './utils';
 
-/** An open session, or, once every try is spent, the last one's error under the login it was for. */
-export async function openSession(to: SSHEndpoint, privateKey: string, retry: SSHRetryOptions): Promise<NodeSSH> {
+/** The host key algorithms a session asks for: those of the key it expects first, so that a machine with several keys shows that one. */
+function algorithmsFor(type: keyof typeof HOST_KEY_ALGORITHMS) {
+    return [...new Set([HOST_KEY_ALGORITHMS[type], ...Object.values(HOST_KEY_ALGORITHMS)].flat())];
+}
+
+/**
+ * An open session and the host key the machine showed, or, once every try is
+ * spent, the last one's error under the login it was for. With a host key
+ * named (`expected`), a machine that shows another is refused before the login
+ * and not tried again (HostKeyError): what it shows is no matter of time.
+ */
+export async function openSession(to: SSHEndpoint, privateKey: string, retry: SSHRetryOptions, expected?: SSHHostKey | string): Promise<{ ssh: NodeSSH, hostKey: SSHHostKey }> {
+    const named = expected === undefined ? undefined : readHostKey(expected);
+    const login = `${to.username}@${to.host}:${to.port}`;
     const ssh = new NodeSSH();
+    const seen: { key?: SSHHostKey } = {};
     for (let tried = 1; ; tried++) {
         try {
             await ssh.connect({
@@ -18,11 +33,18 @@ export async function openSession(to: SSHEndpoint, privateKey: string, retry: SS
                 // An sshd that asks for keyboard-interactive first is answered with nothing: the key is the only way in.
                 tryKeyboard: true,
                 onKeyboardInteractive: (_name, _instructions, _lang, _prompts, finish) => finish([]),
+                // Asked in every handshake, with the key the machine shows, before it is told who logs in. ssh2 then has it prove that the key is its own.
+                hostVerifier: (key: Buffer) => {
+                    seen.key = hostKeyOf(key);
+                    return !named || seen.key.fingerprint === named.fingerprint;
+                },
+                ...(named?.type ? { algorithms: { serverHostKey: algorithmsFor(named.type) } } : {}),
             });
             break;
         } catch (e) {
+            if (named && seen.key && seen.key.fingerprint !== named.fingerprint) throw new HostKeyError(login, named, seen.key);
             if (tried >= retry.maxRetries) {
-                const why = `${to.username}@${to.host}:${to.port}: ${(e as Error).message} (tried ${tried === 1 ? 'once' : `${tried} times`})`;
+                const why = `${login}: ${(e as Error).message} (tried ${tried === 1 ? 'once' : `${tried} times`})`;
                 throw Object.assign(new Error(why), { cause: e });
             }
             await asyncTimeout(retry.retryTimeout);
@@ -35,5 +57,5 @@ export async function openSession(to: SSHEndpoint, privateKey: string, retry: SS
     connection?.on('error', () => {
         if (ssh.connection === connection) ssh.dispose();
     });
-    return ssh;
+    return { ssh, hostKey: seen.key! };
 }

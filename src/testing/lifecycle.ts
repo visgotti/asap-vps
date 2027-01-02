@@ -12,11 +12,11 @@ import { CAPABILITY_METHODS, CapabilityName, IPower, ISSHKeys, requireCapability
 import { REGION_TYPES } from '../constants';
 import { ProvisionTarget, ServerProvisioner } from '../Core/ServerProvisioner';
 import { canonicalGpu, compareCudaVersions, sshKeyFingerprint } from '../Core/utils';
-import { AuthError, CapacityError, NotSupportedError, ProviderError, QuotaError } from '../errors';
+import { AuthError, CapacityError, HostKeyError, NotSupportedError, ProviderError, QuotaError } from '../errors';
 import { DigitalOceanApi } from '../Providers/DigitalOcean/api';
 import { providerInfo } from '../Providers/registry';
 import type {
-    CostEstimate, CreateServerOptions, ImageStatus, Offer, OfferQuery, Server, ServerStatus, SetupStepResult, SSHKey, SSHKeyPair, SSHRetryOptions, WaitOptions,
+    CostEstimate, CreateServerOptions, ImageStatus, Offer, OfferQuery, Server, ServerStatus, SetupStepResult, SSHHostKey, SSHKey, SSHKeyPair, SSHRetryOptions, WaitOptions,
 } from '../types';
 import { testPublicKey } from './fakes/util';
 import {
@@ -231,8 +231,9 @@ async function roomForADroplet(p: ComputeSubject): Promise<void> {
 type State = {
     offer?: Offer,
     server?: Server,
-    /** VM: the key pair its shell takes. */
+    /** VM: the key pair its shell takes, and the host key it showed the first time. */
     keys?: SSHKeyPair,
+    hostKey?: SSHHostKey,
     setup?: SetupStepResult[],
     bootId?: string,
     /** Epoch ms before the server was asked for: no run it bills starts earlier. */
@@ -268,15 +269,19 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
         const provider = () => p;
         let watchdog: { doneFile: string } | undefined;
 
-        /** One command on the server, as root, through the key it was created with. */
-        const shell = async (server: Server, command: string, retry = t.sshRetry): Promise<string> => sshRun(server, need(s.keys, 'no key pair').privateKey, command, retry);
+        /** One command on the server, as root, through the key it was created with; held to `hostKey`, where it has shown one. */
+        const shell = async (server: Server, command: string, retry = t.sshRetry, hostKey?: SSHHostKey): Promise<string> => sshRun(server, need(s.keys, 'no key pair').privateKey, command, retry, hostKey);
 
-        /** A VM booted again: its boot id changes (its status alone may read running before the reboot begins). */
+        /** A VM booted again: its boot id changes (its status alone may read running before the reboot begins), and its host key does not. */
         const newBoot = async (server: Server): Promise<string> => {
             const before = need(s.bootId, 'no boot id');
             const end = Date.now() + (t.wait.timeoutMs ?? 0);
             for (;;) {
-                const now = await shell(server, BOOT_ID, { maxRetries: 1, retryTimeout: 0 }).catch(() => '');
+                const now = await shell(server, BOOT_ID, { maxRetries: 1, retryTimeout: 0 }, need(s.hostKey, 'no host key')).catch((e) => {
+                    // Another host key is another machine, not one that is not up yet.
+                    if (e instanceof HostKeyError) throw e;
+                    return '';
+                });
                 if (now && now !== before) return now;
                 if (Date.now() >= end) throw new Error(`server ${server.id} did not boot again within ${t.wait.timeoutMs} ms`);
                 await t.sleep(t.wait.intervalMs ?? 10_000);
@@ -546,6 +551,7 @@ export function describeGpuLifecycle(t: LifecycleTarget): void {
                             .addStep('root', runAll(['id -u', BOOT_ID])));
                         s.server = r.server;
                         s.keys = r.sshKeyData;
+                        s.hostKey = r.hostKey;
                         s.setup = r.setupResults;
                     } else {
                         made = await p.createServer({ name: runName, offer, ...containerOptions(runName, !!t.cpu) });

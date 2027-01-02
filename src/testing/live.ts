@@ -18,7 +18,7 @@ import { Provider, providerInfo, providerParams } from '../Providers/registry';
 
 /** Any provider that rents servers: what the live helpers take. */
 export type ComputeSubject = ICompute & Capable;
-import type { Server, SetupStep, SSHRetryOptions } from '../types';
+import type { Server, SetupStep, SSHHostKey, SSHRetryOptions } from '../types';
 
 /** What every test run names its servers, keys and images with. */
 export const RUN_PREFIX = 'asap-vps-smoke-';
@@ -29,9 +29,9 @@ export const TEST_IMAGE_CUDA = '12.2';
 
 export type Log = (m: string) => void;
 
-/** Run `command` on a server over SSH, as root, with the run's private key: its stdout. An exit other than 0 throws, with what it wrote. */
-export async function sshRun(server: Server, privateKey: string, command: string, retry: SSHRetryOptions = { maxRetries: 30, retryTimeout: 10_000 }): Promise<string> {
-    const machine = await RemoteMachine.connect(server, { privateKey, retry });
+/** Run `command` on a server over SSH, as root, with the run's private key: its stdout. An exit other than 0 throws, with what it wrote, and so does a server that shows another host key than `hostKey`. */
+export async function sshRun(server: Server, privateKey: string, command: string, retry: SSHRetryOptions = { maxRetries: 30, retryTimeout: 10_000 }, hostKey?: SSHHostKey): Promise<string> {
+    const machine = await RemoteMachine.connect(server, { privateKey, retry, hostKey });
     try {
         return (await machine.sudo(command)).stdout;
     } finally {

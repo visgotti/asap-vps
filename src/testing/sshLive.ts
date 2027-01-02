@@ -13,7 +13,7 @@ import { writeFileSync } from 'fs';
 import { requireCapability, supports } from '../capabilities';
 import { RemoteMachine } from '../Core/RemoteMachine';
 import { createSSHKeyPair } from '../Core/utils';
-import { AuthError, CapacityError, ProviderError, RemoteCommandError } from '../errors';
+import { AuthError, CapacityError, HostKeyError, ProviderError, RemoteCommandError } from '../errors';
 import { providerInfo } from '../Providers/registry';
 import { askedPorts } from '../Providers/VastAI/mappers';
 import type { VastInstance } from '../Providers/VastAI/types';
@@ -176,10 +176,13 @@ export function describeLiveSsh(id: 'runpod' | 'vast' | 'lambda'): void {
                 // A key that was not named does not log in: no session, whether the server says so at once or the attempt runs out.
                 await expect(RemoteMachine.connect(server, { privateKey: deployKeys.privateKey, retry: { maxRetries: 1, retryTimeout: 0 } }))
                     .rejects.toThrow(/All configured authentication methods failed|Timed out while waiting for handshake/);
-                // The second key named logs in too (on Lambda, the one the library adds at the first boot).
-                const other = await RemoteMachine.connect(server, { privateKey: second.privateKey });
+                // The second key named logs in too (on Lambda, the one the library adds at the first boot), to the same machine: one that shows the same host key.
+                log(`${server.id}: its host key is ${machine.hostKey.type} ${machine.hostKey.fingerprint}`);
+                const other = await RemoteMachine.connect(server, { privateKey: second.privateKey, hostKey: machine.hostKey });
                 sessions.push(other);
-                expect((await other.run('id -un')).stdout).toBe(login);
+                expect([(await other.run('id -un')).stdout, other.hostKey]).toEqual([login, machine.hostKey]);
+                // Held to a host key that is not its own, it is refused, however right the login is.
+                await expect(RemoteMachine.connect(server, { privateKey: first.privateKey, hostKey: deployKeys.publicKey })).rejects.toBeInstanceOf(HostKeyError);
 
                 // A user of its own, made twice (the second changes nothing), logged in to with its own key.
                 await machine.addUser('deploy', { publicKeys: [deployKeys.publicKey], sudo: true });
