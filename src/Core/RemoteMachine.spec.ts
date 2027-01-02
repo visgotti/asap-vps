@@ -330,12 +330,13 @@ describe('RemoteMachine', () => {
             try {
                 let failed: RemoteCommandError | undefined;
                 const over = running.catch((e) => void (failed = e));
-                // Ten times it is asked whether it is there, and says so: who listens here hears it after ssh2 has.
-                const { _sock: socket } = machine.ssh.connection as unknown as { _sock: Socket };
+                // Ten times it is asked whether it is there, and says so. Its answer can arrive in pieces: it is there once ssh2 waits for none.
+                const { _sock: socket, _callbacks: unanswered } = machine.ssh.connection as unknown as { _sock: Socket, _callbacks: unknown[] };
                 for (let asked = 0; asked < 10; asked++) {
-                    const answered = new Promise<void>((resolve) => void socket.once('data', () => resolve()));
+                    const answering = new Promise<void>((resolve) => void socket.once('data', () => resolve()));
                     await jest.advanceTimersByTimeAsync(20_000);
-                    await answered;
+                    await answering;
+                    while (unanswered.length) await new Promise((resolve) => setImmediate(resolve));
                 }
                 expect([failed, machine.ssh.isConnected()]).toEqual([undefined, true]);
 
