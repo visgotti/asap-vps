@@ -49,6 +49,9 @@ export const RUNPOD_CAPABILITIES = {
 
 type Caps = typeof RUNPOD_CAPABILITIES;
 
+/** RunPod's own fields for what a container starts with: ContainerSpec's `entrypoint` and `command` in one or in two. */
+const START_FIELDS = ['entrypoint', 'cmd', 'args'];
+
 export class RunPod extends BaseProvider<RunPodTypes, RunPodApi> implements ProviderCapabilities<RunPodTypes, Caps> {
     static readonly capabilities: Caps = RUNPOD_CAPABILITIES;
     protected readonly enums = RUNPOD_ENUMS;
@@ -94,9 +97,9 @@ export class RunPod extends BaseProvider<RunPodTypes, RunPodApi> implements Prov
      *
      * A key that logs in, and userData, are the library's to see to (RunPod
      * gives a container no SSH server and no cloud-init): the pod's start runs
-     * them first and then its command (containerStart), which must therefore be
-     * known. An image that starts sshd itself from PUBLIC_KEY, as RunPod's own
-     * do, takes `env: { PUBLIC_KEY }`, `ports: ['22/tcp']` and
+     * them first and then what its container runs (containerStart), which must
+     * therefore be known. An image that starts sshd itself from PUBLIC_KEY, as
+     * RunPod's own do, takes `env: { PUBLIC_KEY }`, `ports: ['22/tcp']` and
      * `providerOptions: { startSsh: true }` instead. A pod with `sshKeys` also
      * exposes 22/tcp: without it, it has only RunPod's proxy, a shell with no
      * scp, sftp or port forwarding.
@@ -128,6 +131,7 @@ export class RunPod extends BaseProvider<RunPodTypes, RunPodApi> implements Prov
         if (ssh && c.env?.PUBLIC_KEY !== undefined) throw new ProviderError(this.id, 'pass sshKeys or container.env.PUBLIC_KEY, not both');
         if (ssh && !ports.some((p) => p.port === 22 && p.protocol === 'tcp')) ports.push({ port: 22, protocol: 'tcp' });
         if (c.registryAuth && o.providerOptions?.registry !== undefined) throw new ProviderError(this.id, 'pass container.registryAuth or providerOptions.registry, not both');
+        this.checkOneStart(c, o.providerOptions, START_FIELDS);
         if (o.mounts?.length && o.providerOptions?.mounts !== undefined) throw new ProviderError(this.id, 'pass mounts or providerOptions.mounts, not both (a pod has network volumes or a disk of its own)');
         const disk = Math.ceil(this.diskOf(o) ?? RunPod.DEFAULT_DISK_GB);
         const volumes = await this.networkMounts(o.mounts);
@@ -138,7 +142,7 @@ export class RunPod extends BaseProvider<RunPodTypes, RunPodApi> implements Prov
         if (!pinned && rented.offer) await this.placeOf(undefined, rented);
         const dataCenters: Array<string | undefined> = pinned || o.providerOptions?.dataCenterIds || !rented.offer ? [pinned] : rented.offer.regions;
         const keys = ssh ? pickSSHKeys(await this.listSSHKeys(), named, this.id).map((k) => k.publicKey) : [];
-        const start = this.containerStart(c, keys, o.userData);
+        const { entrypoint, args } = this.launched(c, this.containerStart(c, keys, o.userData));
         const env = {
             ...c.env,
             // Named for RunPod too, which would otherwise hand the container every key of the account (startSsh).
@@ -156,8 +160,8 @@ export class RunPod extends BaseProvider<RunPodTypes, RunPodApi> implements Prov
             ...(dataCenter ? { dataCenterIds: [dataCenter] } : {}),
             ...(Object.keys(env).length ? { env } : {}),
             ...(ports.length ? { ports: ports.map((p) => `${p.port}/${p.protocol}`) } : {}),
-            ...(start ? { entrypoint: ['sh', '-c', start, 'asap-vps'] } : {}),
-            ...(c.command?.length ? { cmd: c.command } : {}),
+            ...(entrypoint ? { entrypoint } : {}),
+            ...(args.length ? { cmd: args } : {}),
             // Always set (RunPod needs one: DEFAULT_DISK_GB), in whole GB (the API takes integers).
             disk,
             ...(volumes.length ? { mounts: { network: volumes.map(({ volumeId, path }) => ({ volumeId, path })) } satisfies RunPodMounts } : {}),
@@ -355,6 +359,9 @@ export class RunPod extends BaseProvider<RunPodTypes, RunPodApi> implements Prov
         // Where, read before the catalog is: a region of the library's RunPod has no data center for is refused before anything is asked.
         const region = this.regionName(o.region);
         if (c.registryAuth && o.providerOptions?.registry !== undefined) throw new ProviderError(this.id, 'pass container.registryAuth or providerOptions.registry, not both');
+        this.checkOneStart(c, o.providerOptions, START_FIELDS);
+        // What the container was given to run: an image named by the library's enums serves nothing by itself, kept up or not.
+        const { entrypoint, args } = this.launched(o.container);
         const { offerId, ...compute } = await this.endpointCompute(o.offer, c);
         // Stored last, as for a pod: a create that is refused leaves no login on the account.
         const registry = c.registryAuth ? await this.registryId(c.registryAuth, c.image) : undefined;
@@ -368,8 +375,8 @@ export class RunPod extends BaseProvider<RunPodTypes, RunPodApi> implements Prov
             // A CPU worker's flavor is on the endpoint's record; a GPU worker's type is only what its pool's others are left out of.
             env: { ...env, ...(compute.gpu ? { [ENDPOINT_OFFER_ENV]: offerId } : {}) },
             ports: [`${port}/http`],
-            // The command as it was given: an image named by the library's enums serves nothing by itself, kept up or not.
-            ...(o.container.command?.length ? { cmd: o.container.command } : {}),
+            ...(entrypoint ? { entrypoint } : {}),
+            ...(args.length ? { cmd: args } : {}),
             ...(registry ? { registry } : {}),
             ...(region ? { dataCenterIds: [region] } : {}),
         };

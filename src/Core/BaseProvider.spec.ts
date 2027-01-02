@@ -126,6 +126,14 @@ class ScriptedProvider extends BaseProvider {
         return this.containerStart(this.containerOf(o), keys, userData);
     }
 
+    launch(c: Pick<ContainerSpec, 'entrypoint' | 'command'>, start?: string) {
+        return this.launched(c, start);
+    }
+
+    oneStart(c: Pick<ContainerSpec, 'entrypoint'>, own: Record<string, unknown> | undefined, fields: string[]) {
+        return this.checkOneStart(c, own, fields);
+    }
+
     userData(o: { userData?: string, container?: ContainerSpec }, more: { gpu?: boolean, own?: Array<string | undefined>, paths?: string[] } = {}) {
         return this.userDataWith(o, { gpu: false, ...more });
     }
@@ -409,6 +417,32 @@ describe('BaseProvider', () => {
         expect(p.start({ container: { image: 'busybox', command: ['top'] } }, [key])).toBe(`${sshdBootScript([key])}exec "$@"`);
         expect(() => p.start({}, [], ' #cloud-config\npackages: [git]\n')).toThrow(new NotSupportedError('scripted', 'createServer option "userData" as cloud-config (a container runs no cloud-init: pass a script)'));
         expect(() => p.start({}, ['not a key'])).toThrow(expect.objectContaining({ name: 'ProviderError', message: expect.stringMatching(/^scripted: bad public key "not a key"/) }));
+        // An entrypoint of the container's own says what runs as well as a command does.
+        expect(p.start({ container: { image: 'busybox', entrypoint: ['/start.sh'] } }, [key])).toBe(`${sshdBootScript([key])}exec "$@"`);
+    });
+
+    it('a container platform is told what runs: the container\'s entrypoint and command, or a start of the library\'s, which is given the whole of both', () => {
+        const p = new ScriptedProvider();
+        const [own, command] = [{ entrypoint: ['python', '-u'], command: ['serve.py'] }, { command: ['serve', '--port', '8000'] }];
+        expect(p.launch(own)).toEqual({ entrypoint: ['python', '-u'], args: ['serve.py'] });
+        expect(p.launch(own, 'START')).toEqual({ entrypoint: ['sh', '-c', 'START', 'asap-vps'], args: ['python', '-u', 'serve.py'] });
+        expect(p.launch({ entrypoint: [], ...command }, 'START')).toEqual({ entrypoint: ['sh', '-c', 'START', 'asap-vps'], args: ['serve', '--port', '8000'] });
+        // With none named the image's is kept, but where the library's start takes its place.
+        expect(p.launch(command)).toEqual({ args: ['serve', '--port', '8000'] });
+        expect(p.launch(command, 'START')).toEqual({ entrypoint: ['sh', '-c', 'START', 'asap-vps'], args: ['serve', '--port', '8000'] });
+        expect(p.launch({})).toEqual({ args: [] });
+        expect(() => p.launch({ entrypoint: [] })).toThrow(expect.objectContaining({
+            name: 'ProviderError', message: 'scripted: container.entrypoint [] is no entrypoint at all, which leaves container.command to run: pass one',
+        }));
+    });
+
+    it('a container\'s own entrypoint beside a field of the platform\'s that says what runs is refused: one of the two would be lost', () => {
+        const p = new ScriptedProvider();
+        const [own, fields] = [{ entrypoint: ['/start.sh'] }, ['entrypoint', 'cmd']];
+        expect(() => p.oneStart(own, { disk: 5, cmd: [] }, fields)).toThrow(new ProviderError('scripted', 'pass container.entrypoint or providerOptions.cmd, not both'));
+        for (const [c, providerOptions] of [[own, { disk: 5 }], [own, undefined], [{}, { entrypoint: ['/start.sh'] }]] as Array<[{ entrypoint?: string[] }, Record<string, unknown> | undefined]>) {
+            expect([c, providerOptions, p.oneStart(c, providerOptions, fields)]).toEqual([c, providerOptions, undefined]);
+        }
     });
 
     it('ports are read the same way for every provider: a number and a protocol, or this provider\'s refusal', () => {

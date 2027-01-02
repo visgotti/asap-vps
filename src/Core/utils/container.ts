@@ -23,27 +23,49 @@ export function shellQuote(s: string): string {
 }
 
 /**
- * What a container named by the library's enums runs when it is given no
- * command: it stays up, as a VM does (the command of Docker Hub's `ubuntu`
+ * What a container named by the library's enums runs when it is given nothing
+ * to run: it stays up, as a VM does (the command of Docker Hub's `ubuntu`
  * and `nvidia/cuda`, a shell, exits at once with no terminal).
  */
 export const CONTAINER_KEEP_ALIVE: readonly string[] = Object.freeze(['sleep', 'infinity']);
 
 /**
+ * What a container starts with, as Docker and every platform that runs images
+ * take it: an `entrypoint` of its own, in place of the image's, and the `args`
+ * it is given; where it names none, no `entrypoint`, and the image's is kept.
+ * With one, nothing of the image's start is left: Docker clears the image's
+ * default command (CMD) along with its entrypoint, so the two together are the
+ * whole command line. An entrypoint of `[]` is none at all, which no platform
+ * is told in the same way (Docker takes an empty string for it, RunPod takes an
+ * empty list for the image's own): the command's first word is the program
+ * then, and so the entrypoint. One that leaves no program to run is refused.
+ */
+export function launchOf({ entrypoint, command = [] }: Pick<ContainerSpec, 'entrypoint' | 'command'>): { entrypoint?: string[], args: string[] } {
+    if (!entrypoint) return { args: command };
+    const line = [...entrypoint, ...command];
+    if (!line.length) throw new Error('container.entrypoint [] is no entrypoint at all, which leaves container.command to run: pass one');
+    if (!line[0]) throw new Error('container.entrypoint: the first word of what runs is the program, and it is empty (no entrypoint at all is [])');
+    const own = entrypoint.length || 1;
+    return { entrypoint: line.slice(0, own), args: line.slice(own) };
+}
+
+/**
  * A container as it runs: its image as a registry reference (one named by
  * the library's enums is Docker Hub's image for it: containerImageOf), and,
- * for such an image, the command that keeps it up where it is given none
- * (CONTAINER_KEEP_ALIVE) and the CUDA version it was asked for by as the one
- * its host must run (NVIDIA's CUDA image does not start on an older driver).
- * One whose image is the caller's own is as it is.
+ * for such an image, the command that keeps it up where it is given nothing to
+ * run (CONTAINER_KEEP_ALIVE) and the CUDA version it was asked for by as the
+ * one its host must run (NVIDIA's CUDA image does not start on an older
+ * driver). One whose image is the caller's own is as it is. One whose
+ * entrypoint names no program is refused (launchOf).
  */
 export function resolveContainer(c: ContainerSpec): ResolvedContainer {
     const spec = imageSpecOf(c.image);
-    if (!spec) return c as ResolvedContainer;
-    const minCudaVersion = c.minCudaVersion ?? spec.cuda;
-    return {
-        ...c, image: containerImageOf(spec), ...(c.command?.length ? {} : { command: [...CONTAINER_KEEP_ALIVE] }), ...(minCudaVersion !== undefined ? { minCudaVersion } : {}),
+    const minCudaVersion = c.minCudaVersion ?? spec?.cuda;
+    const resolved = !spec ? c as ResolvedContainer : {
+        ...c, image: containerImageOf(spec), ...(c.entrypoint?.length || c.command?.length ? {} : { command: [...CONTAINER_KEEP_ALIVE] }), ...(minCudaVersion !== undefined ? { minCudaVersion } : {}),
     };
+    launchOf(resolved);
+    return resolved;
 }
 
 /**
@@ -118,7 +140,7 @@ function publish(port: string): string {
  * volumes are mounted) the container's too, so that it sees them where it would
  * as the server itself; Docker starts after them at every boot, or it would
  * give the container the empty directory under one. An image named by the library's enums is
- * the registry reference it stands for, kept up when it is given no command
+ * the registry reference it stands for, kept up when it is given nothing to run
  * (resolveContainer). Env values are written to a root-only file, one per
  * line (so a value cannot hold a line break); a registry login goes to
  * `docker login --password-stdin` and is then removed from the machine's
@@ -135,9 +157,12 @@ export function containerBootScript(container: ContainerSpec, o: { gpu: boolean,
     const { image } = c;
     const login = c.registryAuth ? { host: registryOf(c.registryAuth, image), ...c.registryAuth } : undefined;
     const paths = o.paths ?? [];
+    // Docker's --entrypoint is one word, the program: the rest of an entrypoint goes before what it is given.
+    const { entrypoint: [program, ...first] = [], args } = launchOf(c);
     const run = ['docker', 'run', '-d', '--name', VM_CONTAINER_NAME, '--restart', 'unless-stopped', '--env-file', VM_CONTAINER_ENV_FILE,
-        ...(c.ports ?? []).flatMap((p) => ['-p', publish(p)]), ...paths.flatMap((p) => ['--mount', `type=bind,source=${p},target=${p}`])].map(shellQuote).join(' ');
-    const tail = [image, ...(c.command ?? [])].map(shellQuote).join(' ');
+        ...(c.ports ?? []).flatMap((p) => ['-p', publish(p)]), ...paths.flatMap((p) => ['--mount', `type=bind,source=${p},target=${p}`]),
+        ...(program ? ['--entrypoint', program] : [])].map(shellQuote).join(' ');
+    const tail = [image, ...first, ...args].map(shellQuote).join(' ');
     return [
         '#!/bin/bash',
         '# asap-vps: the server\'s container (CreateServerOptions.container), run once at the first boot.',

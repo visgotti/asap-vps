@@ -438,18 +438,20 @@ export type ServerChoices<T extends PlatformTypes = PlatformTypes> = {
      * (`server.ssh`: RemoteMachine.connect): keys of the account, each as
      * listSSHKeys gives it, or by its id, name, fingerprint or public key. One
      * the account does not hold is refused (addSSHKey adds one). A container is
-     * given an SSH server by the library, started before its command, which a
-     * container of your own image must therefore name. Where the account's
-     * other keys log in besides, `capabilities.sshKeys.scope` says 'account'.
+     * given an SSH server by the library, started before what it runs, which a
+     * container of your own image must therefore name (its `entrypoint`, its
+     * `command`). Where the account's other keys log in besides,
+     * `capabilities.sshKeys.scope` says 'account'.
      */
     sshKeys?: Array<Ref<SSHKey<T>>>,
     /**
      * A script run once, as root, at the server's first start: with a `#!` line,
      * by what that names. On a VM cloud-init runs it, which reads its other
      * formats too (`#cloud-config`); in a container, which has no cloud-init,
-     * the library does, before the container's command (which a container of
-     * your own image must therefore name), and again wherever a stop wiped the
-     * disk it did its work on (`capabilities.power.disk` 'wiped').
+     * the library does, before what the container runs (which one of your own
+     * image must therefore name: its `entrypoint`, its `command`), and again
+     * wherever a stop wiped the disk it did its work on
+     * (`capabilities.power.disk` 'wiped').
      */
     userData?: string,
     /** The disk it has at the least, in GB: made that size where the platform sizes a server's disk, and what the offer must have where its disk is fixed (`offer.diskGb`; CapacityError when it is less). */
@@ -492,10 +494,23 @@ export type ContainerSpec = {
     image: AnyString | Named<MACHINE_TYPES> | ImageSpec,
     env?: Record<string, string>,
     /**
-     * The command (Docker CMD); the image's ENTRYPOINT is kept, unless the
-     * library starts something first (`sshKeys`, `userData`) on a container
-     * platform: that takes the entrypoint's place and then runs the command,
-     * which is therefore the whole command line there.
+     * What runs in place of the image's ENTRYPOINT: the program and any first
+     * arguments, `command` after them. As with `docker run --entrypoint`, the
+     * image's own default command (its CMD) goes too: what runs is `entrypoint`
+     * and `command`, word for word, and nothing of the image's. `[]` is no
+     * entrypoint at all (Docker's `--entrypoint ""`): `command` is then the whole
+     * command line, and must be given. It is the same command line on a VM, on a
+     * container platform and in an endpoint's workers, whatever the library
+     * starts first. Default: the image's own.
+     */
+    entrypoint?: string[],
+    /**
+     * What the entrypoint is given, in place of the image's default command
+     * (Docker's CMD). With no `entrypoint` named, the image's own takes it, unless
+     * the library starts something first (`sshKeys`, `userData`) on a container
+     * platform: that takes the place of the image's entrypoint, which cannot be
+     * read from here, and then runs the command, which is therefore the whole
+     * command line there. Name `entrypoint` for one that runs the same either way.
      */
     command?: string[],
     /** Ports to publish, as '<port>/<tcp|udp|http>' (a bare port is tcp; 'http' is a proxied port on RunPod, plain TCP elsewhere), 1-65535. */
@@ -520,8 +535,9 @@ export type ContainerSpec = {
  * A container runs Docker Hub's `ubuntu:<release>`, or NVIDIA's
  * `nvidia/cuda:<version>-base-ubuntu<release>` (the newest patch of that
  * CUDA version), on a host whose driver runs that version (minCudaVersion
- * defaults to it). Given no command it runs `sleep infinity`, so it stays up
- * as a VM does: those images' own command, a shell, exits at once.
+ * defaults to it). Given nothing to run (no entrypoint, no command) it runs
+ * `sleep infinity`, so it stays up as a VM does: those images' own command, a
+ * shell, exits at once.
  *
  * A VM boots the provider's plain image of that Ubuntu, or, with `cuda`, its
  * GPU image of it: the one with the NVIDIA driver, which is what CUDA

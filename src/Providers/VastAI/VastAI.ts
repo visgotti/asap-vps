@@ -101,8 +101,8 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
      * not rented (CapacityError).
      *
      * A key that logs in, and userData, are the library's to see to: the start
-     * runs them first and then the command (containerStart), which must
-     * therefore be known. A registry login goes with the rental (Vast keeps
+     * runs them first and then what the container runs (containerStart), which
+     * must therefore be known. A registry login goes with the rental (Vast keeps
      * none), and a snapshot is pulled with the one it was pushed with. An
      * instance mounts one volume, of its own machine and mounted by no other.
      */
@@ -120,6 +120,8 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
         const named = this.keysOf(o);
         const ssh = named.length > 0;
         if (ssh && o.providerOptions?.runtype !== undefined) throw new ProviderError(this.id, 'pass sshKeys or providerOptions.runtype, not both');
+        // In another launch mode `onstart` is a script, and no entrypoint.
+        this.checkOneStart(c, o.providerOptions, ['runtype', 'onstart', 'args', 'args_str']);
         this.checkStart(c, { sshKeys: ssh, userData: o.userData });
         const ref = /^(\d+)(?::bid:(\d+(?:\.\d+)?))?$/.exec(rented.id);
         if (!ref) throw new ProviderError(this.id, `bad offer id "${rented.id}"`);
@@ -144,13 +146,18 @@ export class VastAI extends BaseProvider<VastTypes, VastApi> implements Provider
         if (minCuda !== undefined) this.checkCuda(await ask(), minCuda);
         const volumeInfo = mount ? await this.volumeInfo(mount, (await offered()).raw.machine_id, rented.id) : undefined;
         const keys = ssh ? pickSSHKeys(await this.listSSHKeys(), named, this.id).map((k) => k.publicKey) : [];
-        const start = this.containerStart(c, keys, o.userData);
+        const { entrypoint: [program, ...first] = [], args: rest } = this.launched(c, this.containerStart(c, keys, o.userData));
+        if (program && /[\s'"\\]/.test(program)) {
+            throw new NotSupportedError(this.id, `createServer option "container.entrypoint" with a space, a quote or a backslash in its program, ${JSON.stringify(program)} (Vast takes the program as a docker flag: have a shell run it, ["sh", "-c", ...])`);
+        }
+        const args = [...first, ...rest];
         const body = await this.api.call<{ new_contract: number }>('PUT', `/api/v0/asks/${askId}/`, {
             image: c.image,
             label: o.name,
             runtype: 'args',
-            // `onstart` is the entrypoint in this mode.
-            ...(start ? { onstart: 'sh', args: ['-c', start, 'asap-vps', ...c.command!] } : c.command?.length ? { args: c.command } : {}),
+            // `onstart` is the entrypoint in this mode, and one word, as docker's --entrypoint is: the program. `args` is all it is given.
+            ...(program ? { onstart: program } : {}),
+            ...(args.length ? { args } : {}),
             ...(Object.keys(env).length ? { env } : {}),
             ...(disk !== undefined ? { disk: Math.ceil(disk) } : {}),
             ...(bid !== undefined ? { price: bid } : {}),

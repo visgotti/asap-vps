@@ -156,12 +156,12 @@ The key it registers is deleted from the account at the end. Where the account's
 | RunPod | `root` | the pod's public address and the port mapped to its 22 | an SSH server the library starts in the container, before its command |
 | Vast.ai | `root` | the machine's address and the port mapped to the container's 22 | the same SSH server, started the same way |
 
-A container platform gives a container no SSH server, so `sshKeys` there starts one: OpenSSH, taking exactly the keys named and no password, with the container's own `PATH` and `LD_LIBRARY_PATH` in a session. It runs before the container's command and then hands over to it, as `userData` does. Two things follow:
+A container platform gives a container no SSH server, so `sshKeys` there starts one: OpenSSH, taking exactly the keys named and no password, with the container's own `PATH` and `LD_LIBRARY_PATH` in a session. It runs before what the container runs and then hands over to it, as `userData` does. Two things follow:
 
-- **The container needs a command to hand over to.** An image named by the library (`"ubuntu24"`, `{ os, cuda }`) is given one that keeps it up. With an image of your own, pass `command` as the whole command line (`["python", "serve.py"]`, not arguments to the image's entrypoint). Without one the create is refused before anything is rented.
+- **What the container runs must be known.** An image named by the library (`"ubuntu24"`, `{ os, cuda }`) is kept up. With an image of your own, name its `entrypoint`, or a `command` that is the whole command line (`["python", "serve.py"]`, not arguments to the image's entrypoint). With neither the create is refused before anything is rented.
 - **The image must start as root**, and have either `sshd` or a package manager to install it with (an install adds some seconds to the first boot). Where neither holds, the container does not start, and its log says why.
 
-```ts run title="An image of your own needs a command to hand over to"
+```ts run title="An image of your own needs something to hand over to"
 import { createProvider, NotSupportedError } from "asap-vps";
 
 const runpod = createProvider("runpod");

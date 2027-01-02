@@ -2,15 +2,15 @@
 // live APIs, the same run on DigitalOcean, Scaleway and Lambda: a private
 // registry made for the run in the Scaleway account (privateRegistry.ts: a
 // pull-only IAM key, never the account's own), and a server created with a
-// container of the registry's image (its env, its command, that login) and
-// user data of the caller's own. Over SSH, once cloud-init is done: the
-// caller's user data ran; the container asap-vps runs the private image with
-// its env and command (its output in `docker logs`); its env file is root's
-// alone; the login is gone from the machine's Docker config; a GPU machine's
-// GPUs are passed through; and after a real reboot it runs again by itself
-// (restart unless-stopped), the user data not run twice. Then the server is
-// deleted, verified. Everything is named after the run and deleted at the end,
-// verified; the watchdog (live.ts) deletes the server if the run dies.
+// container of the registry's image (its env, its entrypoint and command, that
+// login) and user data of the caller's own. Over SSH, once cloud-init is done:
+// the caller's user data ran; the container asap-vps runs the private image
+// with its env, entrypoint and command (its output in `docker logs`); its env
+// file is root's alone; the login is gone from the machine's Docker config; a
+// GPU machine's GPUs are passed through; and after a real reboot it runs again
+// by itself (restart unless-stopped), the user data not run twice. Then the
+// server is deleted, verified. Everything is named after the run and deleted at
+// the end, verified; the watchdog (live.ts) deletes the server if the run dies.
 
 import { writeFileSync } from 'fs';
 import { ProvisionResult, ProvisionTarget, ServerProvisioner } from '../Core/ServerProvisioner';
@@ -113,7 +113,8 @@ export function describeContainerOnVm<P extends ProvisionTarget>(t: ContainerOnV
                             container: {
                                 image: registry!.image,
                                 env: { MARK: runName },
-                                command: ['sh', '-c', 'echo "asap-vps-container=$MARK"; exec sleep 2147483647'],
+                                entrypoint: ['sh', '-c'],
+                                command: ['echo "asap-vps-container=$MARK"; exec sleep 2147483647'],
                                 registryAuth: registry!.pullAuth,
                             },
                         },

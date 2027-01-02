@@ -24,6 +24,8 @@ console.log(response.status, await response.json());
 await cloud.deleteEndpoint(endpoint); // its workers stop with it
 ```
 
+`container` is what it is on a server: `entrypoint` and `command` say [what each worker runs](#/containers), and its `env` reaches it.
+
 `requestEndpoint` sends the account's key only to the platform's own host, and never follows a redirect: its answer is returned, since `fetch` would otherwise send the key on to wherever it points. It waits out a cold start for up to `timeoutMs`, five minutes by default.
 
 | | RunPod | Scaleway |

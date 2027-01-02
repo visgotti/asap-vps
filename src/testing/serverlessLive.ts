@@ -1,8 +1,9 @@
 // A serverless endpoint against the live APIs, the same run on RunPod and
 // Scaleway: an endpoint of a tiny public HTTP image (traefik/whoami answers
-// every path, /ping included, with an echo of the request) on the cheapest
-// CPU worker in stock, scaled from zero; a request through requestEndpoint (its
-// cold start waited out) answered by a worker of it; the same request without
+// every path, /ping included, with an echo of the request, and with the name it
+// was started with) on the cheapest CPU worker in stock, scaled from zero; a
+// request through requestEndpoint (its cold start waited out) answered by a
+// worker of it, started by the entrypoint it was given; the same request without
 // the account's key refused (the endpoint is private); read and listed; where
 // the platform scales down within minutes (RunPod), back at no worker once
 // idle; then deleted, verified gone. What the run makes is named after it and
@@ -77,7 +78,8 @@ export function describeServerlessLive<P extends IServerless & ComputeSubject>(t
             const [offer] = await p.listEndpointOffers({ kind: 'cpu' });
             if (!offer) throw new Error('no CPU worker is in stock right now');
             endpoint = await p.createEndpoint({
-                name: runName, container: { image: IMAGE, env: { MARK: runName } }, offer, port: 80, minWorkers: 0, maxWorkers: 1, ...t.extra,
+                name: runName, container: { image: IMAGE, env: { MARK: runName }, entrypoint: ['/whoami', '--name', runName], command: ['--port', '80'] },
+                offer, port: 80, minWorkers: 0, maxWorkers: 1, ...t.extra,
                 intervalMs: 5000, timeoutMs: 15 * 60_000,
             });
             expect(endpoint).toMatchObject({ provider: p.id, name: runName, status: 'ready', image: IMAGE, port: 80, minWorkers: 0, maxWorkers: 1, private: true });
@@ -88,8 +90,9 @@ export function describeServerlessLive<P extends IServerless & ComputeSubject>(t
             const e = need();
             const r = await p.requestEndpoint(e, '/api', { timeoutMs: 10 * 60_000, intervalMs: 5000 });
             expect(r.status).toBe(200);
-            const echo = await r.json() as { url?: string, method?: string, hostname?: string };
-            expect(echo).toMatchObject({ url: '/api', method: 'GET' });
+            const echo = await r.json() as { url?: string, method?: string, hostname?: string, name?: string };
+            // The name is the entrypoint's argument, not the command's: the worker was started by both.
+            expect(echo).toMatchObject({ url: '/api', method: 'GET', name: runName });
             expect(echo.hostname).toBeTruthy();
             // Straight to its URL, with no key: refused.
             const anon = await fetch(`${e.url}/api`);

@@ -12,7 +12,7 @@ import { RemoteMachine } from '../Core/RemoteMachine';
 import { canonicalGpu, sshKeyFingerprint } from '../Core/utils';
 import { COUNTRY_TYPES, CUDA_TYPES, MACHINE_TYPES, REGION_COUNTRIES, REGION_TYPES } from '../constants';
 import { AuthError, CapacityError, NotSupportedError, ProviderError } from '../errors';
-import { testPublicKey } from '../testing/fakes/util';
+import { commandLine, dockerStart, handedOver, testPublicKey } from '../testing/fakes/util';
 import { fakeSSH } from '../testing/ssh';
 import { CONTRACT_SUBJECTS } from '../testing/subjects';
 import type { VolumeKindTraits } from '../capabilities';
@@ -30,6 +30,22 @@ async function rent(p: Provider, offer: Offer | string, o: Partial<CreateServerO
     const key = await requireCapability(p, 'sshKeys').addSSHKey(KEY, 'contract');
     return p.createServer({ name: 'contract', offer, sshKeys: [key], ...o });
 }
+
+/** An image with a start of its own (its ENTRYPOINT and CMD), which a container of it keeps or replaces. */
+const OWN_START = { image: 'ghcr.io/acme/app:1', entrypoint: ['/entry.sh', '--strict'], args: ['--help'] };
+/** The ways to say what such a container runs, and the command line each comes to: the same on every platform, for a server's container and an endpoint's workers. */
+const ENTRYPOINTS: Array<{ container: Pick<ContainerSpec, 'entrypoint' | 'command'>, runs: string[] }> = [
+    { container: { entrypoint: ['python', '-u'], command: ['serve.py', '--port', '8000'] }, runs: ['python', '-u', 'serve.py', '--port', '8000'] },
+    // The image's default command goes with its entrypoint: nothing of it is left.
+    { container: { entrypoint: ['/start.sh'] }, runs: ['/start.sh'] },
+    // No entrypoint at all: the command is the whole command line.
+    { container: { entrypoint: [], command: ['serve', '--port', '8000'] }, runs: ['serve', '--port', '8000'] },
+];
+/** Entrypoints that name no program, and how each is refused. */
+const NO_ENTRYPOINTS = [
+    { entrypoint: [], refusal: 'container.entrypoint [] is no entrypoint at all, which leaves container.command to run: pass one' },
+    { entrypoint: ['', 'serve'], refusal: 'container.entrypoint: the first word of what runs is the program, and it is empty (no entrypoint at all is [])' },
+];
 
 /** `rent`, and the server once it runs. */
 async function run(p: Provider, offer: Offer | string, o?: Partial<CreateServerOptions>): Promise<Server> {
@@ -647,7 +663,22 @@ describe('serverless endpoints where the platform has them', () => {
             await expect(p.createEndpoint({ ...o, maxWorkers: 0 })).rejects.toThrow(/maxWorkers >= 1, not 0 and 0$/);
             await expect(p.createEndpoint({ ...o, port: 8000, container: { ...o.container, env: { PORT: '80' } } })).rejects.toThrow(`${p.id}: env.PORT is the endpoint's port: pass port (80), not env.PORT`);
             await expect(p.createEndpoint({ ...o, container: { image: '' } })).rejects.toThrow(`${p.id}: a container needs an image`);
+            for (const { entrypoint, refusal } of NO_ENTRYPOINTS) {
+                await expect(p.createEndpoint({ ...o, container: { ...o.container, entrypoint } })).rejects.toMatchObject({ name: 'ProviderError', message: `${p.id}: ${refusal}` });
+            }
+            // An image named by the library is not kept up here: it would serve nothing.
+            await expect(p.createEndpoint({ ...o, container: { image: 'ubuntu24', entrypoint: [] } })).rejects.toThrow(`${p.id}: ${NO_ENTRYPOINTS[0].refusal}`);
             expect(fake.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+        });
+
+        it(`${subject.name}: an entrypoint takes the place of the image's, and of its default command, in every worker, as it does in a server's container`, async () => {
+            const { provider: made, fake } = subject.make();
+            const p = requireCapability(made, 'serverless');
+            for (const { container, runs } of [...ENTRYPOINTS, { container: { command: ['serve'] }, runs: [...OWN_START.entrypoint, 'serve'] }, { container: {}, runs: [...OWN_START.entrypoint, ...OWN_START.args] }]) {
+                const e = await p.createEndpoint({ name: 'contract-start', container: { image: OWN_START.image, ...container }, ...fast });
+                expect([container, commandLine(OWN_START, subject.workersToldOf!(fake))]).toEqual([container, runs]);
+                await p.deleteEndpoint(e);
+            }
         });
     }
 });
@@ -873,6 +904,28 @@ describe('container: one image to run, the same option on every platform', () =>
             expect(fake.liveServers()).toBe(before);
         });
 
+        it(`${subject.name}: an entrypoint takes the place of the image's, and of its default command, whatever else the server is given${vm ? '' : '; with none named, the image\'s is kept unless the library starts something first'}`, async () => {
+            const { provider, fake } = subject.make();
+            const [offer] = await provider.listOffers(GPU);
+            const userData = '#!/bin/sh\necho ready > /root/ready\n';
+            // A key and a script, each of which the library starts first in a container of its own. Every VM here has the key (Lambda's must).
+            const given: Array<Partial<CreateServerOptions>> = [...(vm ? [] : [{ sshKeys: undefined }, { sshKeys: undefined, userData }]), {}, { userData }];
+            /** What a container runs on a server given each of those, in turn. */
+            const lines = async (container: Pick<ContainerSpec, 'entrypoint' | 'command'>) => {
+                const out: string[][] = [];
+                for (const o of given) {
+                    const s = await rent(provider, offer, { ...o, container: { image: OWN_START.image, ...container } });
+                    out.push(handedOver(commandLine(OWN_START, vm ? dockerStart(subject.startOf(fake), OWN_START.image) : subject.toldOf!(fake))).command);
+                    await provider.deleteServer(s, fast);
+                }
+                return out;
+            };
+            for (const { container, runs } of ENTRYPOINTS) expect([container, await lines(container)]).toEqual([container, given.map(() => runs)]);
+            // The image's own entrypoint cannot be read from here, so what the library starts first takes its place: the command is then the whole command line.
+            const kept = [...OWN_START.entrypoint, 'serve'];
+            expect(await lines({ command: ['serve'] })).toEqual(vm ? [kept, kept] : [kept, ['serve'], ['serve'], ['serve']]);
+        });
+
         if (vm && capabilities.compute.cpu) {
             it(`${subject.name}: a VM without GPUs runs it with no GPU set-up, and the container's script alone without user data of its own`, async () => {
                 const { provider, fake } = subject.make();
@@ -897,6 +950,9 @@ describe('container: one image to run, the same option on every platform', () =>
             await expect(create({ container: { image: '' } })).rejects.toThrow(`${provider.id}: a container needs an image`);
             await expect(create({ container: { ...spec, ports: ['80:8080'] } })).rejects.toThrow(/bad port "80:8080": use <port>\/<tcp\|udp\|http>, the port from 1 to 65535$/);
             await expect(create({ container: { ...spec, image: { os: 'ubuntu20', cuda: '13.0' }, registryAuth: auth } })).rejects.toBeInstanceOf(NotSupportedError);
+            for (const { entrypoint, refusal } of NO_ENTRYPOINTS) {
+                await expect(create({ container: { image: spec.image, entrypoint } })).rejects.toMatchObject({ name: 'ProviderError', message: `${provider.id}: ${refusal}` });
+            }
             if (vm) {
                 await expect(create({ container: { ...spec, env: { 'NOT-A-NAME': '1' } } })).rejects.toThrow(/container: bad env name "NOT-A-NAME"/);
             } else {

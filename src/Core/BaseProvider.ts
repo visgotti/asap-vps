@@ -16,7 +16,7 @@ import type {
     Server, ServerListOptions, ServerStatus, SSHKey, Volume, VolumeMount, VolumeOptions, WaitOptions,
 } from '../types';
 import {
-    ApiClient, cloudInitParts, containerBootScript, cudaVersion, Deadline, estimateServerCost, imageSpecOf, NoSuchImageError, parsePort, pollUntil, resolveContainer,
+    ApiClient, cloudInitParts, containerBootScript, cudaVersion, Deadline, estimateServerCost, imageSpecOf, launchOf, NoSuchImageError, parsePort, pollUntil, resolveContainer,
     restartWatch, Sleep, sshdBootScript, timeLeft, userDataScript, waitOf,
 } from './utils';
 
@@ -403,7 +403,7 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
         }
     }
 
-    /** A container as it runs (resolveContainer): its image a registry reference, one named by the library's enums kept up when it is given no command. */
+    /** A container as it runs (resolveContainer): its image a registry reference, one named by the library's enums kept up when it is given nothing to run. */
     protected resolved(c: ContainerSpec): ResolvedContainer {
         if (!c.image) throw new ProviderError(this.id, 'a container needs an image');
         return this.checked(() => resolveContainer(c));
@@ -417,14 +417,14 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
     }
 
     /**
-     * What a container's start runs before its command, where the platform
-     * gives it no SSH server and no cloud-init: a server that takes
-     * `publicKeys` as root's, then `userData`, then `exec` of the command
-     * (`sh -c '<this>' asap-vps <command...>`); undefined where it needs
-     * neither. The command must be known to be handed over to: a container
-     * named by the library's enums has one (it is kept up), an image of the
-     * caller's own is given one or refused, as its own start cannot be read from
-     * here and would be replaced by nothing.
+     * What a container's start runs before what the container runs, where the
+     * platform gives it no SSH server and no cloud-init: a server that takes
+     * `publicKeys` as root's, then `userData`, then `exec` of the command line
+     * (`sh -c '<this>' asap-vps <command line...>`: launched); undefined where
+     * it needs neither. The command line must be known to be handed over to: a
+     * container named by the library's enums has one (it is kept up), an image
+     * of the caller's own is given one (an entrypoint, a command) or refused, as
+     * its own start cannot be read from here and would be replaced by nothing.
      */
     protected containerStart(c: ResolvedContainer, publicKeys: readonly string[], userData?: string): string | undefined {
         this.checkStart(c, { sshKeys: publicKeys.length > 0, userData });
@@ -438,9 +438,26 @@ export abstract class BaseProvider<T extends PlatformTypes = PlatformTypes, TApi
             throw new NotSupportedError(this.id, 'createServer option "userData" as cloud-config (a container runs no cloud-init: pass a script)');
         }
         const first = o.sshKeys ? 'sshKeys' : o.userData ? 'userData' : undefined;
-        if (first && !c.command?.length) {
+        if (first && !c.entrypoint?.length && !c.command?.length) {
             throw new NotSupportedError(this.id, `createServer option "${first}" without "container.command" on an image of your own (${first === 'sshKeys' ? 'an SSH server is started' : 'the script is run'} before the command, which replaces the image's own start: say what it runs)`);
         }
+    }
+
+    /**
+     * What a platform that runs containers is told one starts with: its own
+     * `entrypoint` and the `args` it is given (launchOf: no `entrypoint` where
+     * the image's is kept), or, where the library starts something first
+     * (`start`: containerStart), that, given the container's whole command line.
+     */
+    protected launched(c: Pick<ContainerSpec, 'entrypoint' | 'command'>, start?: string): { entrypoint?: string[], args: string[] } {
+        const own = this.checked(() => launchOf(c));
+        return start ? { entrypoint: ['sh', '-c', start, 'asap-vps'], args: [...(own.entrypoint ?? []), ...own.args] } : own;
+    }
+
+    /** Refuses a container's own entrypoint beside a field of the platform's own request (`fields`, in `providerOptions`) that says what runs too: one of the two would be lost. */
+    protected checkOneStart(c: Pick<ContainerSpec, 'entrypoint'>, providerOptions: Readonly<Record<string, unknown>> | undefined, fields: readonly string[]): void {
+        const other = c.entrypoint && fields.find((f) => providerOptions?.[f] !== undefined);
+        if (other) throw new ProviderError(this.id, `pass container.entrypoint or providerOptions.${other}, not both`);
     }
 
     /**

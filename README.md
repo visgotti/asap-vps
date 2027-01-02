@@ -148,7 +148,7 @@ Each provider names its places its own way (`tor1`, `fr-par-2`, `us-east-1`, `US
 | `"ubuntu24"` | `ubuntu:24.04` | `ubuntu-24-04-x64` | `ubuntu_noble` (its GPU OS on a GPU type) | `ubuntu-24-04` |
 | `{ os: "ubuntu24", cuda: "12.8" }` | `nvidia/cuda:12.8.2-base-ubuntu24.04` | `gpu-h100x1-base` (`gpu-h100x8-base` on an x8 size) | `ubuntu_noble_gpu_os_13_nvidia` | `lambda-stack-24-04` |
 
-- **A container** gets NVIDIA's `base` image of that CUDA version's newest patch, on a host whose driver runs it (`minCudaVersion` defaults to it). Given no command it runs `sleep infinity`, so it stays up as a VM does.
+- **A container** gets NVIDIA's `base` image of that CUDA version's newest patch, on a host whose driver runs it (`minCudaVersion` defaults to it). Given nothing to run, it runs `sleep infinity`, so it stays up as a VM does.
 - **A VM** gets the provider's GPU image of that Ubuntu: the one with the NVIDIA driver. What else it carries is the provider's, and the CUDA version asked for picks nothing there.
 - **What no image exists for** is refused before anything is sent: a CUDA version NVIDIA does not publish for that Ubuntu, an Ubuntu the provider has no image of (DigitalOcean's NVIDIA image is 24.04 only), `cuda` on a machine without an NVIDIA GPU.
 - `MACHINE_TYPES` and `CUDA_TYPES` are the same names as enums.
@@ -243,7 +243,7 @@ That is the platform's business, and the library's where it has none:
 | Lambda | `ubuntu`, which has sudo | port 22 | Lambda takes the first; the library adds the others at the first boot. At least one must be named |
 | RunPod, Vast | `root` | the public port mapped to its 22 | an SSH server the library starts in the container, before its command: OpenSSH, exactly the keys named, no password |
 
-On RunPod and Vast, the container needs a command to hand over to. An image named by the library is given one that keeps it up. With an image of your own, pass `container.command` as the whole command line; without one the create is refused before anything is rented. The image must start as root, and have `sshd` or a package manager to install it with; where neither holds, the container does not start, and its log says why.
+On RunPod and Vast, that SSH server hands over to what the container runs, which must be known. An image named by the library is kept up. With an image of your own, name its `entrypoint`, or a `command` that is the whole command line ([Containers](#containers)); with neither the create is refused before anything is rented. The image must start as root, and have `sshd` or a package manager to install it with; where neither holds, the container does not start, and its log says why.
 
 ## Setting a server up
 
@@ -291,13 +291,21 @@ await cloud.createServer({
   container: {
     image: "ghcr.io/acme/worker:1",         // or a name of the library's: { os: "ubuntu24", cuda: "12.8" }
     env: { MODEL: "llama-3-8b" },
-    command: ["serve", "--port", "8000"],
+    entrypoint: ["/opt/worker/start"],      // in place of the image's own (default: the image's)
+    command: ["serve", "--port", "8000"],   // what the entrypoint is given
     ports: ["8000/tcp"],                    // <port>/<tcp|udp|http>: a bare port is tcp
     registryAuth: { username: "bot", password: process.env.GHCR_PULL_TOKEN! }, // a token that can only pull
     minCudaVersion: "12.8",                 // the least the host's driver must run, on RunPod and Vast
   },
 });
 ```
+
+What it runs:
+
+- `command` is what the image's entrypoint is given, in place of the image's default command.
+- `entrypoint` takes the place of the image's. As with `docker run --entrypoint`, the image's default command goes with it: what runs is `entrypoint` and then `command`, and nothing of the image's. `[]` is no entrypoint at all, so `command` is the whole command line.
+- With `entrypoint` named, that is the same command line on every provider, whatever else the server is given. With `command` alone one thing differs: on RunPod and Vast, `sshKeys` and `userData` have the library start something first, which takes the place of the image's entrypoint (the library cannot read it), so `command` is the whole command line there.
+- With neither, an image named by the library is kept up.
 
 On a VM:
 
@@ -306,7 +314,7 @@ On a VM:
 - The registry login is in the server's user data, which the account and the server can read: use a pull-only token.
 - Your own `userData` still runs, first.
 
-Refused before anything is rented: an env name a shell cannot take, a value with a line break, a port that is none.
+Refused before anything is rented: an env name a shell cannot take, a value with a line break, a port that is none, an entrypoint that names no program.
 
 ## Images
 
